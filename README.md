@@ -1,5 +1,12 @@
 # Inovance AutoShop MCP (`inovance-autoshop-mcp`) v1.0
 
+**English** | [简体中文](./README.zh-CN.md)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#dual-architecture-plc-coverage-50-models)
+[![MCP Tools](https://img.shields.io/badge/MCP-22%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
+[![Strict BYOI](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#architecture)
+
 Zero-GUI headless **Model Context Protocol (MCP)** server, CLI, and Agent Skill for **Inovance (汇川技术) AutoShop** PLC engineering (`.hcp` projects and `.hcpp` single-file archives).
 
 Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repository distributes **zero proprietary vendor binaries**. At runtime, a lightweight `.NET 8` 32-bit (`x86`) headless worker dynamically loads the user's locally installed AutoShop native engine (`InterfaceMgr.dll`, `ElementEntity.dll`, `H530SysResMgr.dll`, `STCompiler.dll`, `H530Converter.dll`, `Converter.dll`, plus LLVM `StLang.exe` & `ld.lld.exe`) with **zero visible windows, zero modal popups, and zero lower-version backup warnings**.
@@ -174,6 +181,17 @@ inovance-autoshop-mcp cli autoshop_build_project @examples/specs/h3u_three_pump_
 - `diagnose_and_fix_compile_errors` — Iterative workflow to inspect, look up live signatures, and fix compiler diagnostics
 
 ---
+
+## Industrial Automation AI Ecosystem (`jkdodin2003`)
+
+| Repository | Domain & Capabilities |
+| --- | --- |
+| **[`inovance-autoshop-mcp`](https://github.com/jkdodin2003/inovance-autoshop-mcp)** *(This Repo)* | Zero-GUI Headless MCP & Skill for Inovance AutoShop PLCs (`H5U`/`Easy`/`H3U`, 50+ models) |
+| **[`xinje-automation-mcp`](https://github.com/jkdodin2003/xinje-automation-mcp)** | Zero-GUI Headless MCP & Skill for Xinje PLC (`XDPPro` LD/C/ST) & TouchWin HMI (`.txp`) |
+| **[`proface-gpproex-mcp`](https://github.com/jkdodin2003/proface-gpproex-mcp)** | Zero-GUI Headless MCP & Skill for Pro-face GP-Pro EX (`.prx`/`.prxe`, 231 HMIs, 132 PLC drivers) |
+| **[`eplan-electrical-schematic-skill`](https://github.com/jkdodin2003/eplan-electrical-schematic-skill)** | EPLAN Electric P8 (2.7–2.9 & 2022–2027) Native API Electrical Schematic Skill |
+| **[`autocad-electrical-schematic-skill`](https://github.com/jkdodin2003/autocad-electrical-schematic-skill)** | Headless AutoCAD / ACADE (2020–2027+) TrustedDWG Electrical Schematic & Cabinet Layout Skill |
+| **[`ai-ics-guide`](https://github.com/jkdodin2003/ai-ics-guide)** | Desktop AI ICS Playbook & Launcher (Tauri v2) for PLC / HMI / EPLAN / AutoCAD Engineers |
 
 ## License & Notice
 

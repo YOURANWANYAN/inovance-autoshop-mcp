@@ -1,0 +1,127 @@
+<div align="center">
+
+# ⚡ 汇川 PLC 无头 MCP 服务 & AI 编程技能 (`inovance-autoshop-mcp` v1.0)
+
+[English](./README.md) | **简体中文**
+
+> **零界面无头（Zero-GUI Headless）Model Context Protocol (MCP) Server + CLI + Agent Skill，专为汇川技术（Inovance）AutoShop PLC 工程（`.hcp` / `.hcpp`）打造！**
+> 让 **Claude Code / Codex / Antigravity / Cursor / Windsurf / Hermes** 直接完成 **H5U / Easy500 / Easy300 / H3U / H2U / H1U / ITU7000（50+ 机型）** 的多轴运动控制、硬件配置、ST/梯形图编写、原厂真编译器 0 错编译与威纶通/汇川 HMI 点表导出。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#双架构全系列-plc-覆盖50-机型)
+[![Architecture](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#架构设计)
+[![MCP Tools](https://img.shields.io/badge/MCP-22%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-工具全览22-个工具)
+
+</div>
+
+---
+
+## 🎯 为什么选择 `inovance-autoshop-mcp`？
+
+- **100% 零窗口、零弹窗无头运行**：严格采用 **BYOI（自带本机安装）** 合法开源架构，仓库**零捆绑任何厂商闭源二进制文件**。运行时由轻量 `.NET 8 x86` 无头工作进程动态加载你本机正版 AutoShop 编译引擎（`InterfaceMgr.dll`、`STCompiler.dll`、`H530Converter.dll`、`Converter.dll` 与 LLVM `StLang.exe`/`ld.lld.exe`），全程无界面闪烁、无低版本备份弹窗阻塞。
+- **22 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程。
+- **完整 H530 运动控制与硬件组态**：
+  - 支持脉冲轴 / 虚拟轴 / EtherCAT 伺服轴（`EtherCat.dat` + `MaxMCID`）与实时 `AxisMgrCallBack`，`MC_Power`、`MC_Home`、`MC_MoveAbsolute`、`MC_MoveRelative`、`MC_MoveVelocity`、`MC_Stop`、`MC_Reset` 原生 **0 错误编译**；
+  - 支持以太网 IP/子网/网关/Modbus-TCP、COM0/COM1 RS485 Modbus-RTU 及 `GL20-*` 本地扩展模块（自动八进制 `X`/`Y` 编址）。
+- **全套 IEC 61131-3 类型与 POU 生命周期**：自定义 `ENUM`、`STRUCT`、1D–3D `ARRAY`、多全局变表 `.gvt`、ST 与 LD 自定义 `FC` / `FB`、定时/输入中断（`INT_*`）、`.flib` 用户库导入及 `PPCH v0x0200/v0x0300` `.hcpp` 打包解包。
+- **一键导出 HMI 点表**：自动展开 `STRUCT` 并计算汇川标准 Modbus 映射（`0x`/`1x`/`4x`），直接导出 **威纶通 EasyBuilder Pro CSV (`ebpro_csv`)**、**汇川 InoTouch/AutoShop CSV (`autoshop_csv`)** 或 JSON。
+
+---
+
+## 🧩 双架构全系列 PLC 覆盖（50+ 机型）
+
+| 能力维度 | H530 架构（`H5U` / `H5U-A8/A16` / `Easy521/522/523` / `Easy510/511` / `Easy320/321/301/302` / `ITU7000`） | H123U 架构（`H3U` / `H3U-XA` / `H3S` / `H2U-XP` / `H1U-XP` / `H0U-XP`） |
+| :--- | :--- | :--- |
+| **编程语言** | 图形梯形图（`.LD`）+ 结构化文本（`.ST`）+ ST/LD `.FB` & `.FC` | 图形梯形图（`.LD`） |
+| **变量与类型** | 多 `.gvt` 全局表、`RETAIN`、1D–3D `ARRAY`、`ENUM`、`STRUCT`、`FB` 实例 | 经典软元件符号注释表（`VarList.gdt`，八进制 `X`/`Y`，`M`/`S`/`T`/`C`/`D`/`R`） |
+| **中断任务** | 定时中断（`TIMED_1..4`）与输入中断（`X0..X3`） | 定时中断（`TIMED_0..2`）、输入上升/下降沿（`X0..X7`）、高速计数 `HSC_0..5` |
+| **运动与总线** | 脉冲/虚拟/EtherCAT 轴、`MC_*`、GL20 扩展 I/O、以太网 Modbus-TCP、串口 RTU | 经典高速脉冲指令（`DDRVI` / `DDRVA` / `ZRN`） |
+| **原生编译器** | `CSTCompiler` + LLVM `StLang.exe` + `ld.lld.exe` + `CH530Compiler` → `.prg` | `CH123UCompiler` → 可下载 `.prg` |
+
+*(范围说明：专注离线工程创建、改写、原厂真编译与 HMI 点表导出，刻意不包含实体 PLC 在线下载与仿真控制。)*
+
+---
+
+## 🏗️ 架构设计
+
+```text
++-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
+|  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
+|  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - 无头 MFC90U CWinApp 宿主            |
+|  - 22 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
+|    3 Prompts + 终端 CLI           |                              |  - H530 & H123U 原厂编译器 + LLVM ST   |
++-----------------------------------+                              +---------------------------------------+
+```
+
+---
+
+## 🚀 环境要求、编译与快速配置
+
+1. **Windows 10 / 11** + **.NET 8.0 SDK** + 本机已安装 **汇川 AutoShop V4.10+**（已在 `V4.12.0.3` 全量验证，支持自动探测安装目录）。
+2. 一键构建与端到端实测：
+```bash
+dotnet build -c Release InovanceAutoshopMcp.sln
+dotnet test -c Release InovanceAutoshopMcp.sln
+```
+3. 接入 **Claude Desktop / Cursor / Windsurf / Antigravity**（`mcp.json`）：
+```json
+{
+  "mcpServers": {
+    "inovance-autoshop": {
+      "command": "C:/path/to/inovance-autoshop-mcp/src/InovanceAutoshop.McpServer/bin/Release/net8.0/inovance-autoshop-mcp.exe",
+      "args": ["serve"],
+      "env": {
+        "AUTOSHOP_DIR": "C:/Inovance Control/AutoShop"
+      }
+    }
+  }
+}
+```
+4. 接入 **Claude Code / Codex** 与 **Agent Skill**：
+```bash
+claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/InovanceAutoshop.McpServer/bin/Release/net8.0/inovance-autoshop-mcp.exe" serve
+```
+并将 [`skills/inovance-autoshop/SKILL.md`](./skills/inovance-autoshop/SKILL.md) 放入你的 Agent 全局技能目录。
+
+---
+
+## 🏆 内置 4 套 0 错误原生编译旗舰示例（`examples/specs/`）
+
+| 旗舰示例 | 目标机型 | 核心覆盖点 | 蓝图文件 |
+| :--- | :--- | :--- | :--- |
+| **1. 多轴伺服取放产线** | `H5U` | 脉冲+EtherCAT+虚拟三轴、`MC_*`、`ENUM`/`STRUCT`/二维数组、ST/LD `FC`&`FB`、10ms 中断、GL20 扩展、Modbus-TCP、威纶通 CSV | [`h5u_multiaxis_pick_place.json`](./examples/specs/h5u_multiaxis_pick_place.json) |
+| **2. 双泵恒压供水 PID 站** | `H5U-1614MTD` | 自定义结构体、`RETAIN` 保持、ST `FB_PumpDrive` + PID 子程序、`TONR` 轮换 | [`h5u_dual_pump_pid_station.json`](./examples/specs/h5u_dual_pump_pid_station.json) |
+| **3. 智能分拣包装线** | `Easy521-0808TN` | 配方 `RETAIN` 结构体、`FB_ConveyorZone`、批次计数、上升沿 `ANDP` 分流 | [`easy521_packaging_line.json`](./examples/specs/easy521_packaging_line.json) |
+| **4. 三泵恒压供水（经典梯形图）** | `H3U-3232MT` | 28 个中文软元件符号、环形轮换状态机、多分支 `ORB`/`MPS`/`MRD`/`MPP` | [`h3u_three_pump_water_supply.json`](./examples/specs/h3u_three_pump_water_supply.json) |
+
+---
+
+## 🔧 MCP 工具全览（22 个工具）
+
+- **环境与指令反查**：`autoshop_doctor`、`autoshop_list_models`、`autoshop_search_instructions`
+- **工程与归档**：`autoshop_create_project`、`autoshop_inspect_project`、`autoshop_unpack_hcpp`、`autoshop_pack_hcpp`、`autoshop_import_library`
+- **硬件与运动轴**：`autoshop_configure_hardware`、`autoshop_configure_motion_axes`
+- **IEC 数据类型与变量**：`autoshop_upsert_enums`、`autoshop_upsert_structs`、`autoshop_upsert_variables`、`autoshop_delete_variables`
+- **POU 读写与管理**：`autoshop_write_ladder_il`、`autoshop_upsert_st_pou`、`autoshop_read_pou`、`autoshop_rename_pou`、`autoshop_delete_pou`
+- **真编译与 HMI 点表**：`autoshop_compile_project`、`autoshop_build_project`、`autoshop_export_hmi_tags`
+
+完整参数文档、MCP Resources 与 Prompts 说明见 [英文原版 README](./README.md)。
+
+---
+
+## 🌐 工业自动化 AI 开源生态全家桶（`jkdodin2003`）
+
+| 开源项目 | 领域与核心能力 |
+| :--- | :--- |
+| **[`inovance-autoshop-mcp`](https://github.com/jkdodin2003/inovance-autoshop-mcp)**（本仓库） | 汇川 PLC（H5U/Easy/H3U）零界面无头 MCP + 原厂编译 + HMI 点表导出 |
+| **[`xinje-automation-mcp`](https://github.com/jkdodin2003/xinje-automation-mcp)** | 信捷 PLC（XDPPro 梯形图/C/ST）与 TouchWin 触摸屏（`.txp`）无头双 MCP |
+| **[`proface-gpproex-mcp`](https://github.com/jkdodin2003/proface-gpproex-mcp)** | 普洛菲斯 Pro-face GP-Pro EX（`.prx`/`.prxe`）231 机型无头 HMI MCP |
+| **[`eplan-electrical-schematic-skill`](https://github.com/jkdodin2003/eplan-electrical-schematic-skill)** | EPLAN Electric P8（2.7–2.9 & 2022–2027）原生 API 电气图纸与老图改造技能 |
+| **[`autocad-electrical-schematic-skill`](https://github.com/jkdodin2003/autocad-electrical-schematic-skill)** | AutoCAD / ACADE（2020–2027+）无头电气原理图、改图与柜体布局技能 |
+| **[`ai-ics-guide`](https://github.com/jkdodin2003/ai-ics-guide)** | AI 工控实战向导桌面软件：勾选上述工控 MCP/Skill 一键生成部署提示词与 SOP |
+
+**关键词**：`汇川 PLC AI 编程`、`Inovance AutoShop MCP`、`H5U Easy521 H3U 无头编译`、`EtherCAT 运动控制 MC_MoveAbsolute`、`PLC MCP Server`、`Claude Code 工控`、`Codex PLC`、`Antigravity 工控`。
+
+## 📄 开源协议
+
+基于 [MIT License](./LICENSE) 开源。`Inovance` 与 `AutoShop` 为深圳市汇川技术股份有限公司注册商标，本项目为独立开源互操作桥梁，不含任何厂商专有文件。
