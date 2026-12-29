@@ -1366,7 +1366,6 @@ public sealed unsafe partial class AutoshopEngine
         bool isH530 = HcpProjectXml.IsH530Document(doc);
 
         using var session = OpenProjectSession(ws, doc, isH530);
-        NormalizeLdCallParameterOrder(ws, doc, session);
         Directory.CreateDirectory(Path.Combine(ws.ProjectDir, "Compile"));
         Directory.SetCurrentDirectory(ws.ProjectDir);
 
