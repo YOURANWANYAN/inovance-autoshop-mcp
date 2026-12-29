@@ -131,7 +131,7 @@ public static class HardwareAndMotionConfig
         for (int a = 0; a < axisCount && pos + 8 <= buf.Length; a++)
         {
             uint startTag = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(pos, 4));
-            if (startTag != 0x80000000)
+            if ((startTag >> 24) != 0x80)
                 break;
 
             var spec = new MotionAxisSpec { AxisId = a, Name = $"Axis_{a}" };
@@ -158,7 +158,14 @@ public static class HardwareAndMotionConfig
                         spec.AxisId = BinaryPrimitives.ReadInt32LittleEndian(val);
                         break;
                     case 0x80000107 when len > 0:
-                        spec.SlaveModelName = HcppContainer.GbkEncoding.GetString(val).Trim('\0');
+                        try
+                        {
+                            spec.SlaveModelName = new UTF8Encoding(false, true).GetString(val).Trim('\0');
+                        }
+                        catch
+                        {
+                            spec.SlaveModelName = HcppContainer.GbkEncoding.GetString(val).Trim('\0');
+                        }
                         break;
                     case 0x80000108 when len == 4:
                         realFlag = BinaryPrimitives.ReadInt32LittleEndian(val);
@@ -203,7 +210,14 @@ public static class HardwareAndMotionConfig
                         spec.HomeAcceleration = BinaryPrimitives.ReadInt32LittleEndian(val);
                         break;
                     case 0x80000129 when len > 0:
-                        spec.Name = HcppContainer.GbkEncoding.GetString(val).Trim('\0');
+                        try
+                        {
+                            spec.Name = new UTF8Encoding(false, true).GetString(val).Trim('\0');
+                        }
+                        catch
+                        {
+                            spec.Name = HcppContainer.GbkEncoding.GetString(val).Trim('\0');
+                        }
                         break;
                     case 0x8000012A when len == 4:
                         spec.MaxVelocity = BinaryPrimitives.ReadSingleLittleEndian(val);
