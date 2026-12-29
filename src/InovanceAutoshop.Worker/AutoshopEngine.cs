@@ -1883,15 +1883,17 @@ public sealed unsafe partial class AutoshopEngine
         return DecompileLdToIl(session, fullLdPath);
     }
 
-    // Convert simple application-instruction CLDBlock (2D block, type 14) objects produced by
-    // ConvIlToLd into native inline CLDInst (1D, type 5) objects in place. Contacts, coils and
-    // comparator contacts (LD=/AND=/OR=...) are intentionally left untouched: comparator contacts
-    // use a CLDBlock-shaped object but are contacts, not standalone instructions, and converting
-    // them to CLDInst breaks the ladder (open contact / empty IL).
+    // Convert CLDBlock (2D block, type 14) objects produced by ConvIlToLd into native 1D elements:
+    //  - regular application-instruction blocks -> CLDInst (type 5)
+    //  - comparator contacts (LD=/AND=/OR=/...) -> native comparator-contact element (CreateLDElement type 10)
+    // Comparator contacts share the CLDBlock class but have a distinct vtable (0x6E0B4) as contacts;
+    // converting them to CLDInst breaks the ladder, so they use the type-10 template instead.
     private static void ConvertLdBlocksToInlineInstructions(IntPtr pLd)
     {
         const long LdBlockVtableRva = 0x6C1BC;
         const long LdInstVtableRva = 0x6E644;
+        const long LdCompareContactVtableRva = 0x6E0B4;
+        const int CompareContactElementKind = 10;
         const int ElementSize = 192;
         const int ElementTextOffset = 0x4C;
 
@@ -1915,6 +1917,7 @@ public sealed unsafe partial class AutoshopEngine
         var fnGetNext = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr*, IntPtr>)fnNextPtr;
 
         var blocks = new List<IntPtr>();
+        var compareBlocks = new List<IntPtr>();
         IntPtr connList = pLd + 0x58;
         IntPtr connPos = fnGetHeadPos(connList);
         int connGuard = 0;
@@ -1939,41 +1942,66 @@ public sealed unsafe partial class AutoshopEngine
                 if (elem == IntPtr.Zero) continue;
 
                 long vtRva = Marshal.ReadIntPtr(elem).ToInt64() - eeBase;
-                if (vtRva == LdBlockVtableRva && IsInlineConvertibleInstructionBlock(elem))
+                if (vtRva != LdBlockVtableRva) continue;
+                if (Marshal.ReadInt32(elem, 0x20) == CompareContactElementKind)
+                    compareBlocks.Add(elem);
+                else if (IsInlineConvertibleInstructionBlock(elem))
                     blocks.Add(elem);
             }
         }
-        if (blocks.Count == 0) return;
+        if (blocks.Count == 0 && compareBlocks.Count == 0) return;
 
-        IntPtr instTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, 5, 0);
-        if (instTemplate == IntPtr.Zero) return;
-        long templateVtRva = Marshal.ReadIntPtr(instTemplate).ToInt64() - eeBase;
-        if (templateVtRva != LdInstVtableRva) return;
-
-        byte[] templateBytes = new byte[ElementSize];
-        Marshal.Copy(instTemplate, templateBytes, 0, ElementSize);
-
-        // Preserve fields that bind the element to its connector, layout slot, ID and text pointer.
         // +0x04 is the per-POU element ordinal/ID; forcing a constant value makes elements collide
         // when a POU has multiple networks and corrupts the saved connector/network order.
         int[] preservedOffsets = { 0x04, 0x1C, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, ElementTextOffset };
-        foreach (IntPtr block in blocks)
+
+        if (blocks.Count > 0)
         {
-            byte[] blockBytes = new byte[ElementSize];
-            Marshal.Copy(block, blockBytes, 0, ElementSize);
-            Marshal.Copy(templateBytes, 0, block, ElementSize);
-            // CLDInst scalar flags for a placed inline instruction element.
-            Marshal.WriteInt32(block, 0x08, 1);
-            Marshal.WriteInt32(block, 0x28, 1);
-            foreach (int off in preservedOffsets)
-                Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
+            IntPtr instTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, 5, 0);
+            if (instTemplate != IntPtr.Zero && Marshal.ReadIntPtr(instTemplate).ToInt64() - eeBase == LdInstVtableRva)
+            {
+                byte[] templateBytes = new byte[ElementSize];
+                Marshal.Copy(instTemplate, templateBytes, 0, ElementSize);
+                foreach (IntPtr block in blocks)
+                {
+                    byte[] blockBytes = new byte[ElementSize];
+                    Marshal.Copy(block, blockBytes, 0, ElementSize);
+                    Marshal.Copy(templateBytes, 0, block, ElementSize);
+                    // CLDInst scalar flags for a placed inline instruction element.
+                    Marshal.WriteInt32(block, 0x08, 1);
+                    Marshal.WriteInt32(block, 0x28, 1);
+                    foreach (int off in preservedOffsets)
+                        Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
+                }
+            }
+        }
+
+        if (compareBlocks.Count > 0)
+        {
+            IntPtr compareTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, 10, 0);
+            if (compareTemplate != IntPtr.Zero && Marshal.ReadIntPtr(compareTemplate).ToInt64() - eeBase == LdCompareContactVtableRva)
+            {
+                byte[] templateBytes = new byte[ElementSize];
+                Marshal.Copy(compareTemplate, templateBytes, 0, ElementSize);
+                foreach (IntPtr block in compareBlocks)
+                {
+                    byte[] blockBytes = new byte[ElementSize];
+                    Marshal.Copy(block, blockBytes, 0, ElementSize);
+                    Marshal.Copy(templateBytes, 0, block, ElementSize);
+                    // Comparator contacts use their source scalar state: +0x08 distinguishes leading
+                    // LD= contact (0) from serial AND= contact (1); forcing 0 breaks AND=/OR= networks.
+                    Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
+                    foreach (int off in preservedOffsets)
+                        Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
+                }
+            }
         }
     }
 
     private static bool IsInlineConvertibleInstructionBlock(IntPtr elem)
     {
-        // Comparator contacts share the CLDBlock class but have the contact layout height 0.
-        if (Marshal.ReadInt32(elem, 0x34) == 0) return false;
+        // Comparator contacts are handled separately; exclude them from CLDInst conversion.
+        if (Marshal.ReadInt32(elem, 0x20) == 10) return false;
 
         int textPtr = Marshal.ReadInt32(elem, 0x4C);
         if (textPtr == 0) return false;
