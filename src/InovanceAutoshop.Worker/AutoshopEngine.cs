@@ -1875,10 +1875,137 @@ public sealed unsafe partial class AutoshopEngine
             throw new InvalidOperationException($"Ladder IL -> LD conversion failed for '{Path.GetFileName(fullLdPath)}': {detail}");
         }
 
+        ConvertLdBlocksToInlineInstructions(pLd);
+
         if (!BaseDataSave(pLd, fullLdPath))
             throw new InvalidOperationException($"Failed to save native Ladder file '{fullLdPath}'.");
 
         return DecompileLdToIl(session, fullLdPath);
+    }
+
+    // Convert simple application-instruction CLDBlock (2D block, type 14) objects produced by
+    // ConvIlToLd into native inline CLDInst (1D, type 5) objects in place. Contacts, coils and
+    // comparator contacts (LD=/AND=/OR=...) are intentionally left untouched: comparator contacts
+    // use a CLDBlock-shaped object but are contacts, not standalone instructions, and converting
+    // them to CLDInst breaks the ladder (open contact / empty IL).
+    private static void ConvertLdBlocksToInlineInstructions(IntPtr pLd)
+    {
+        const long LdBlockVtableRva = 0x6C1BC;
+        const long LdInstVtableRva = 0x6E644;
+        const int ElementSize = 192;
+        const int ElementTextOffset = 0x4C;
+
+        long eeBase = 0;
+        foreach (System.Diagnostics.ProcessModule m in System.Diagnostics.Process.GetCurrentProcess().Modules)
+        {
+            if (m.ModuleName.Equals("ElementEntity.dll", StringComparison.OrdinalIgnoreCase))
+            {
+                eeBase = m.BaseAddress.ToInt64();
+                break;
+            }
+        }
+        if (eeBase == 0) return;
+
+        // CList<SmartPtr<CLDConnector>> methods are compiler-inlined MFC template code, so resolve
+        // them from the ElementEntity import table that AutoShop's own code uses.
+        IntPtr fnHeadPosPtr = Marshal.ReadIntPtr((IntPtr)(eeBase + 0x69098));
+        IntPtr fnNextPtr = Marshal.ReadIntPtr((IntPtr)(eeBase + 0x690A0));
+        if (fnHeadPosPtr == IntPtr.Zero || fnNextPtr == IntPtr.Zero) return;
+        var fnGetHeadPos = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)fnHeadPosPtr;
+        var fnGetNext = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr*, IntPtr>)fnNextPtr;
+
+        var blocks = new List<IntPtr>();
+        IntPtr connList = pLd + 0x58;
+        IntPtr connPos = fnGetHeadPos(connList);
+        int connGuard = 0;
+        while (connPos != IntPtr.Zero && connGuard++ < 500)
+        {
+            IntPtr connSlot = fnGetNext(connList, &connPos);
+            if (connSlot == IntPtr.Zero) break;
+            IntPtr connHandle = Marshal.ReadIntPtr(connSlot);
+            IntPtr conn = connHandle == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(connHandle, 4);
+            if (conn == IntPtr.Zero) continue;
+
+            IntPtr elemList = ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)GetVSlot(conn, 5))(conn);
+            if (elemList == IntPtr.Zero) continue;
+            IntPtr elemPos = fnGetHeadPos(elemList);
+            int elemGuard = 0;
+            while (elemPos != IntPtr.Zero && elemGuard++ < 200)
+            {
+                IntPtr elemSlot = fnGetNext(elemList, &elemPos);
+                if (elemSlot == IntPtr.Zero) break;
+                IntPtr elemHandle = Marshal.ReadIntPtr(elemSlot);
+                IntPtr elem = elemHandle == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(elemHandle, 4);
+                if (elem == IntPtr.Zero) continue;
+
+                long vtRva = Marshal.ReadIntPtr(elem).ToInt64() - eeBase;
+                if (vtRva == LdBlockVtableRva && IsInlineConvertibleInstructionBlock(elem))
+                    blocks.Add(elem);
+            }
+        }
+        if (blocks.Count == 0) return;
+
+        IntPtr instTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, 5, 0);
+        if (instTemplate == IntPtr.Zero) return;
+        long templateVtRva = Marshal.ReadIntPtr(instTemplate).ToInt64() - eeBase;
+        if (templateVtRva != LdInstVtableRva) return;
+
+        byte[] templateBytes = new byte[ElementSize];
+        Marshal.Copy(instTemplate, templateBytes, 0, ElementSize);
+
+        // Preserve fields that bind the element to its connector, layout slot, ID and text pointer.
+        // +0x04 is the per-POU element ordinal/ID; forcing a constant value makes elements collide
+        // when a POU has multiple networks and corrupts the saved connector/network order.
+        int[] preservedOffsets = { 0x04, 0x1C, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, ElementTextOffset };
+        foreach (IntPtr block in blocks)
+        {
+            byte[] blockBytes = new byte[ElementSize];
+            Marshal.Copy(block, blockBytes, 0, ElementSize);
+            Marshal.Copy(templateBytes, 0, block, ElementSize);
+            // CLDInst scalar flags for a placed inline instruction element.
+            Marshal.WriteInt32(block, 0x08, 1);
+            Marshal.WriteInt32(block, 0x28, 1);
+            foreach (int off in preservedOffsets)
+                Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
+        }
+    }
+
+    private static bool IsInlineConvertibleInstructionBlock(IntPtr elem)
+    {
+        // Comparator contacts share the CLDBlock class but have the contact layout height 0.
+        if (Marshal.ReadInt32(elem, 0x34) == 0) return false;
+
+        int textPtr = Marshal.ReadInt32(elem, 0x4C);
+        if (textPtr == 0) return false;
+        string text = (Marshal.PtrToStringUni((IntPtr)textPtr) ?? "").Trim();
+        if (text.Length == 0) return false;
+
+        int n = 0;
+        while (n < text.Length && (char.IsLetterOrDigit(text[n]) || text[n] == '_')) n++;
+        if (n == 0) return false;
+        string mnemonic = text.Substring(0, n).ToUpperInvariant();
+        switch (mnemonic)
+        {
+            case "LD":
+            case "LDI":
+            case "LDP":
+            case "LDF":
+            case "AND":
+            case "ANI":
+            case "ANDP":
+            case "ANDF":
+            case "OR":
+            case "ORI":
+            case "ORP":
+            case "ORF":
+            case "OUT":
+            case "MEP":
+            case "MEF":
+                return false;
+        }
+        // Any operator immediately glued to the mnemonic (LD=, AND<>, OR>=, ...) is a comparator contact.
+        if (n < text.Length && "=<>!".IndexOf(text[n]) >= 0) return false;
+        return true;
     }
 
     private string DecompileLdToIl(NativeProjectSession session, string fullLdPath)
