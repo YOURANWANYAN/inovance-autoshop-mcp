@@ -48,6 +48,8 @@ public sealed unsafe partial class AutoshopEngine
     private delegate* unmanaged[Cdecl]<IntPtr, IntPtr> _fnLoadStru;
     private delegate* unmanaged[Cdecl]<IntPtr, IntPtr> _fnLoadFB;
     private delegate* unmanaged[Cdecl]<IntPtr, IntPtr> _fnLoadVarTbl;
+    private delegate* unmanaged[Cdecl]<IntPtr, int, IntPtr, IntPtr> _fnCreateEtherCATVar;
+    private delegate* unmanaged[Cdecl]<void> _fnClearEtherCATVarTable;
     private delegate* unmanaged[Cdecl]<IntPtr, IntPtr> _fnGetVarByName;
     private delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, IntPtr> _fnAddVar2Table;
     private delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr> _fnCreateFbInst;
@@ -201,6 +203,8 @@ public sealed unsafe partial class AutoshopEngine
         _fnLoadStru = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr>)GetProcAddress(_hIm, "?LoadStru@IH530SysResMgr@@SAPAVCH530StructTypeData@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@Z");
         _fnLoadFB = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr>)GetProcAddress(_hIm, "?LoadFB@IH530SysResMgr@@SAPAVCH530UDTypeData@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@Z");
         _fnLoadVarTbl = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr>)GetProcAddress(_hIm, "?LoadVarTbl@IH530SysResMgr@@SAPAVCH530VarTable@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@Z");
+        _fnCreateEtherCATVar = (delegate* unmanaged[Cdecl]<IntPtr, int, IntPtr, IntPtr>)GetProcAddress(_hIm, "?CreateEtherCATVar@IH530SysResMgr@@SAPAVCH530Var@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@W4EnumGCMDataType@@0@Z");
+        _fnClearEtherCATVarTable = (delegate* unmanaged[Cdecl]<void>)GetProcAddress(_hIm, "?ClearEtherCATVarTable@IH530SysResMgr@@SAXXZ");
         _fnGetVarByName = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr>)GetProcAddress(_hIm, "?GetVarByName@IH530SysResMgr@@SAPAVCH530Var@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@Z");
         _fnAddVar2Table = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, IntPtr>)GetProcAddress(_hIm, "?AddVar2Table@IH530SysResMgr@@SAPAVCH530Var@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@0PAVCH530VarTable@@@Z");
         _fnCreateFbInst = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr>)GetProcAddress(_hIm, "?CreateFBInstance@IH530SysResMgr@@SAPAVCH530Var@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@0@Z");
@@ -1324,8 +1328,35 @@ public sealed unsafe partial class AutoshopEngine
         bool? packOverride = GetNullableBool(args, "packHcpp");
 
         ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: packOverride);
-        object compileRes = RunNativeCompileCore(ws);
-        return compileRes;
+        string shadowDir = Path.Combine(Path.GetTempPath(), "InovanceAutoshopCompileShadow_" + Guid.NewGuid().ToString("N"));
+        string oldCwd = Directory.GetCurrentDirectory();
+        try
+        {
+            CopyProjectForShadowCompile(ws.ProjectDir, shadowDir);
+            string shadowHcp = Path.Combine(shadowDir, Path.GetFileName(ws.HcpPath));
+            var shadowWs = new ProjectWorkspaceContext
+            {
+                HcpPath = shadowHcp,
+                ProjectDir = shadowDir,
+                ProjectName = ws.ProjectName,
+                SourceHcppPath = null,
+                AutoPackHcpp = false
+            };
+            object compileRes = RunNativeCompileCore(shadowWs);
+            var node = JsonSerializer.SerializeToNode(compileRes, Program.WireJson) as System.Text.Json.Nodes.JsonObject;
+            if (node != null)
+            {
+                node["hcpPath"] = ws.HcpPath;
+                node["hcppPath"] = null;
+                return node;
+            }
+            return compileRes;
+        }
+        finally
+        {
+            try { Directory.SetCurrentDirectory(oldCwd); } catch { }
+            try { if (Directory.Exists(shadowDir)) Directory.Delete(shadowDir, recursive: true); } catch { }
+        }
     }
 
     private object RunNativeCompileCore(ProjectWorkspaceContext ws)
@@ -1335,6 +1366,7 @@ public sealed unsafe partial class AutoshopEngine
         bool isH530 = HcpProjectXml.IsH530Document(doc);
 
         using var session = OpenProjectSession(ws, doc, isH530);
+        NormalizeLdCallParameterOrder(ws, doc, session);
         Directory.CreateDirectory(Path.Combine(ws.ProjectDir, "Compile"));
         Directory.SetCurrentDirectory(ws.ProjectDir);
 
@@ -1757,6 +1789,21 @@ public sealed unsafe partial class AutoshopEngine
             foreach (string tbl in allVarTables)
                 _fnLoadVarTbl(MakeByValCStringW(tbl));
 
+            RegisterProjectEcamVariables(doc);
+
+            // Register AutoShop's built-in EtherCAT slave status variables (_sETCSLV_INFO, type code 64)
+            if (_fnCreateEtherCATVar != null)
+            {
+                if (_fnClearEtherCATVarTable != null) _fnClearEtherCATVarTable();
+                foreach (var ax in ActiveProjectAxes)
+                {
+                    if (!string.IsNullOrWhiteSpace(ax.SlaveModelName))
+                    {
+                        IntPtr pEcatVar = _fnCreateEtherCATVar(MakeByValCStringW(ax.SlaveModelName), 64, MakeByValCStringW("_sETCSLV_INFO"));
+                    }
+                }
+            }
+
             if (_fnUpdateVarAliasElem != null) _fnUpdateVarAliasElem();
             long prjZero = 0;
             int allocErr = 0;
@@ -1914,14 +1961,31 @@ public sealed unsafe partial class AutoshopEngine
                 string parentFile = ReadCStringW(pParentTag + 0x0C);
                 string stbCaption = ReadCStringW(pStbTag + 0x10);
                 string parentPath = Path.Combine(ws.ProjectDir, parentFile);
-                if (File.Exists(parentPath))
+                IntPtr pLd = IntPtr.Zero;
+                bool opened;
+                if (parentFile.EndsWith(".FB", StringComparison.OrdinalIgnoreCase) && _fnLoadFB != null)
                 {
-                    IntPtr pLd = CreateLDData();
-                    if (BaseDataOpen(pLd, parentPath))
+                    IntPtr pUd = _fnLoadFB(MakeByValCStringW(Path.GetFileNameWithoutExtension(parentFile)));
+                    if (pUd != IntPtr.Zero)
                     {
-                        var fnFindStb = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr>)GetVSlot(pLd, 92);
-                        pStbElem = fnFindStb(pLd, MakeByValCStringW(stbCaption));
+                        IntPtr pInner = *(IntPtr*)(pUd + 0x38);
+                        if (pInner != IntPtr.Zero) pLd = *(IntPtr*)(pInner + 0x6C);
                     }
+                    opened = pLd != IntPtr.Zero;
+                }
+                else
+                {
+                    if (File.Exists(parentPath))
+                    {
+                        pLd = CreateLDData();
+                        opened = BaseDataOpen(pLd, parentPath);
+                    }
+                    else opened = false;
+                }
+                if (opened)
+                {
+                    var fnFindStb = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr>)GetVSlot(pLd, 92);
+                    pStbElem = fnFindStb(pLd, MakeByValCStringW(stbCaption));
                 }
             }
 
