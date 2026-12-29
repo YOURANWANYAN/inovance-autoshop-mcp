@@ -1967,11 +1967,12 @@ public sealed unsafe partial class AutoshopEngine
                     byte[] blockBytes = new byte[ElementSize];
                     Marshal.Copy(block, blockBytes, 0, ElementSize);
                     Marshal.Copy(templateBytes, 0, block, ElementSize);
-                    // CLDInst scalar flags for a placed inline instruction element.
-                    Marshal.WriteInt32(block, 0x08, 1);
-                    Marshal.WriteInt32(block, 0x28, 1);
                     foreach (int off in preservedOffsets)
                         Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
+                    // Preserve source topology/scalar flags as well: in multi-contact rungs these
+                    // can be 6/0 (not always 1/1); forcing constants breaks following elements.
+                    Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
+                    Marshal.WriteInt32(block, 0x28, BitConverter.ToInt32(blockBytes, 0x28));
                 }
             }
         }
