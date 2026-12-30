@@ -1859,6 +1859,8 @@ public sealed unsafe partial class AutoshopEngine
         MfcCListHeader fl = session.FileList;
         _fnUpdateErrFileList((IntPtr)(&fl));
 
+        Dictionary<string, string> preservedStbCodes = CaptureExistingStbCodes(session, fullLdPath);
+
         IntPtr pIl = CreateILData();
         IntPtr pLd = CreateLDData();
         TextDataSetText(pIl, NormalizeIlForArchitecture(ilText, isH530));
@@ -1877,11 +1879,67 @@ public sealed unsafe partial class AutoshopEngine
         }
 
         ConvertLdBlocksToInlineInstructions(pLd);
+        RestorePreservedStbCodes(pLd, preservedStbCodes, fullLdPath);
 
         if (!BaseDataSave(pLd, fullLdPath))
             throw new InvalidOperationException($"Failed to save native Ladder file '{fullLdPath}'.");
 
         return DecompileLdToIl(session, fullLdPath);
+    }
+
+    private const int StbCodeFieldOffset = 0x1D0;
+
+    private Dictionary<string, string> CaptureExistingStbCodes(NativeProjectSession session, string fullLdPath, bool requireReadableExisting = true)
+    {
+        var preserved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(fullLdPath)) return preserved;
+
+        string oldIl = DecompileLdToIl(session, fullLdPath);
+        if (string.IsNullOrEmpty(oldIl))
+        {
+            if (requireReadableExisting)
+                throw new InvalidOperationException($"Failed to read existing ladder file '{fullLdPath}' before rewriting; save aborted to avoid losing ST execution blocks.");
+            return preserved;
+        }
+
+        List<string> captions = Regex.Matches(oldIl, @"\bEXECUTE\s+(_STB[A-Za-z0-9_]+)\b", RegexOptions.IgnoreCase)
+            .Cast<Match>()
+            .Select(m => m.Groups[1].Value)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (captions.Count == 0) return preserved;
+
+        IntPtr pOldLd = CreateLDData();
+        if (!BaseDataOpen(pOldLd, fullLdPath))
+            throw new InvalidOperationException($"Failed to open existing ladder file '{fullLdPath}' before rewriting; save aborted to avoid losing ST execution blocks.");
+
+        var fnFindStb = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr>)GetVSlot(pOldLd, 92);
+        foreach (string caption in captions)
+        {
+            IntPtr pStb = fnFindStb(pOldLd, MakeByValCStringW(caption));
+            if (pStb == IntPtr.Zero)
+                throw new InvalidOperationException($"Existing ST execution block '{caption}' referenced by '{Path.GetFileName(fullLdPath)}' was not found; save aborted.");
+            string code = CallCStringGetter(pStb, 71);
+            if (!string.IsNullOrEmpty(code))
+                preserved[caption] = code;
+        }
+        return preserved;
+    }
+
+    private void RestorePreservedStbCodes(IntPtr pLd, Dictionary<string, string> preserved, string fullLdPath)
+    {
+        if (preserved.Count == 0) return;
+        var fnFindStb = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr>)GetVSlot(pLd, 92);
+        foreach (var item in preserved)
+        {
+            IntPtr pStb = fnFindStb(pLd, MakeByValCStringW(item.Key));
+            if (pStb == IntPtr.Zero)
+                throw new InvalidOperationException($"Cannot preserve ST execution block '{item.Key}' in '{Path.GetFileName(fullLdPath)}': corresponding EXECUTE block was not found after IL->LD conversion; save aborted.");
+            AssignCStringW((IntPtr)(pStb + StbCodeFieldOffset), item.Value);
+            string verify = CallCStringGetter(pStb, 71);
+            if (!string.Equals(verify, item.Value, StringComparison.Ordinal))
+                throw new InvalidOperationException($"Failed to restore ST execution block '{item.Key}' in '{Path.GetFileName(fullLdPath)}'; save aborted.");
+        }
     }
 
     // Convert CLDBlock (2D block, type 14) objects produced by ConvIlToLd into native 1D elements:

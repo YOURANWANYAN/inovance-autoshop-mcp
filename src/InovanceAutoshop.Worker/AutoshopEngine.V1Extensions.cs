@@ -830,9 +830,14 @@ public sealed unsafe partial class AutoshopEngine
             }
         }
 
+        string ext = isFc ? ".FC" : ".FB";
+        string fileName = stem + ext;
+        string fullPath = Path.Combine(ws.ProjectDir, fileName);
+
         string? decompiledIl = null;
         if (isLd)
         {
+            Dictionary<string, string> preservedStbCodes = CaptureExistingStbCodes(session, fullPath, requireReadableExisting: false);
             // CH530FBType::Serialize uses [pInner + 0x6C] as CLDData* when editType == 0
             IntPtr pLd = *(IntPtr*)(pInner + 0x6C);
             if (pLd == IntPtr.Zero)
@@ -854,6 +859,8 @@ public sealed unsafe partial class AutoshopEngine
                 throw new InvalidOperationException($"Ladder IL -> LD conversion failed inside {pouKind} '{stem}': {detail}");
             }
 
+            RestorePreservedStbCodes(pLd, preservedStbCodes, fullPath);
+
             IntPtr pIlOut = CreateILData();
             var fnConvLdToIl = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr, int>)GetVSlot(session.Converter, 17);
             if (fnConvLdToIl(session.Converter, pLd, pIlOut) != 0)
@@ -870,9 +877,6 @@ public sealed unsafe partial class AutoshopEngine
             TextDataSetText(pTxt, NormalizeCrLf(stCode ?? ""));
         }
 
-        string ext = isFc ? ".FC" : ".FB";
-        string fileName = stem + ext;
-        string fullPath = Path.Combine(ws.ProjectDir, fileName);
         if (!BaseDataSave(pUd, fullPath))
             throw new InvalidOperationException($"Failed to save {pouKind} file '{fullPath}'.");
 

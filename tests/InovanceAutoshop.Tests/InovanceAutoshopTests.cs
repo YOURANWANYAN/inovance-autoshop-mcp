@@ -436,4 +436,65 @@ public class EndToEndMcpAndCompilerTests
                 Directory.Delete(tmpRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void LiveAutoShop_H5U_WriteLadderIl_PreservesExecuteBlockSt()
+    {
+        var (codeDoc, _, _) = RunCli("autoshop_doctor");
+        if (codeDoc != 0) return;
+
+        string fixturePath = Path.Combine(RepoRoot, "tests", "fixtures", "execute_st_preserve.json");
+        Assert.True(File.Exists(fixturePath), $"Fixture missing: {fixturePath}");
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "inovance_e2e_execute_st_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(tmpRoot);
+            using var fixtureJson = JsonDocument.Parse(File.ReadAllText(fixturePath, Encoding.UTF8));
+            foreach (JsonProperty fileEntry in fixtureJson.RootElement.EnumerateObject())
+            {
+                byte[] content = Convert.FromBase64String(fileEntry.Value.GetString() ?? "");
+                File.WriteAllBytes(Path.Combine(tmpRoot, fileEntry.Name), content);
+            }
+
+            string projectPath = Path.Combine(tmpRoot, "NeutralExecuteFixture.hcp");
+            string ldPath = Path.Combine(tmpRoot, "SBR_EXEC.LD");
+            const string marker = "g_diMarker := 424242;";
+            Assert.Contains(marker, File.ReadAllText(ldPath, Encoding.UTF8));
+
+            var (cRead, outRead, errRead) = RunCli("autoshop_read_pou", new { projectPath, pouName = "SBR_EXEC" });
+            Assert.True(cRead == 0, $"read_pou failed: {outRead}\n{errRead}");
+            using var readJson = JsonDocument.Parse(outRead);
+            Assert.True(readJson.RootElement.GetProperty("ok").GetBoolean());
+            string il = readJson.RootElement.GetProperty("il").GetString() ?? "";
+            Assert.Contains("EXECUTE", il);
+
+            string updatedIl = il.Replace("K123 D200", "K456 D200");
+            Assert.NotEqual(il, updatedIl);
+
+            var (cWrite, outWrite, errWrite) = RunCli("autoshop_write_ladder_il", new { projectPath, pouName = "SBR_EXEC", il = updatedIl });
+            Assert.True(cWrite == 0, $"write_ladder_il failed: {outWrite}\n{errWrite}");
+            using var writeJson = JsonDocument.Parse(outWrite);
+            Assert.True(writeJson.RootElement.GetProperty("ok").GetBoolean());
+            Assert.True(writeJson.RootElement.GetProperty("roundtripVerified").GetBoolean());
+
+            Assert.Contains(marker, File.ReadAllText(ldPath, Encoding.UTF8));
+            var (_, outReadAfter, _) = RunCli("autoshop_read_pou", new { projectPath, pouName = "SBR_EXEC" });
+            using var readAfterJson = JsonDocument.Parse(outReadAfter);
+            string afterIl = readAfterJson.RootElement.GetProperty("il").GetString() ?? "";
+            Assert.Contains("K456 D200", afterIl);
+
+            // Removing a referenced EXECUTE block must abort instead of silently dropping its ST body.
+            string withoutExecute = System.Text.RegularExpressions.Regex.Replace(afterIl, @"EXECUTE\s+_STB1", "OUT\t\t M10");
+            var (_, outBlocked, _) = RunCli("autoshop_write_ladder_il", new { projectPath, pouName = "SBR_EXEC", il = withoutExecute });
+            using var blockedJson = JsonDocument.Parse(outBlocked);
+            Assert.False(blockedJson.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Contains("Cannot preserve ST execution block '_STB1'", outBlocked);
+            Assert.Contains(marker, File.ReadAllText(ldPath, Encoding.UTF8));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpRoot))
+                Directory.Delete(tmpRoot, recursive: true);
+        }
+    }
 }
