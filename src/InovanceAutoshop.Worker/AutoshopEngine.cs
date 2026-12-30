@@ -1365,6 +1365,7 @@ public sealed unsafe partial class AutoshopEngine
         XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
         bool isH530 = HcpProjectXml.IsH530Document(doc);
 
+        if (isH530) RegisterStModelSeries(doc.Root?.Element("GCMModal")?.Value.Trim());
         using var session = OpenProjectSession(ws, doc, isH530);
         Directory.CreateDirectory(Path.Combine(ws.ProjectDir, "Compile"));
         Directory.SetCurrentDirectory(ws.ProjectDir);
@@ -1991,7 +1992,10 @@ public sealed unsafe partial class AutoshopEngine
                     Marshal.Copy(templateBytes, 0, block, ElementSize);
                     // Comparator contacts use their source scalar state: +0x08 distinguishes leading
                     // LD= contact (0) from serial AND= contact (1); forcing 0 breaks AND=/OR= networks.
+                    // Preserve +0x28 too: in branched rungs (MPS/MRD/MPP) it encodes topology flags;
+                    // dropping it makes ConvLdToIl fail on networks such as AND= comparisons.
                     Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
+                    Marshal.WriteInt32(block, 0x28, BitConverter.ToInt32(blockBytes, 0x28));
                     foreach (int off in preservedOffsets)
                         Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
                 }
