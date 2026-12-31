@@ -382,6 +382,39 @@ public class ProjectVerifyPureTests
         Assert.Contains(c9, c => c.Key == "MainVar.g_bNew" && c.ChangeType == "added");
     }
 
+    // A "gvt/<table>" entry with changeType=added is a REAL semantic change, not diff noise:
+    // upsert_variables on a table the source project does not have yet makes AutoShop create
+    // <table>.gvt on disk and register it in the .hcp. The semantic layer must report that new
+    // table, and must stay silent when the table already exists on both sides.
+    [Fact]
+    public void SemanticDiff_NewVariableTableCreatedByUpsert_IsReportedAsAddedGvtTable()
+    {
+        ProjectModel before = MakeModel();
+        before.GvtTablesOnDisk.Remove("MainVar");
+        before.HcpGvtTables.Remove("MainVar");
+        before.Variables.RemoveAll(v => v.Table == "MainVar");
+
+        ProjectModel after = MakeModel(); // MainVar.gvt now on disk and in the .hcp
+        after.Variables.Add(new VariableModel { Table = "MainVar", Name = "g_bProbe", DataType = "BOOL" });
+
+        List<SemanticChange> changes = SemanticDiffEngine.Compare(
+            SemanticSnapshotBuilder.FromModel(before), SemanticSnapshotBuilder.FromModel(after));
+        SemanticChange gvt = Assert.Single(changes, c => c.Scope == "folders" && c.Key == "gvt/MainVar");
+        Assert.Equal("gvtTable", gvt.Kind);
+        Assert.Equal("added", gvt.ChangeType);
+        Assert.Equal("true", gvt.After!["onDisk"]);
+        Assert.Equal("true", gvt.After!["inHcp"]);
+        Assert.Contains(changes, c => c.Scope == "variables" && c.Key == "MainVar.g_bProbe" && c.ChangeType == "added");
+
+        // Existing table touched on both sides -> no gvt/<table> entry at all.
+        ProjectModel same = MakeModel();
+        same.Variables.Add(new VariableModel { Table = "MainVar", Name = "g_bProbe", DataType = "BOOL" });
+        List<SemanticChange> noTableChange = SemanticDiffEngine.Compare(
+            SemanticSnapshotBuilder.FromModel(MakeModel()), SemanticSnapshotBuilder.FromModel(same));
+        Assert.DoesNotContain(noTableChange, c => c.Key.StartsWith("gvt/", StringComparison.Ordinal));
+        Assert.Contains(noTableChange, c => c.Scope == "variables" && c.Key == "MainVar.g_bProbe" && c.ChangeType == "added");
+    }
+
     [Fact]
     public void DiffResult_AssemblesUnifiedEnvelope_RawAndSemanticLayers_AndHtmlEscapes()
     {
