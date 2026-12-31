@@ -352,6 +352,51 @@ public static class McpToolCatalog
                 }, ["projectPath", "variables"])
             ),
             new(
+                "autoshop_read_variable_data_values",
+                "read_variable_data_values",
+                "Read offline AutoShop variable-table data values (数据值1~4) from the project's internal per-table CSV cache. Supports any variable table name (including renamed tables); does not read online PLC values or change initial values.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Absolute path to the .hcpp, .hcp, or project directory."),
+                    ["tableName"] = Prop("string", "Exact variable table name (e.g. 'H_自动' or a renamed table such as '测试表格A')."),
+                    ["names"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional list of variable names to read. If omitted, returns all variable rows in the table.",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    }
+                }, ["projectPath", "tableName"])
+            ),
+            new(
+                "autoshop_upsert_variable_data_values",
+                "upsert_variable_data_values",
+                "Update offline AutoShop variable-table data values (数据值1~4) in the project's internal per-table CSV cache, preserving encoding/line endings. Supports any variable table name; writes only specified value1~value4 fields, verifies read-back, and rolls back on failure. Does not modify initial values, RETAIN attributes, or online PLC values.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Absolute path to the .hcpp, .hcp, or project directory."),
+                    ["tableName"] = Prop("string", "Exact variable table name (e.g. 'H_自动' or a renamed table such as '测试表格A')."),
+                    ["items"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Rows to update. Each item identifies a variable and one or more of value1..value4 (数据值1~4). Omitted fields remain unchanged; an empty string clears a cell. For BOOL variables use 'ON'/'OFF' (JSON true/false is normalized to 'ON'/'OFF').",
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["properties"] = new JsonObject
+                            {
+                                ["name"] = Prop("string", "Exact variable name as listed in the table CSV (array/struct member names use their expanded names)."),
+                                ["value1"] = Prop("string", "Optional 数据值1 cell value."),
+                                ["value2"] = Prop("string", "Optional 数据值2 cell value."),
+                                ["value3"] = Prop("string", "Optional 数据值3 cell value."),
+                                ["value4"] = Prop("string", "Optional 数据值4 cell value.")
+                            },
+                            ["required"] = new JsonArray("name")
+                        }
+                    },
+                    ["packHcpp"] = Prop("boolean", "Optional override for .hcpp repacking when projectPath is an .hcpp/.hcp.")
+                }, ["projectPath", "tableName", "items"])
+            ),
+            new(
                 "autoshop_delete_variables",
                 "delete_variables",
                 "Delete global variables or FB instances (H5U/Easy .gvt/.fbi) or device symbols (H3U/H2U/H1U VarList.gdt) by name or address.",
