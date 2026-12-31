@@ -72,7 +72,7 @@ public static class McpToolCatalog
 
     private static IReadOnlyList<McpToolDefinition> BuildTools()
     {
-        return new List<McpToolDefinition>
+        var tools = new List<McpToolDefinition>
         {
             new(
                 "autoshop_doctor",
@@ -705,6 +705,139 @@ public static class McpToolCatalog
                 }, ["projectPath", "model", "pous"])
             )
         };
+        return WithTransactionLayer(tools);
+    }
+
+    // P0-B: machine-readable write metadata on tool schemas (writeMode / allowedInsideProject /
+    // allowedArtifactGlobs / requiresConfirm), transactional optional args on source-mutating tools,
+    // and the four transaction tools prepare_edit / apply_edit / cancel_edit / restore_backup.
+    private static IReadOnlyList<McpToolDefinition> WithTransactionLayer(List<McpToolDefinition> tools)
+    {
+        string[] sourceMutators =
+        {
+            "autoshop_upsert_enums", "autoshop_upsert_structs", "autoshop_upsert_variables",
+            "autoshop_upsert_variable_data_values", "autoshop_delete_variables", "autoshop_write_ladder_il",
+            "autoshop_convert_ladder_inplace", "autoshop_upsert_st_pou", "autoshop_delete_pou",
+            "autoshop_rename_pou", "autoshop_import_library", "autoshop_configure_motion_axes",
+            "autoshop_configure_hardware"
+        };
+        string[] confirmRequired = { "autoshop_delete_variables", "autoshop_delete_pou", "autoshop_rename_pou", "autoshop_convert_ladder_inplace" };
+        string[] sourceGlobs =
+        {
+            "*.hcp", "*.hcpp", "*.gvt", "*.gdt", "*.fbi", "*.fci", "*.stru", "*.enum",
+            "*.ld", "*.st", "*.fb", "*.fc", "*.flib", "*.libtemp",
+            "*.xml", "*.sdt", "*.ini", "*.csv", "*.am", "*.ab", "*.bin", "*.dat", "*.txt",
+            "*.vi", "*.foid", "*.vid", "*.ecgvt"
+        };
+        string[] artifactGlobs = { "exports/*.csv", "exports/**/*.csv", "hmi_exports/*.csv", "hmi_exports/**/*.csv", "reports/*.csv", "reports/**/*.csv" };
+        string[] artifactTools = { "autoshop_export_hmi_variables", "autoshop_diff_project", "autoshop_verify_project", "autoshop_review_project" };
+
+        JsonArray ToArr(IEnumerable<string> xs)
+        {
+            var a = new JsonArray();
+            foreach (string x in xs) a.Add(x);
+            return a;
+        }
+
+        foreach (McpToolDefinition t in tools)
+        {
+            if (t.InputSchema["properties"] is not JsonObject props) continue;
+            if (sourceMutators.Contains(t.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                t.InputSchema["x-writeMode"] = "sourceMutation";
+                t.InputSchema["x-allowedInsideProject"] = "never";
+                t.InputSchema["x-allowedSourceGlobs"] = ToArr(sourceGlobs);
+                t.InputSchema["x-allowedArtifactGlobs"] = new JsonArray();
+                t.InputSchema["x-requiresConfirm"] = confirmRequired.Contains(t.Name, StringComparer.OrdinalIgnoreCase);
+                props["dryRun"] = Prop("boolean", "Transactional preview: run the tool on a private staging copy, return the predicted change set/fingerprint and leave the source project untouched (default: false).");
+                props["confirm"] = Prop("boolean", "Required true for destructive tools (delete_variables, delete_pou, rename_pou, convert_ladder_inplace); otherwise the call fails with CONFIRM_REQUIRED and changes nothing.");
+                props["backupRoot"] = Prop("string", "Optional backup root OUTSIDE the source project directory (default: %LOCALAPPDATA%\\InovanceAutoshopMcp\\backups). Backs up the full project before commit; returns backupId/backupPath.");
+                props["verify"] = Prop("boolean", "Run an isolated readback verification of the staged project before commit (default: true). A failed readback aborts with VERIFICATION_FAILED and the source project stays unchanged.");
+            }
+            else if (artifactTools.Contains(t.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                t.InputSchema["x-writeMode"] = "artifactOutput";
+                t.InputSchema["x-allowedInsideProject"] = t.Name == "autoshop_export_hmi_variables" ? "conditional" : "never";
+                t.InputSchema["x-allowedArtifactGlobs"] = ToArr(artifactGlobs);
+                t.InputSchema["x-requiresConfirm"] = false;
+            }
+            else if (t.Action is "create_project" or "build_project")
+            {
+                t.InputSchema["x-writeMode"] = t.Action == "create_project" ? "newProject" : "buildOutput";
+                t.InputSchema["x-allowedInsideProject"] = "always";
+                t.InputSchema["x-requiresConfirm"] = false;
+            }
+            else
+            {
+                t.InputSchema["x-writeMode"] = "readOnly";
+                t.InputSchema["x-allowedInsideProject"] = "never";
+                t.InputSchema["x-requiresConfirm"] = false;
+            }
+        }
+
+        tools.Add(new McpToolDefinition(
+            "autoshop_prepare_edit",
+            "prepare_edit",
+            "Prepare a transactional edit plan without touching the source project: whitelisted write-tool operations (upsert_*/delete_*/write_ladder_il/rename_pou/import_library/configure_*/convert_ladder_inplace) are replayed on a private staging clone; returns planId, expiry, baseline fingerprint, full backup (backupId/backupPath), writeMode/allowedWriteScope, expectedChangedFiles/expectedArtifacts, verification and destructive/requiresConfirm flags. Plans live under %LOCALAPPDATA%\\InovanceAutoshopMcp\\plans (override with AUTOSHOP_TX_HOME). Applying requires apply_edit with the same planId.",
+            Schema(new JsonObject
+            {
+                ["projectPath"] = Prop("string", "Target AutoShop project: .hcp file, project directory, or .hcpp archive."),
+                ["operations"] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["description"] = "Ordered write operations: [{ tool: 'upsert_st_pou', args: {...} }]. Only whitelisted write tools are allowed; every operation targets the plan project (a foreign projectPath is rejected).",
+                    ["items"] = new JsonObject
+                    {
+                        ["type"] = "object",
+                        ["properties"] = new JsonObject
+                        {
+                            ["tool"] = Prop("string", "Write tool name without the autoshop_ prefix, e.g. 'upsert_st_pou', 'upsert_variables', 'delete_variables', 'delete_pou', 'rename_pou'."),
+                            ["args"] = new JsonObject { ["type"] = "object", ["description"] = "Arguments for the write tool (projectPath is managed by the plan)." }
+                        },
+                        ["required"] = new JsonArray("tool")
+                    }
+                },
+                ["backupRoot"] = Prop("string", "Optional backup root outside the project directory (default: %LOCALAPPDATA%\\InovanceAutoshopMcp\\backups)."),
+                ["allowDestructive"] = Prop("boolean", "Pre-approve destructive operations (delete/overwrite) at prepare time; otherwise the plan sets requiresConfirm=true and apply_edit needs confirm=true."),
+                ["verify"] = Prop("boolean", "Run isolated readback verification of the staged result during prepare (default: true)."),
+                ["ttlMinutes"] = Prop("integer", "Plan validity in minutes (default: 30, 1..1440). Expired plans return PLAN_EXPIRED on apply.")
+            }, new[] { "projectPath", "operations" })
+        ));
+
+        tools.Add(new McpToolDefinition(
+            "autoshop_apply_edit",
+            "apply_edit",
+            "Apply a prepared edit plan to the source project with the P0-B transaction guarantees: project lock (PROJECT_LOCKED), baseline fingerprint check (PLAN_STALE), expiry check (PLAN_EXPIRED), destructive confirmation (CONFIRM_REQUIRED), replay on a fresh staging clone, comparison of every actual file change against the plan's expectedChangedFiles/expectedArtifacts (any undeclared change returns UNEXPECTED_SOURCE_MUTATION and nothing is committed), isolated readback verification, full backup first, then file-level commit with automatic rollback (APPLY_FAILED_ROLLED_BACK / APPLY_FAILED_ROLLBACK_FAILED). Returns changedFiles, beforeSha256/afterSha256, sourceFilesChanged, artifactsCreated/Overwritten/Deleted, unexpectedChanges, verification, rollback status and commitLogPath.",
+            Schema(new JsonObject
+            {
+                ["planId"] = Prop("string", "Plan id returned by autoshop_prepare_edit (e.g. 'plan-20261231-211500-ab12cd34')."),
+                ["confirm"] = Prop("boolean", "Required true when the plan is destructive and allowDestructive was not set at prepare time.")
+            }, new[] { "planId" })
+        ));
+
+        tools.Add(new McpToolDefinition(
+            "autoshop_cancel_edit",
+            "cancel_edit",
+            "Cancel (discard) an unapplied edit plan. Backups already created by prepare_edit are kept. Applied plans cannot be cancelled (returns PLAN_ALREADY_APPLIED; use restore_backup instead).",
+            Schema(new JsonObject
+            {
+                ["planId"] = Prop("string", "Plan id returned by autoshop_prepare_edit.")
+            }, new[] { "planId" })
+        ));
+
+        tools.Add(new McpToolDefinition(
+            "autoshop_restore_backup",
+            "restore_backup",
+            "Restore a project from a transaction backup: verifies the backup manifest/hashes first (BACKUP_MISMATCH if tampered), refuses cross-project restores, requires confirm=true (CONFIRM_REQUIRED), saves the current project as a pre-restore backup first, then restores every file and removes files created after the backup. Returns restoredFiles, removedFiles, beforeSha256/afterSha256, verifiedRestored and the pre-restore backup id.",
+            Schema(new JsonObject
+            {
+                ["backupId"] = Prop("string", "Backup id (e.g. 'bk-20261231-211500-ab12cd34') from prepare_edit, apply_edit or a previous write tool result."),
+                ["projectPath"] = Prop("string", "Project the backup belongs to (.hcp file, directory or .hcpp). Must match the backup manifest project directory."),
+                ["confirm"] = Prop("boolean", "Must be true: restoring overwrites project files."),
+                ["backupRoot"] = Prop("string", "Optional custom backup root used when the backup was created with a non-default backupRoot.")
+            }, new[] { "backupId", "projectPath", "confirm" })
+        ));
+        return tools;
     }
 
     private static IReadOnlyList<McpResourceDefinition> BuildResources()

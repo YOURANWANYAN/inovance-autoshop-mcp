@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#双架构全系列-plc-覆盖50-机型)
 [![Architecture](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#架构设计)
-[![MCP Tools](https://img.shields.io/badge/MCP-29%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-工具全览29-个工具)
+[![MCP Tools](https://img.shields.io/badge/MCP-33%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-工具全览29-个工具)
 
 </div>
 
@@ -19,7 +19,7 @@
 ## 🎯 为什么选择 `inovance-autoshop-mcp`？
 
 - **100% 零窗口、零弹窗无头运行**：严格采用 **BYOI（自带本机安装）** 合法开源架构，仓库**零捆绑任何厂商闭源二进制文件**。运行时由轻量 `.NET 8 x86` 无头工作进程动态加载你本机正版 AutoShop 编译引擎（`InterfaceMgr.dll`、`STCompiler.dll`、`H530Converter.dll`、`Converter.dll` 与 LLVM `StLang.exe`/`ld.lld.exe`），全程无界面闪烁、无低版本备份弹窗阻塞。
-- **29 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程；并可用只读工具做差异对比、交付验证与静态审查。
+- **33 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程；并可用只读工具做差异对比、交付验证与静态审查。
 - **完整 H530 运动控制与硬件组态**：
   - 支持脉冲轴 / 虚拟轴 / EtherCAT 伺服轴（`EtherCat.dat` + `MaxMCID`）与实时 `AxisMgrCallBack`，`MC_Power`、`MC_Home`、`MC_MoveAbsolute`、`MC_MoveRelative`、`MC_MoveVelocity`、`MC_Stop`、`MC_Reset` 原生 **0 错误编译**；
   - 支持以太网 IP/子网/网关/Modbus-TCP、COM0/COM1 RS485 Modbus-RTU 及 `GL20-*` 本地扩展模块（自动八进制 `X`/`Y` 编址）。
@@ -48,7 +48,7 @@
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - 无头 MFC90U CWinApp 宿主            |
-|  - 29 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
+|  - 33 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + 终端 CLI           |                              |  - H530 & H123U 原厂编译器 + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -96,7 +96,7 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 
 ---
 
-## 🔧 MCP 工具全览（29 个工具）
+## 🔧 MCP 工具全览（33 个工具）
 
 - **环境与指令反查**：`autoshop_doctor`、`autoshop_list_models`、`autoshop_search_instructions`
 - **工程与归档**：`autoshop_create_project`、`autoshop_inspect_project`、`autoshop_unpack_hcpp`、`autoshop_pack_hcpp`、`autoshop_import_library`
@@ -106,6 +106,12 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 - **真编译与 HMI 点表**：`autoshop_compile_project`、`autoshop_build_project`、`autoshop_export_hmi_tags`、`autoshop_export_hmi_variables`
   - `autoshop_export_hmi_tags`：默认只读——原生会话在临时副本中运行，不改源工程（`isolated:true`、`sourceModified:false`）；只有显式 `writeBack:true` 才沿用旧行为在工程目录内运行原生初始化并回写 `.gvt`/`.csv`/`varid.vid`/`VarAddrMap.am` 等文件，此时会先做全量备份（`backupRoot`，默认 `%LOCALAPPDATA%\InovanceAutoshopMcp\backups\`）并在返回中给出 `sourceModified`、`modifiedFiles`、`backupPath`。
   - `autoshop_export_hmi_variables`：无头、只读导出 AutoShop 原生“导出为HMI变量”/EasyMonitor CSV（GBK 无 BOM、CRLF、13 列 + 原生头部），按 `folder.txt` 解析目标 `folderName`（或显式 `tables`）并仅导出该文件夹表中全部叶子变量；数组/结构体逐元素/成员展开，地址保持原生 `UB`/`UW` 十六进制位地址与原生注释；`addressSync` = `auto`（默认，按内容指纹判断，指纹未变且上次编译成功时跳过编译，缓存在 `%LOCALAPPDATA%\InovanceAutoshopMcp\hmi-addr-cache`）/`always`/`never`；编译失败返回 `COMPILE_FAILED` 不导出；地址不可信时返回 `ADDR_UNALLOCATED`（变量不在 `VarNameAndAddr.csv`）或 `ADDR_CONFLICT`（位地址重叠）并拒绝导出。同目录临时文件原子替换；输出路径规则：默认必须位于源工程目录之外（否则 `OUTPUT_INSIDE_SOURCE`），`allowInsideProject=true` 时仅允许源工程内声明的产物路径（`exports/*.csv`、`exports/**/*.csv`、`hmi_exports/**`、`reports/**/*.csv`），且永不可覆盖已有工程文件（`SOURCE_FILE_OVERWRITE_FORBIDDEN`），UNC/设备路径返回 `UNSUPPORTED_PATH`；目标已存在且 `overwrite=false` 返回 `OUTPUT_EXISTS`，`overwrite=true` 时先备份旧文件到 `%LOCALAPPDATA%\InovanceAutoshopMcp\artifact-backups` 再覆盖并返回 `overwritten`/`targetBackupPath`/`sha256Before`（备份失败返回 `OVERWRITE_BACKUP_FAILED`）；`warnings` 始终包含一条 `FIXED_DEFAULTS:` 说明导出器固定常量（GUID 每次随机、变量组Id=1、采集周期=100ms、采集模式=1）。
+- **事务化写入（v1.4.0 新增）**：
+  - 所有改动源工程的写入工具（`upsert_*`、`delete_*`、`write_ladder_il`、`convert_ladder_inplace`、`rename_pou`、`import_library`、`configure_hardware`、`configure_motion_axes`）统一走事务层：预检 + 按工程加写锁（`PROJECT_LOCKED`）+ 全量范围备份 + 私有暂存副本执行 + 回读验证 + 文件级提交与失败回滚；可选参数 `dryRun`、`confirm`、`backupRoot`、`verify`；破坏性工具（`delete_variables`/`delete_pou`/`rename_pou`/`convert_ladder_inplace`）未传 `confirm=true` 返回 `CONFIRM_REQUIRED`。出现未声明文件变化返回 `UNEXPECTED_SOURCE_MUTATION` 且不提交；提交失败自动回滚并如实返回 `APPLY_FAILED_ROLLED_BACK` / `APPLY_FAILED_ROLLBACK_FAILED`。工具 schema 带机器可读元数据 `x-writeMode`、`x-allowedInsideProject`、`x-allowedArtifactGlobs`、`x-requiresConfirm`。多文件提交不宣称原子性（暂存文件 + 逐文件替换日志 + 回滚状态）。计划/备份/锁/提交日志位于 `%LOCALAPPDATA%\InovanceAutoshopMcp\{plans,backups,locks,commits}`（可用 `AUTOSHOP_TX_HOME` 覆盖）。
+  - `autoshop_prepare_edit`：在暂存副本上预演白名单写操作，只生成计划不写源工程；返回 `planId`、有效期、基线指纹、全量备份、`writeMode`/`allowedWriteScope`、`expectedChangedFiles`/`expectedArtifacts`、回读验证结果、`destructive`/`requiresConfirm`。
+  - `autoshop_apply_edit`：校验计划有效期（`PLAN_EXPIRED`）、工程锁（`PROJECT_LOCKED`）、基线指纹（`PLAN_STALE`）、破坏性确认（`CONFIRM_REQUIRED`）；在新暂存副本重放并逐文件比对计划（未声明变化 `UNEXPECTED_SOURCE_MUTATION`；原生会话元数据文件如 `.vi/.foid/.vid/.hcp` 每次重生成字节不同记 `PLAN_HASH_DRIFT` 警告）；回读验证后备份并在文件级提交，失败自动回滚。返回 `changedFiles`、`beforeSha256`/`afterSha256`、`sourceFilesChanged`、`artifactsCreated/Overwritten/Deleted`、`unexpectedChanges`、`verification`、`rollback`、`commitLogPath`。
+  - `autoshop_cancel_edit`：废弃未应用计划（保留已有备份；已应用计划返回 `PLAN_ALREADY_APPLIED`）。
+  - `autoshop_restore_backup`：先校验备份清单与哈希（篡改返回 `BACKUP_MISMATCH`）、拒绝跨工程恢复、需 `confirm=true`，先把当前工程另存为恢复前备份再恢复（新增/修改/删除全部回到备份状态），返回 `restoredFiles`、`removedFiles`、`beforeSha256`/`afterSha256`、`verifiedRestored`。
 - **只读验证（v1.3.0 新增）**：
   - `autoshop_diff_project`：只读对比工程与基线（目录 / `.hcp` / `.hcpp`），同时输出原始文件层（全部文件的大小 / SHA-256 / mtime，含新增/删除/修改）与语义层（POU、变量、结构体、枚举、硬件、运动轴、文件夹映射）；可选 JSON/HTML 报告，报告路径不得位于源工程或基线内（`OUTPUT_EXISTS` / `OUTPUT_INSIDE_SOURCE`）。
   - `autoshop_verify_project`：只读交付验证。在隔离临时副本上分别做回读（模型/文件/POU/变量/结构体/枚举/轴/文件夹）与独立原生编译，并在前后对源目录做指纹校验；必需检查失败或被跳过时绝不通过（`VERIFICATION_FAILED` / `VERIFICATION_INCOMPLETE`）；可选基线差异与 JSON/HTML 报告。

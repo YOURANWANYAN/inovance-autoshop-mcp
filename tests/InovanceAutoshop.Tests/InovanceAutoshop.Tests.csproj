@@ -22,5 +22,6 @@
     <Compile Include="..\..\src\InovanceAutoshop.Worker\InstructionAndHmiCatalog.cs" Link="Shared\InstructionAndHmiCatalog.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\HmiVariableExportRules.cs" Link="Shared\HmiVariableExportRules.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\ProjectVerifyRules.cs" Link="Shared\ProjectVerifyRules.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\ProjectTransactionRules.cs" Link="Shared\ProjectTransactionRules.cs" />
   </ItemGroup>
 </Project>

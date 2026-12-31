@@ -1,7 +1,7 @@
 ---
 name: inovance-autoshop
 description: Zero-GUI headless MCP engineering workflow for Inovance AutoShop PLCs (H5U, Easy500/300, H3U/H2U/H1U, ITU7000) covering hardware, motion axes, MC_*, IEC types, LD/ST/FB/FC/INT, native compilation, variable-table data values, and HMI export.
-version: 1.3.0
+version: 1.4.0
 author: Open Source Industrial MCP
 license: MIT
 platforms: [windows]
@@ -16,6 +16,8 @@ metadata:
 > **Branch additions (`pr/headless-compile-fixes`, post-v1.0):** offline variable-table data-value tools (`数据值1~4`), native HMI variable EasyMonitor CSV export (`autoshop_export_hmi_variables`), H530 new-project system-library registration, ladder conversion/EXECUTE/STB preservation fixes, and native compile/LD hardening. See §§5–7.
 >
 > **v1.3.0 additions:** read-only verification tools `autoshop_diff_project`, `autoshop_verify_project`, `autoshop_review_project` (see §6.1). They never open a native session on the source directory (isolated `%TEMP%` copies only), return the unified envelope `{ ok, code, projectPath, warnings, summary, evidence, reportPath }` with `evidence.toolVersion = "1.3.0"`, and never replace native compilation or on-site PLC verification.
+>
+> **v1.4.0 additions (P0-B transaction layer):** every source-mutating tool runs on a private staging clone and commits through a full backup + file-level replace log with rollback; optional args `dryRun`, `confirm`, `backupRoot`, `verify`. New tools `autoshop_prepare_edit`, `autoshop_apply_edit`, `autoshop_cancel_edit`, `autoshop_restore_backup` (see §6.2). Tool schemas carry `x-writeMode`, `x-allowedInsideProject`, `x-allowedArtifactGlobs`, `x-requiresConfirm`.
 
 ## When to Use
 
@@ -130,7 +132,16 @@ AutoShop variable tables keep **declaration initial values / RETAIN attributes**
   - Rule ids: `MULTI_WRITE`, `UNDEFINED_VARIABLE`, `UNDEFINED_FB`, `UNDEFINED_MEMBER`, `CALL_ARG_MISMATCH`, `AXIS_MISMATCH`, `AXIS_OUT_OF_RANGE`, `VAR_ADDR_DUPLICATE`, `VAR_ADDR_OVERLAP`, `FOLDER_MISMATCH`, `HMI_UNEXPECTED_TABLE`, `EXPANSION_DUPLICATE`, `EXPANSION_ADDR_CONFLICT`.
   - Every finding carries `ruleId`, `severity`, `location`, `file`, optional `line`/`address`, `snippet`, `message`. `summary.staticReviewDisclaimer` states that static review cannot replace native compilation and on-site verification; `autoFixApplied` and `projectModified` are always `false`.
 
-### 6.2 Important boundaries
+### 6.2 Transactional write tools (v1.4.0)
+
+- All of `upsert_enums`, `upsert_structs`, `upsert_variables`, `upsert_variable_data_values`, `delete_variables`, `write_ladder_il`, `convert_ladder_inplace`, `upsert_st_pou`, `delete_pou`, `rename_pou`, `import_library`, `configure_motion_axes`, `configure_hardware` are wrapped by the transaction layer: `PROJECT_LOCKED` (per-project lock under `%LOCALAPPDATA%\\InovanceAutoshopMcp\\locks`, stale locks older than 10 min cleaned), full scoped backup, staging clone, readback verification (`verify`, default true), file-level commit with rollback. Destructive tools (`delete_variables`, `delete_pou`, `rename_pou`, `convert_ladder_inplace`) require `confirm=true` (`CONFIRM_REQUIRED`). Results keep the tool fields and add `transaction { applied, dryRun, backupId, backupPath, rollbackAvailable, changedFiles, sourceFilesChanged, artifactsCreated/Overwritten/Deleted, unexpectedChanges, verification, rollback, commitLogPath, baselineFingerprint, afterFingerprint }` plus top-level aliases.
+- `autoshop_prepare_edit { projectPath, operations: [{ tool, args }], backupRoot?, allowDestructive?, verify?, ttlMinutes? }` replays whitelisted writes on a staging clone only and returns `planId` (stored in `%LOCALAPPDATA%\\InovanceAutoshopMcp\\plans`), `expiresAtUtc`, `baselineFingerprint`, `expectedChangedFiles`/`expectedArtifacts`, `destructive`/`requiresConfirm`, `backupId`/`backupPath`. Source project is untouched.
+- `autoshop_apply_edit { planId, confirm? }` checks expiry (`PLAN_EXPIRED`), lock (`PROJECT_LOCKED`), baseline fingerprint (`PLAN_STALE`), destructive confirm (`CONFIRM_REQUIRED`), replays on a fresh staging clone, rejects undeclared changes (`UNEXPECTED_SOURCE_MUTATION`, nothing committed) and missing planned changes (`PLAN_STALE`), reports `PLAN_HASH_DRIFT` warnings for regenerated native metadata files, verifies, backs up and commits; commit failure rolls back (`APPLY_FAILED_ROLLED_BACK` / `APPLY_FAILED_ROLLBACK_FAILED`). Returns `changedFiles`, `beforeSha256`, `afterSha256`, `sourceFilesChanged`, `artifactsCreated/Overwritten/Deleted`, `unexpectedChanges`, `verification`, `rollback`, `commitLogPath`. Applied plans return `PLAN_ALREADY_APPLIED`.
+- `autoshop_cancel_edit { planId }` deletes an unapplied plan; backups are kept.
+- `autoshop_restore_backup { backupId, projectPath, confirm, backupRoot? }` verifies the manifest/hashes (`BACKUP_MISMATCH`), rejects cross-project restores, requires `confirm=true`, saves a pre-restore backup first, then restores files/removes later files and returns `restoredFiles`, `removedFiles`, `verifiedRestored`.
+- Never claim multi-file atomicity: commits are staged files + per-file replace log + rollback status. Never run write tools directly on the live project when validating; use a disposable copy.
+
+### 6.3 Important boundaries
 
 - The per-table `<tableName>.csv` with `vertion / checkposition / FullName / Vaule1 / _var_begin` is **AutoShop internal cache**, not the 10-column UI import/export format. Do not import it as a UI export file.
 - The data-value tools do not validate AutoShop type/range semantics and do not change `RETAIN` or initial values. Check `.hcp` is not locked by a running AutoShop before writing.

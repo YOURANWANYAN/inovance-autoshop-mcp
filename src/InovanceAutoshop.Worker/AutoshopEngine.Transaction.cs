@@ -1,0 +1,1138 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace InovanceAutoshop.Worker;
+
+// ============================================================================
+// P0-B transaction layer: safe-write wrapper for source-mutating tools plus
+// prepare_edit / apply_edit / cancel_edit / restore_backup.
+//
+// Every source-mutating tool runs on a private staging clone; the source
+// project is only touched at commit time (file-level temp+replace with a full
+// backup taken first). Any unexpected file change, failed readback or failed
+// commit leaves the source project unchanged or restored from backup.
+// ============================================================================
+
+public sealed unsafe partial class AutoshopEngine
+{
+    private sealed class TxVerificationOutcome
+    {
+        public bool Performed { get; set; }
+        public bool Passed { get; set; } = true;
+        public string Method { get; set; } = "readback";
+        public string? Reason { get; set; }
+        public Dictionary<string, object?> Details { get; set; } = new();
+
+        public JsonObject ToJson()
+        {
+            var o = new JsonObject
+            {
+                ["performed"] = Performed,
+                ["passed"] = Performed && Passed,
+                ["method"] = Method
+            };
+            if (!string.IsNullOrEmpty(Reason)) o["reason"] = Reason;
+            if (Performed) o["details"] = JsonSerializer.SerializeToNode(Details, ReportJsonOptions);
+            return o;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Handler lookup for transactional write tools
+    // ------------------------------------------------------------------
+
+    private bool TryGetWriteHandler(string tool, out Func<JsonElement, object> handler)
+    {
+        switch (tool)
+        {
+            case "upsert_enums": handler = HandleUpsertEnums; return true;
+            case "upsert_structs": handler = HandleUpsertStructs; return true;
+            case "upsert_variables": handler = HandleUpsertVariables; return true;
+            case "upsert_variable_data_values": handler = HandleUpsertVariableDataValues; return true;
+            case "delete_variables": handler = HandleDeleteVariables; return true;
+            case "write_ladder_il": handler = HandleWriteLadderIl; return true;
+            case "convert_ladder_inplace": handler = HandleConvertLadderInplace; return true;
+            case "upsert_st_pou": handler = HandleUpsertStPou; return true;
+            case "delete_pou": handler = HandleDeletePou; return true;
+            case "rename_pou": handler = HandleRenamePou; return true;
+            case "import_library": handler = HandleImportLibrary; return true;
+            case "configure_motion_axes": handler = HandleConfigureMotionAxes; return true;
+            case "configure_hardware": handler = HandleConfigureHardware; return true;
+            default: handler = null!; return false;
+        }
+    }
+
+    private object HandleTransactionalAction(string action, JsonElement args)
+    {
+        if (!TryGetWriteHandler(action, out Func<JsonElement, object> handler))
+            return new { ok = false, code = TransactionCodes.InvalidArgument, error = $"INVALID_ARGUMENT: '{action}' is not a transactional write tool." };
+        return RunTransactionalWrite(action, args, handler);
+    }
+
+    // ------------------------------------------------------------------
+    // Small JSON helpers
+    // ------------------------------------------------------------------
+
+    private static JsonArray TxStrArray(IEnumerable<string> items)
+    {
+        var arr = new JsonArray();
+        foreach (string s in items) arr.Add(s);
+        return arr;
+    }
+
+    private static JsonNode? TxToNode(object? result)
+    {
+        if (result == null) return null;
+        if (result is JsonNode jn) return jn;
+        return JsonSerializer.SerializeToNode(result, ReportJsonOptions);
+    }
+
+    private static JsonObject TxError(string code, string? message, string tool, object? extra = null)
+    {
+        var o = new JsonObject
+        {
+            ["ok"] = false,
+            ["code"] = code,
+            ["error"] = message ?? code,
+            ["tool"] = tool,
+            ["toolVersion"] = TransactionCodes.ToolVersion
+        };
+        if (extra != null && JsonSerializer.SerializeToNode(extra, ReportJsonOptions) is JsonObject eo)
+        {
+            foreach (var kv in eo.ToList())
+            {
+                eo.Remove(kv.Key);
+                o[kv.Key] = kv.Value;
+            }
+        }
+        return o;
+    }
+
+    private static JsonElement TxRewriteArgsForStaging(JsonElement args, string stagedProjectPath)
+    {
+        JsonObject node = args.ValueKind == JsonValueKind.Object
+            ? JsonNode.Parse(args.GetRawText())!.AsObject()
+            : new JsonObject();
+        node["projectPath"] = stagedProjectPath;
+        foreach (string k in new[] { "dryRun", "backupRoot", "confirm", "verify", "ttlMinutes", "planId" })
+            node.Remove(k);
+        using JsonDocument doc = JsonDocument.Parse(node.ToJsonString());
+        return doc.RootElement.Clone();
+    }
+
+    private static JsonObject TxChangeDetail(FileChange c)
+    {
+        return new JsonObject
+        {
+            ["path"] = c.RelativePath,
+            ["changeType"] = c.ChangeType,
+            ["beforeSizeBytes"] = c.BeforeSizeBytes,
+            ["afterSizeBytes"] = c.AfterSizeBytes,
+            ["beforeSha256"] = c.BeforeSha256,
+            ["afterSha256"] = c.AfterSha256
+        };
+    }
+
+    private static JsonArray TxChangeDetails(IEnumerable<FileChange> changes)
+    {
+        var arr = new JsonArray();
+        foreach (var c in changes) arr.Add(TxChangeDetail(c));
+        return arr;
+    }
+
+    // ------------------------------------------------------------------
+    // Verification: readback on an isolated copy of the staged project
+    // ------------------------------------------------------------------
+
+    private TxVerificationOutcome VerifyStagedProject(TransactionProjectScope scope, string stagingRoot, string stagingDir, List<string> warnings)
+    {
+        var outcome = new TxVerificationOutcome { Performed = true, Passed = false, Method = "readback" };
+        string verifyRoot = Path.Combine(stagingRoot, "verify-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            StagingWorkspace.CopyDirectory(stagingDir, verifyRoot);
+            string hcpRel = scope.StagedHcpRelativePath();
+            string hcpPath = Path.Combine(verifyRoot, hcpRel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(hcpPath))
+            {
+                outcome.Reason = $"readback: staged project file not found: {hcpRel}";
+                return outcome;
+            }
+            var ws = new ProjectWorkspaceContext
+            {
+                HcpPath = hcpPath,
+                ProjectDir = verifyRoot,
+                ProjectName = Path.GetFileNameWithoutExtension(hcpPath),
+                AutoPackHcpp = false
+            };
+            var vWarnings = new List<string>();
+            string oldCwd = Directory.GetCurrentDirectory();
+            try
+            {
+                ProjectModel model = ReadProjectModel(ws, vWarnings);
+                var missingPous = model.Pous.Where(p => !p.Exists).Select(p => p.Name).ToList();
+                outcome.Details["pouCount"] = model.Pous.Count;
+                outcome.Details["variableCount"] = model.Variables.Count;
+                outcome.Details["structCount"] = model.Structs.Count;
+                outcome.Details["enumCount"] = model.Enums.Count;
+                outcome.Details["missingRequiredFiles"] = model.MissingRequiredFiles;
+                outcome.Details["missingPous"] = missingPous;
+                outcome.Passed = model.MissingRequiredFiles.Count == 0 && missingPous.Count == 0;
+                if (!outcome.Passed)
+                    outcome.Reason = $"readback failed: {model.MissingRequiredFiles.Count} missing required file(s), {missingPous.Count} unreadable POU(s)";
+            }
+            finally
+            {
+                try { Directory.SetCurrentDirectory(oldCwd); } catch { }
+            }
+            if (vWarnings.Count > 0)
+                warnings.AddRange(vWarnings.Take(10).Select(w => "readback: " + w));
+            return outcome;
+        }
+        catch (Exception ex)
+        {
+            outcome.Passed = false;
+            outcome.Reason = "readback failed: " + ex.Message;
+            return outcome;
+        }
+        finally
+        {
+            StagingWorkspace.DeleteRoot(verifyRoot);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Transaction result builders
+    // ------------------------------------------------------------------
+
+    private JsonObject BuildTxSummary(
+        string tool,
+        bool dryRun,
+        bool applied,
+        BackupManifest? backup,
+        DirectorySnapshot baseline,
+        DirectorySnapshot after,
+        FileDiff diff,
+        TransactionRules.ChangeClassification cls,
+        TxVerificationOutcome ver,
+        CommitResult? commit,
+        JsonObject? rollback,
+        string? planId = null)
+    {
+        var tx = new JsonObject
+        {
+            ["tool"] = tool,
+            ["toolVersion"] = TransactionCodes.ToolVersion,
+            ["writeMode"] = WriteToolCatalog.IsSourceMutator(tool) ? WriteToolCatalog.Get(tool).WriteMode : "sourceMutation",
+            ["dryRun"] = dryRun,
+            ["applied"] = applied,
+            ["sourceUntouched"] = !applied,
+            ["planId"] = planId,
+            ["backupId"] = backup?.BackupId,
+            ["backupPath"] = backup?.BackupPath,
+            ["rollbackAvailable"] = backup != null,
+            ["baselineFingerprint"] = baseline.Fingerprint,
+            ["beforeSha256"] = baseline.Fingerprint,
+            ["afterFingerprint"] = after.Fingerprint,
+            ["afterSha256"] = after.Fingerprint,
+            ["baselineFileCount"] = baseline.Files.Count,
+            ["changedFiles"] = TxStrArray(cls.All.Select(c => c.RelativePath)),
+            ["sourceFilesChanged"] = TxStrArray(cls.SourceChanged.Select(c => c.RelativePath)),
+            ["artifactsCreated"] = TxStrArray(cls.ArtifactsCreated.Select(c => c.RelativePath)),
+            ["artifactsOverwritten"] = TxStrArray(cls.ArtifactsOverwritten.Select(c => c.RelativePath)),
+            ["artifactsDeleted"] = TxStrArray(cls.ArtifactsDeleted.Select(c => c.RelativePath)),
+            ["unexpectedChanges"] = new JsonArray(),
+            ["changes"] = TxChangeDetails(cls.All),
+            ["verification"] = ver.ToJson(),
+            ["rollback"] = rollback != null
+                ? rollback.DeepClone()
+                : new JsonObject
+                {
+                    ["performed"] = false,
+                    ["rolledBack"] = false,
+                    ["rollbackFailed"] = false
+                }
+        };
+        if (commit != null)
+        {
+            tx["commit"] = new JsonObject
+            {
+                ["ok"] = commit.Ok,
+                ["appliedFiles"] = TxStrArray(commit.AppliedFiles)
+            };
+        }
+        return tx;
+    }
+
+    private JsonObject TxUnexpected(string tool, TransactionRules.ChangeClassification cls, DirectorySnapshot baseline, TransactionProjectScope scope)
+    {
+        return TxError(TransactionCodes.UnexpectedSourceMutation,
+            $"UNEXPECTED_SOURCE_MUTATION: '{tool}' changed {cls.Unexpected.Count} file(s) outside its declared write scope ({string.Join(", ", cls.Unexpected.Select(c => c.RelativePath).Take(8))}{(cls.Unexpected.Count > 8 ? ", ..." : "")}). Nothing was committed; the source project is unchanged.",
+            tool,
+            new
+            {
+                applied = false,
+                committed = false,
+                sourceUntouched = true,
+                baselineFingerprint = baseline.Fingerprint,
+                unexpectedChanges = cls.Unexpected.Select(c => new { path = c.RelativePath, changeType = c.ChangeType, beforeSizeBytes = c.BeforeSizeBytes, afterSizeBytes = c.AfterSizeBytes, beforeSha256 = c.BeforeSha256, afterSha256 = c.AfterSha256 }),
+                unexpectedChangeDetails = cls.Unexpected,
+                declaredChanges = cls.All.Where(c => !cls.Unexpected.Contains(c)).Select(c => c.RelativePath)
+            });
+    }
+
+    private JsonObject TxVerificationFailed(string tool, TxVerificationOutcome ver, TransactionRules.ChangeClassification cls)
+    {
+        return TxError(TransactionCodes.VerificationFailed,
+            $"VERIFICATION_FAILED: staged readback verification failed ({ver.Reason}); nothing was committed to the source project (auto-rollback: source untouched).",
+            tool,
+            new
+            {
+                applied = false,
+                sourceUntouched = true,
+                rolledBack = true,
+                rollbackFailed = false,
+                verification = ver,
+                changes = cls.All.Select(c => new { path = c.RelativePath, changeType = c.ChangeType, beforeSha256 = c.BeforeSha256, afterSha256 = c.AfterSha256 })
+            });
+    }
+
+    private static JsonObject TxAttachTransaction(JsonNode? resultNode, JsonObject tx)
+    {
+        JsonObject root;
+        if (resultNode is JsonObject jo)
+        {
+            root = jo;
+        }
+        else
+        {
+            root = new JsonObject { ["ok"] = true, ["result"] = resultNode };
+        }
+        root["transaction"] = tx;
+        // Convenience aliases at top level (task book §3.3: return backup path and rollbackAvailable).
+        foreach (string key in new[] { "applied", "dryRun", "sourceUntouched", "backupId", "backupPath", "rollbackAvailable", "changedFiles", "sourceFilesChanged", "baselineFingerprint", "afterFingerprint", "beforeSha256", "afterSha256", "commitLogPath", "verification" })
+        {
+            if (tx[key] != null) root[key] = tx[key]!.DeepClone();
+        }
+        return root;
+    }
+
+    // ------------------------------------------------------------------
+    // Direct write tool wrapper: handler(args) -> run on staging -> commit
+    // ------------------------------------------------------------------
+
+    private object RunTransactionalWrite(string tool, JsonElement args, Func<JsonElement, object> handler)
+    {
+        var store = new TransactionStore();
+        try
+        {
+            WriteToolMeta meta = WriteToolCatalog.Get(tool);
+            string rawProject = GetStr(args, "projectPath") ?? "";
+            TransactionProjectScope scope = TransactionScopeRules.Resolve(rawProject);
+            bool dryRun = GetBool(args, "dryRun", defaultValue: false);
+            bool confirm = GetBool(args, "confirm", defaultValue: false);
+            bool verify = GetBool(args, "verify", defaultValue: true);
+
+            if (meta.RequiresConfirm && !confirm && !dryRun)
+                throw new TransactionException(TransactionCodes.ConfirmRequired,
+                    $"CONFIRM_REQUIRED: '{tool}' is a destructive write tool (deletes/overwrites project content). Re-run with confirm=true, or use dryRun=true to preview without changing the source project.");
+
+            string backupRoot = store.ResolveBackupRoot(GetStr(args, "backupRoot"), scope.RootDir);
+            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquire(store.LocksDir, scope.RootDir, "write:" + tool, out string? lockError);
+            if (writeLock == null)
+                throw new TransactionException(TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED: project is locked by another write transaction.");
+
+            try
+            {
+                DirectorySnapshot baseline = TransactionRules.CaptureScope(scope, scope.RootDir);
+                string stagingRoot = StagingWorkspace.CreateRoot();
+                try
+                {
+                    string stagingDir = StagingWorkspace.CloneScope(scope, stagingRoot);
+                    string stagedProjectPath = scope.StagedProjectPath(stagingDir);
+                    JsonElement stagedArgs = TxRewriteArgsForStaging(args, stagedProjectPath);
+
+                    JsonNode? resultNode;
+                    var warnings = new List<string>();
+                    try
+                    {
+                        object inner = handler(stagedArgs);
+                        resultNode = TxToNode(inner);
+                    }
+                    catch (Exception ex)
+                    {
+                        return TxError(TransactionCodes.ApplyFailedRolledBack,
+                            $"APPLY_FAILED_ROLLED_BACK: '{tool}' failed before commit: {ex.Message}. No source file was modified.",
+                            tool,
+                            new
+                            {
+                                applied = false,
+                                sourceUntouched = true,
+                                rolledBack = true,
+                                rollbackFailed = false,
+                                baselineFingerprint = baseline.Fingerprint
+                            });
+                    }
+
+                    bool innerOk = resultNode is JsonObject rj && rj["ok"] is JsonValue v && v.TryGetValue<bool>(out bool b) && b;
+                    if (!innerOk)
+                    {
+                        // The tool reported a business failure (not found, invalid input...). Source was never touched.
+                        var failTx = new JsonObject
+                        {
+                            ["tool"] = tool,
+                            ["dryRun"] = dryRun,
+                            ["applied"] = false,
+                            ["sourceUntouched"] = true,
+                            ["rolledBack"] = true,
+                            ["rollbackFailed"] = false,
+                            ["baselineFingerprint"] = baseline.Fingerprint,
+                            ["afterFingerprint"] = baseline.Fingerprint
+                        };
+                        if (resultNode is JsonObject fo)
+                        {
+                            fo["transaction"] = failTx;
+                            return fo;
+                        }
+                        return TxError(TransactionCodes.ApplyFailedRolledBack, $"'{tool}' returned a non-ok result; nothing was committed.", tool, new { result = resultNode, transaction = failTx });
+                    }
+
+                    DirectorySnapshot staged = TransactionRules.CaptureScope(scope, stagingDir);
+                    FileDiff diff = ProjectSnapshotRules.Diff(baseline, staged);
+                    TransactionRules.ChangeClassification cls = TransactionRules.Classify(diff, meta.AllowedSourceGlobs, meta.AllowedArtifactGlobs);
+                    if (cls.HasUnexpected) return TxUnexpected(tool, cls, baseline, scope);
+
+                    TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
+                    if (verify)
+                    {
+                        ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
+                        if (!ver.Passed) return TxVerificationFailed(tool, ver, cls);
+                    }
+
+                    if (dryRun)
+                    {
+                        JsonObject txDry = BuildTxSummary(tool, dryRun: true, applied: false, backup: null, baseline, staged, diff, cls, ver, null, null);
+                        txDry["warnings"] = TxStrArray(warnings);
+                        return TxAttachTransaction(resultNode, txDry);
+                    }
+
+                    if (!diff.HasChanges)
+                    {
+                        JsonObject txNoop = BuildTxSummary(tool, dryRun: false, applied: false, backup: null, baseline, baseline, diff, cls, ver, null, null);
+                        txNoop["note"] = "no changes produced by the tool; nothing was committed and no backup was created";
+                        txNoop["warnings"] = TxStrArray(warnings);
+                        return TxAttachTransaction(resultNode, txNoop);
+                    }
+
+                    BackupManifest backup = ProjectBackupStore.Create(backupRoot, scope.RootDir, scope.MatchesScope, "pre-" + tool, tool);
+                    CommitResult commit = TransactionCommitter.Commit(scope, stagingDir, scope.RootDir, backup.BackupPath, baseline, diff, null);
+                    if (!commit.Ok)
+                    {
+                        string code = commit.RollbackFailed ? TransactionCodes.ApplyFailedRollbackFailed : TransactionCodes.ApplyFailedRolledBack;
+                        return TxError(code,
+                            $"{code}: commit of '{tool}' failed at {commit.FailedStep} '{commit.FailedFile}': {commit.Error}. Rollback {(commit.RollbackFailed ? "FAILED - manual recovery required" : "succeeded - source restored to baseline")}.",
+                            tool,
+                            new
+                            {
+                                applied = false,
+                                committed = false,
+                                rolledBack = commit.RolledBack,
+                                rollbackFailed = commit.RollbackFailed,
+                                failedStep = commit.FailedStep,
+                                failedFile = commit.FailedFile,
+                                backupId = backup.BackupId,
+                                backupPath = backup.BackupPath,
+                                baselineFingerprint = baseline.Fingerprint,
+                                appliedFiles = commit.AppliedFiles
+                            });
+                    }
+
+                    DirectorySnapshot after = TransactionRules.CaptureScope(scope, scope.RootDir);
+                    var commitLog = new
+                    {
+                        kind = "direct-commit",
+                        tool,
+                        projectPath = scope.InputPath,
+                        projectDir = scope.RootDir,
+                        backupId = backup.BackupId,
+                        backupPath = backup.BackupPath,
+                        baselineFingerprint = baseline.Fingerprint,
+                        afterFingerprint = after.Fingerprint,
+                        changedFiles = cls.All.Select(c => c.RelativePath),
+                        sourceFilesChanged = cls.SourceChanged.Select(c => c.RelativePath),
+                        committedUtc = DateTime.UtcNow.ToString("o")
+                    };
+                    string commitLogPath = store.WriteCommitLog("commit", commitLog);
+                    JsonObject txOk = BuildTxSummary(tool, dryRun: false, applied: true, backup, baseline, after, diff, cls, ver, commit, null);
+                    txOk["commitLogPath"] = commitLogPath;
+                    txOk["warnings"] = TxStrArray(warnings);
+                    return TxAttachTransaction(resultNode, txOk);
+                }
+                finally
+                {
+                    StagingWorkspace.DeleteRoot(stagingRoot);
+                }
+            }
+            finally
+            {
+                writeLock.Dispose();
+            }
+        }
+        catch (TransactionException tex)
+        {
+            return TxError(tex.Code, tex.Message, tool);
+        }
+        catch (Exception ex)
+        {
+            return TxError(TransactionCodes.InternalError, $"INTERNAL_ERROR: {ex.Message}", tool);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // prepare_edit
+    // ------------------------------------------------------------------
+
+    private bool TxRunOperationList(List<PlanOperation> ops, TransactionProjectScope scope, string stagingDir, List<JsonNode?> results, out int failedIndex, out string error)
+    {
+        failedIndex = -1;
+        error = "";
+        string stagedProjectPath = scope.StagedProjectPath(stagingDir);
+        for (int i = 0; i < ops.Count; i++)
+        {
+            PlanOperation op = ops[i];
+            if (!TryGetWriteHandler(op.Tool, out Func<JsonElement, object> handler))
+            {
+                failedIndex = i;
+                error = $"unknown write tool '{op.Tool}'";
+                return false;
+            }
+            JsonObject? opArgs;
+            try { opArgs = JsonNode.Parse(op.ArgsJson)?.AsObject(); }
+            catch (Exception ex) { failedIndex = i; error = $"invalid args JSON for '{op.Tool}': {ex.Message}"; return false; }
+            if (opArgs == null) { failedIndex = i; error = $"empty args for '{op.Tool}'"; return false; }
+            opArgs["projectPath"] = stagedProjectPath;
+            foreach (string k in new[] { "dryRun", "backupRoot", "confirm", "verify", "ttlMinutes", "planId" })
+                opArgs.Remove(k);
+            using JsonDocument doc = JsonDocument.Parse(opArgs.ToJsonString());
+            try
+            {
+                object r = handler(doc.RootElement);
+                JsonNode? node = TxToNode(r);
+                results.Add(node);
+                bool ok = node is JsonObject jo && jo["ok"] is JsonValue v && v.TryGetValue<bool>(out bool b) && b;
+                if (!ok)
+                {
+                    string snippet = node?.ToJsonString() ?? "null";
+                    if (snippet.Length > 400) snippet = snippet[..400] + "...";
+                    failedIndex = i;
+                    error = $"operation #{i + 1} ('{op.Tool}') returned ok=false: {snippet}";
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                failedIndex = i;
+                error = $"operation #{i + 1} ('{op.Tool}') threw: {ex.Message}";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private object HandlePrepareEdit(JsonElement args)
+    {
+        var store = new TransactionStore();
+        const string toolName = "prepare_edit";
+        try
+        {
+            string rawProject = GetStr(args, "projectPath") ?? "";
+            TransactionProjectScope scope = TransactionScopeRules.Resolve(rawProject);
+            if (!args.TryGetProperty("operations", out JsonElement opsEl) || opsEl.ValueKind != JsonValueKind.Array || opsEl.GetArrayLength() == 0)
+                throw new TransactionException(TransactionCodes.InvalidArgument, "INVALID_ARGUMENT: 'operations' must be a non-empty array of { tool, args }.");
+
+            var planOps = new List<PlanOperation>();
+            int idx = 0;
+            foreach (JsonElement opEl in opsEl.EnumerateArray())
+            {
+                idx++;
+                if (opEl.ValueKind != JsonValueKind.Object)
+                    throw new TransactionException(TransactionCodes.InvalidArgument, $"INVALID_ARGUMENT: operation #{idx} must be an object {{ tool, args }}.");
+                string tool = (GetStr(opEl, "tool") ?? "").Trim();
+                if (!WriteToolCatalog.IsSourceMutator(tool))
+                    throw new TransactionException(TransactionCodes.InvalidArgument,
+                        $"INVALID_ARGUMENT: operation #{idx} uses tool '{tool}', which is not in the transactional write whitelist ({string.Join(", ", WriteToolCatalog.SourceMutatingTools)}).");
+                JsonObject opArgs;
+                if (opEl.TryGetProperty("args", out JsonElement a) && a.ValueKind == JsonValueKind.Object)
+                    opArgs = JsonNode.Parse(a.GetRawText())!.AsObject();
+                else
+                    opArgs = new JsonObject();
+                if (opArgs.ContainsKey("projectPath") && !string.Equals(opArgs["projectPath"]?.GetValue<string>(), rawProject, StringComparison.OrdinalIgnoreCase))
+                    throw new TransactionException(TransactionCodes.InvalidArgument,
+                        $"INVALID_ARGUMENT: operation #{idx} ('{tool}') sets a different projectPath; every operation must target the plan project ('{rawProject}').");
+                opArgs["projectPath"] = rawProject;
+                planOps.Add(new PlanOperation { Tool = tool, ArgsJson = opArgs.ToJsonString() });
+            }
+
+            bool allowDestructive = GetBool(args, "allowDestructive", defaultValue: false);
+            bool verify = GetBool(args, "verify", defaultValue: true);
+            int ttlMinutes = GetNullableInt(args, "ttlMinutes") ?? 30;
+            if (ttlMinutes < 1 || ttlMinutes > 1440)
+                throw new TransactionException(TransactionCodes.InvalidArgument, "INVALID_ARGUMENT: ttlMinutes must be between 1 and 1440.");
+
+            string backupRoot = store.ResolveBackupRoot(GetStr(args, "backupRoot"), scope.RootDir);
+            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquire(store.LocksDir, scope.RootDir, "prepare_edit", out string? lockError);
+            if (writeLock == null)
+                throw new TransactionException(TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
+
+            try
+            {
+                DirectorySnapshot baseline = TransactionRules.CaptureScope(scope, scope.RootDir);
+                string stagingRoot = StagingWorkspace.CreateRoot();
+                try
+                {
+                    string stagingDir = StagingWorkspace.CloneScope(scope, stagingRoot);
+                    var opResults = new List<JsonNode?>();
+                    if (!TxRunOperationList(planOps, scope, stagingDir, opResults, out int failedIdx, out string opError))
+                    {
+                        return TxError(TransactionCodes.PrepareFailed,
+                            $"PREPARE_FAILED: {opError}. No plan was created and the source project is unchanged.",
+                            toolName,
+                            new { failedOperationIndex = failedIdx, operationResults = opResults, applied = false, sourceUntouched = true });
+                    }
+
+                    DirectorySnapshot staged = TransactionRules.CaptureScope(scope, stagingDir);
+                    FileDiff diff = ProjectSnapshotRules.Diff(baseline, staged);
+                    string[] sourceGlobs = planOps.SelectMany(o => WriteToolCatalog.Get(o.Tool).AllowedSourceGlobs).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    string[] artifactGlobs = Array.Empty<string>();
+                    TransactionRules.ChangeClassification cls = TransactionRules.Classify(diff, sourceGlobs, artifactGlobs);
+                    if (cls.HasUnexpected) return TxUnexpected(toolName, cls, baseline, scope);
+
+                    var warnings = new List<string>();
+                    TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
+                    if (verify)
+                    {
+                        ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
+                        if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
+                    }
+
+                    bool destructiveTool = planOps.Any(o => WriteToolCatalog.Get(o.Tool).RequiresConfirm);
+                    bool removedFile = cls.SourceChanged.Any(c => c.ChangeType == "removed");
+                    bool destructive = destructiveTool || removedFile;
+                    bool requiresConfirm = destructive && !allowDestructive;
+
+                    if (destructive && allowDestructive)
+                        warnings.Add("allowDestructive=true recorded in the plan: destructive operations were explicitly pre-approved at prepare time.");
+
+                    BackupManifest backup = ProjectBackupStore.Create(backupRoot, scope.RootDir, scope.MatchesScope, "prep-edit", toolName);
+                    DateTime created = DateTime.UtcNow;
+                    string planId = "plan-" + created.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..8];
+                    var plan = new TransactionPlan
+                    {
+                        PlanId = planId,
+                        State = "prepared",
+                        CreatedUtc = created.ToString("o"),
+                        ExpiresAtUtc = created.AddMinutes(ttlMinutes).ToString("o"),
+                        ToolVersion = TransactionCodes.ToolVersion,
+                        ProjectPath = scope.InputPath,
+                        ProjectDir = scope.RootDir,
+                        ProjectKind = scope.Kind,
+                        WriteMode = "sourceMutation",
+                        Operations = planOps,
+                        AllowedSourceGlobs = sourceGlobs.ToList(),
+                        AllowedArtifactGlobs = artifactGlobs.ToList(),
+                        ExpectedChanges = cls.All,
+                        ExpectedChangedFiles = cls.SourceChanged.Select(c => c.RelativePath).ToList(),
+                        ExpectedArtifacts = cls.ArtifactsCreated.Concat(cls.ArtifactsOverwritten).Select(c => c.RelativePath).ToList(),
+                        BackupId = backup.BackupId,
+                        BackupPath = backup.BackupPath,
+                        BackupRoot = backupRoot,
+                        BaseFingerprint = baseline.Fingerprint,
+                        BaseFileCount = baseline.Files.Count,
+                        Destructive = destructive,
+                        RequiresConfirm = requiresConfirm,
+                        AllowDestructive = allowDestructive,
+                        Verify = verify,
+                        VerificationSummary = ver.Performed ? (ver.Passed ? "passed" : "failed") : "skipped",
+                        Warnings = warnings
+                    };
+                    store.SavePlan(plan);
+
+                    var resp = new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["code"] = TransactionCodes.Ok,
+                        ["tool"] = toolName,
+                        ["toolVersion"] = TransactionCodes.ToolVersion,
+                        ["planId"] = planId,
+                        ["state"] = "prepared",
+                        ["projectPath"] = plan.ProjectPath,
+                        ["projectDir"] = plan.ProjectDir,
+                        ["createdUtc"] = plan.CreatedUtc,
+                        ["expiresAtUtc"] = plan.ExpiresAtUtc,
+                        ["expiresInMinutes"] = ttlMinutes,
+                        ["writeMode"] = plan.WriteMode,
+                        ["allowedWriteScope"] = new JsonObject
+                        {
+                            ["sourceGlobs"] = TxStrArray(sourceGlobs),
+                            ["artifactGlobs"] = new JsonArray()
+                        },
+                        ["backupId"] = backup.BackupId,
+                        ["backupPath"] = backup.BackupPath,
+                        ["backupRoot"] = backupRoot,
+                        ["rollbackAvailable"] = true,
+                        ["baselineFingerprint"] = baseline.Fingerprint,
+                        ["baseFileCount"] = baseline.Files.Count,
+                        ["destructive"] = destructive,
+                        ["requiresConfirm"] = requiresConfirm,
+                        ["allowDestructive"] = allowDestructive,
+                        ["operations"] = TxStrArray(planOps.Select(o => o.Tool)),
+                        ["operationResults"] = new JsonArray(opResults.ToArray()),
+                        ["expectedChangedFiles"] = TxStrArray(plan.ExpectedChangedFiles),
+                        ["expectedArtifacts"] = TxStrArray(plan.ExpectedArtifacts),
+                        ["expectedChanges"] = TxChangeDetails(cls.All),
+                        ["sourceFilesChanged"] = TxStrArray(cls.SourceChanged.Select(c => c.RelativePath)),
+                        ["artifactsCreated"] = TxStrArray(cls.ArtifactsCreated.Select(c => c.RelativePath)),
+                        ["artifactsOverwritten"] = TxStrArray(cls.ArtifactsOverwritten.Select(c => c.RelativePath)),
+                        ["artifactsDeleted"] = TxStrArray(cls.ArtifactsDeleted.Select(c => c.RelativePath)),
+                        ["unexpectedChanges"] = new JsonArray(),
+                        ["verification"] = ver.ToJson(),
+                        ["warnings"] = TxStrArray(warnings),
+                        ["sourceUntouched"] = true
+                    };
+                    return resp;
+                }
+                finally
+                {
+                    StagingWorkspace.DeleteRoot(stagingRoot);
+                }
+            }
+            finally
+            {
+                writeLock.Dispose();
+            }
+        }
+        catch (TransactionException tex)
+        {
+            return TxError(tex.Code, tex.Message, toolName);
+        }
+        catch (Exception ex)
+        {
+            return TxError(TransactionCodes.InternalError, $"INTERNAL_ERROR: {ex.Message}", toolName);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // apply_edit
+    // ------------------------------------------------------------------
+
+    private object HandleApplyEdit(JsonElement args)
+    {
+        var store = new TransactionStore();
+        const string toolName = "apply_edit";
+        try
+        {
+            string planId = (GetStr(args, "planId") ?? "").Trim();
+            TransactionPlan plan = store.LoadPlan(planId);
+            if (string.Equals(plan.State, "applied", StringComparison.OrdinalIgnoreCase))
+                throw new TransactionException(TransactionCodes.PlanAlreadyApplied,
+                    $"PLAN_ALREADY_APPLIED: plan '{planId}' was already applied at {plan.AppliedUtc}; use restore_backup with backupId '{plan.BackupId}' to roll it back.");
+            if (DateTime.TryParse(plan.ExpiresAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime expires) && DateTime.UtcNow > expires.ToUniversalTime())
+                throw new TransactionException(TransactionCodes.PlanExpired,
+                    $"PLAN_EXPIRED: plan '{planId}' expired at {plan.ExpiresAtUtc}. Prepare a new plan.");
+            bool confirm = GetBool(args, "confirm", defaultValue: false);
+            if (plan.RequiresConfirm && !confirm && !plan.AllowDestructive)
+                throw new TransactionException(TransactionCodes.ConfirmRequired,
+                    $"CONFIRM_REQUIRED: plan '{planId}' is destructive (operations: {string.Join(", ", plan.Operations.Select(o => o.Tool))}; {plan.ExpectedChanges.Count(c => c.ChangeType == "removed")} file(s) removed). Pass confirm=true to apply.");
+
+            TransactionProjectScope scope = TransactionScopeRules.Resolve(plan.ProjectPath);
+            if (!string.Equals(scope.RootDir, plan.ProjectDir, StringComparison.OrdinalIgnoreCase) || !string.Equals(scope.Kind, plan.ProjectKind, StringComparison.OrdinalIgnoreCase))
+                throw new TransactionException(TransactionCodes.PlanStale,
+                    $"PLAN_STALE: plan target '{plan.ProjectDir}' no longer matches resolved project '{scope.RootDir}'.");
+
+            if (string.IsNullOrWhiteSpace(plan.BackupId) || string.IsNullOrWhiteSpace(plan.BackupPath))
+                throw new TransactionException(TransactionCodes.BackupNotFound, "BACKUP_NOT_FOUND: plan has no backup reference.");
+            if (!File.Exists(Path.Combine(plan.BackupPath!, ProjectBackupStore.ManifestFileName)))
+                throw new TransactionException(TransactionCodes.BackupNotFound, $"BACKUP_NOT_FOUND: backup directory for plan '{planId}' is missing: {plan.BackupPath}");
+            BackupManifest manifest = ProjectBackupStore.LoadManifestAt(plan.BackupPath!);
+            ProjectBackupStore.VerifyBackupIntegrity(plan.BackupPath!, manifest);
+            if (!string.Equals(manifest.ProjectDir, scope.RootDir, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(manifest.ProjectFingerprint, plan.BaseFingerprint, StringComparison.OrdinalIgnoreCase))
+                throw new TransactionException(TransactionCodes.BackupMismatch, "BACKUP_MISMATCH: the plan backup does not match the plan baseline/project.");
+
+            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquire(store.LocksDir, scope.RootDir, "apply:" + planId, out string? lockError);
+            if (writeLock == null)
+                throw new TransactionException(TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
+
+            try
+            {
+                DirectorySnapshot baseline = TransactionRules.CaptureScope(scope, scope.RootDir);
+                if (!string.Equals(baseline.Fingerprint, plan.BaseFingerprint, StringComparison.OrdinalIgnoreCase))
+                    throw new TransactionException(TransactionCodes.PlanStale,
+                        $"PLAN_STALE: project content changed since the plan was prepared (current {baseline.Fingerprint[..16]}..., planned {plan.BaseFingerprint[..16]}...). Prepare a new plan.");
+
+                string stagingRoot = StagingWorkspace.CreateRoot();
+                try
+                {
+                    string stagingDir = StagingWorkspace.CloneScope(scope, stagingRoot);
+                    var opResults = new List<JsonNode?>();
+                    if (!TxRunOperationList(plan.Operations, scope, stagingDir, opResults, out int failedIdx, out string opError))
+                    {
+                        return TxError(TransactionCodes.ApplyFailedRolledBack,
+                            $"APPLY_FAILED_ROLLED_BACK: replayed operation failed before commit ({opError}). Nothing was committed; the source project is unchanged.",
+                            toolName,
+                            new { planId, failedOperationIndex = failedIdx, operationResults = opResults, applied = false, sourceUntouched = true, rolledBack = true, rollbackFailed = false, backupId = manifest.BackupId, backupPath = manifest.BackupPath });
+                    }
+
+                    DirectorySnapshot staged = TransactionRules.CaptureScope(scope, stagingDir);
+                    FileDiff diff = ProjectSnapshotRules.Diff(baseline, staged);
+                    TransactionRules.ChangeClassification cls = TransactionRules.Classify(diff, plan.AllowedSourceGlobs, plan.AllowedArtifactGlobs);
+                    if (cls.HasUnexpected) return TxUnexpected(toolName, cls, baseline, scope);
+
+                    TransactionRules.ChangeComparison cmp = TransactionRules.CompareExpected(plan.ExpectedChanges, cls.All);
+                    if (cmp.Extra.Count > 0)
+                    {
+                        return TxError(TransactionCodes.UnexpectedSourceMutation,
+                            $"UNEXPECTED_SOURCE_MUTATION: apply replayed {cmp.Extra.Count} change(s) not declared in plan '{planId}' ({string.Join(", ", cmp.Extra.Select(c => c.RelativePath).Take(8))}). Nothing was committed; the source project is unchanged.",
+                            toolName,
+                            new { planId, applied = false, committed = false, sourceUntouched = true, unexpectedChanges = cmp.Extra.Select(c => new { path = c.RelativePath, changeType = c.ChangeType, beforeSizeBytes = c.BeforeSizeBytes, afterSizeBytes = c.AfterSizeBytes, beforeSha256 = c.BeforeSha256, afterSha256 = c.AfterSha256 }), plannedChanges = plan.ExpectedChanges });
+                    }
+                    if (cmp.Missing.Count > 0)
+                        throw new TransactionException(TransactionCodes.PlanStale,
+                            $"PLAN_STALE: {cmp.Missing.Count} planned change(s) are no longer produced by the replayed operations ({string.Join(", ", cmp.Missing.Select(c => c.RelativePath).Take(8))}). Prepare a new plan.");
+
+                    var warnings = new List<string>(plan.Warnings);
+                    // Native-session metadata files (varid.vid, varsinfo.foid, *.hcp timestamps...) are regenerated with
+                    // different bytes on every run; the planned file set/change types must match, byte drift is reported.
+                    if (cmp.Mismatched.Count > 0)
+                        warnings.Add($"PLAN_HASH_DRIFT: {cmp.Mismatched.Count} planned file(s) were regenerated with different bytes than the prepare preview ({string.Join(", ", cmp.Mismatched.Select(c => c.RelativePath).Take(8))}); the committed file set matches the plan.");
+                    TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
+                    if (plan.Verify)
+                    {
+                        ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
+                        if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
+                    }
+
+                    CommitResult commit = TransactionCommitter.Commit(scope, stagingDir, scope.RootDir, manifest.BackupPath!, baseline, diff, null);
+                    if (!commit.Ok)
+                    {
+                        string code = commit.RollbackFailed ? TransactionCodes.ApplyFailedRollbackFailed : TransactionCodes.ApplyFailedRolledBack;
+                        return TxError(code,
+                            $"{code}: commit of plan '{planId}' failed at {commit.FailedStep} '{commit.FailedFile}': {commit.Error}. Rollback {(commit.RollbackFailed ? "FAILED - manual recovery required" : "succeeded - source restored to baseline")}.",
+                            toolName,
+                            new
+                            {
+                                planId,
+                                applied = false,
+                                committed = false,
+                                rolledBack = commit.RolledBack,
+                                rollbackFailed = commit.RollbackFailed,
+                                failedStep = commit.FailedStep,
+                                failedFile = commit.FailedFile,
+                                backupId = manifest.BackupId,
+                                backupPath = manifest.BackupPath,
+                                baselineFingerprint = baseline.Fingerprint,
+                                appliedFiles = commit.AppliedFiles
+                            });
+                    }
+
+                    DirectorySnapshot after = TransactionRules.CaptureScope(scope, scope.RootDir);
+                    string commitLogPath = store.WriteCommitLog("apply", new
+                    {
+                        kind = "apply-edit",
+                        planId,
+                        projectPath = plan.ProjectPath,
+                        projectDir = scope.RootDir,
+                        backupId = manifest.BackupId,
+                        backupPath = manifest.BackupPath,
+                        baselineFingerprint = baseline.Fingerprint,
+                        afterFingerprint = after.Fingerprint,
+                        changedFiles = cls.All.Select(c => c.RelativePath),
+                        sourceFilesChanged = cls.SourceChanged.Select(c => c.RelativePath),
+                        artifactsCreated = cls.ArtifactsCreated.Select(c => c.RelativePath),
+                        committedUtc = DateTime.UtcNow.ToString("o")
+                    });
+
+                    plan.State = "applied";
+                    plan.AppliedUtc = DateTime.UtcNow.ToString("o");
+                    plan.AfterFingerprint = after.Fingerprint;
+                    plan.CommitLogPath = commitLogPath;
+                    plan.ApplyChangedFilesJson = JsonSerializer.Serialize(cls.All.Select(c => c.RelativePath).ToList());
+                    store.SavePlan(plan);
+
+                    var rollbackInfo = new JsonObject
+                    {
+                        ["available"] = true,
+                        ["performed"] = false,
+                        ["rolledBack"] = false,
+                        ["rollbackFailed"] = false,
+                        ["backupId"] = manifest.BackupId,
+                        ["backupPath"] = manifest.BackupPath
+                    };
+                    JsonObject tx = BuildTxSummary(toolName, dryRun: false, applied: true, manifest, baseline, after, diff, cls, ver, commit, rollbackInfo, planId);
+                    tx["commitLogPath"] = commitLogPath;
+                    tx["warnings"] = TxStrArray(warnings);
+
+                    var resp = new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["code"] = TransactionCodes.Ok,
+                        ["tool"] = toolName,
+                        ["toolVersion"] = TransactionCodes.ToolVersion,
+                        ["planId"] = planId,
+                        ["projectPath"] = plan.ProjectPath,
+                        ["projectDir"] = plan.ProjectDir,
+                        ["applied"] = true,
+                        ["backupId"] = manifest.BackupId,
+                        ["backupPath"] = manifest.BackupPath,
+                        ["rollbackAvailable"] = true,
+                        ["beforeSha256"] = baseline.Fingerprint,
+                        ["afterSha256"] = after.Fingerprint,
+                        ["changedFiles"] = TxStrArray(cls.All.Select(c => c.RelativePath)),
+                        ["sourceFilesChanged"] = TxStrArray(cls.SourceChanged.Select(c => c.RelativePath)),
+                        ["artifactsCreated"] = TxStrArray(cls.ArtifactsCreated.Select(c => c.RelativePath)),
+                        ["artifactsOverwritten"] = TxStrArray(cls.ArtifactsOverwritten.Select(c => c.RelativePath)),
+                        ["artifactsDeleted"] = TxStrArray(cls.ArtifactsDeleted.Select(c => c.RelativePath)),
+                        ["unexpectedChanges"] = new JsonArray(),
+                        ["changes"] = TxChangeDetails(cls.All),
+                        ["verification"] = ver.ToJson(),
+                        ["rollback"] = rollbackInfo,
+                        ["commitLogPath"] = commitLogPath,
+                        ["operationResults"] = new JsonArray(opResults.ToArray()),
+                        ["warnings"] = TxStrArray(warnings),
+                        ["transaction"] = tx
+                    };
+                    return resp;
+                }
+                finally
+                {
+                    StagingWorkspace.DeleteRoot(stagingRoot);
+                }
+            }
+            finally
+            {
+                writeLock.Dispose();
+            }
+        }
+        catch (TransactionException tex)
+        {
+            return TxError(tex.Code, tex.Message, toolName);
+        }
+        catch (Exception ex)
+        {
+            return TxError(TransactionCodes.InternalError, $"INTERNAL_ERROR: {ex.Message}", toolName);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // cancel_edit
+    // ------------------------------------------------------------------
+
+    private object HandleCancelEdit(JsonElement args)
+    {
+        var store = new TransactionStore();
+        const string toolName = "cancel_edit";
+        try
+        {
+            string planId = (GetStr(args, "planId") ?? "").Trim();
+            TransactionPlan plan = store.LoadPlan(planId);
+            if (string.Equals(plan.State, "applied", StringComparison.OrdinalIgnoreCase))
+                throw new TransactionException(TransactionCodes.PlanAlreadyApplied,
+                    $"PLAN_ALREADY_APPLIED: plan '{planId}' was already applied; use restore_backup with backupId '{plan.BackupId}' to roll a committed edit back.");
+            store.DeletePlan(planId);
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["code"] = TransactionCodes.Ok,
+                ["tool"] = toolName,
+                ["toolVersion"] = TransactionCodes.ToolVersion,
+                ["planId"] = planId,
+                ["state"] = "cancelled",
+                ["cancelled"] = true,
+                ["backupId"] = plan.BackupId,
+                ["backupPath"] = plan.BackupPath,
+                ["backupKept"] = true,
+                ["message"] = "Plan cancelled; existing backups were not deleted."
+            };
+        }
+        catch (TransactionException tex)
+        {
+            return TxError(tex.Code, tex.Message, toolName);
+        }
+        catch (Exception ex)
+        {
+            return TxError(TransactionCodes.InternalError, $"INTERNAL_ERROR: {ex.Message}", toolName);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // restore_backup
+    // ------------------------------------------------------------------
+
+    private object HandleRestoreBackup(JsonElement args)
+    {
+        var store = new TransactionStore();
+        const string toolName = "restore_backup";
+        try
+        {
+            string backupId = (GetStr(args, "backupId") ?? "").Trim();
+            string rawBackupRoot = GetStr(args, "backupRoot") ?? "";
+            string backupsRoot;
+            if (string.IsNullOrWhiteSpace(rawBackupRoot))
+            {
+                backupsRoot = store.BackupsDir;
+            }
+            else
+            {
+                if (ProjectPaths.IsUncOrDevicePath(rawBackupRoot) || ProjectPaths.HasInvalidPathChars(rawBackupRoot))
+                    throw new TransactionException(TransactionCodes.UnsupportedPath, $"UNSUPPORTED_PATH: invalid backupRoot: {rawBackupRoot}");
+                backupsRoot = Path.GetFullPath(rawBackupRoot.Trim());
+            }
+            (string backupDir, BackupManifest manifest) = ProjectBackupStore.FindAndVerify(backupsRoot, backupId);
+
+            string rawProject = GetStr(args, "projectPath") ?? "";
+            TransactionProjectScope scope = TransactionScopeRules.Resolve(rawProject);
+            if (!string.Equals(scope.RootDir, manifest.ProjectDir, StringComparison.OrdinalIgnoreCase))
+                throw new TransactionException(TransactionCodes.BackupMismatch,
+                    $"BACKUP_MISMATCH: backup '{manifest.BackupId}' belongs to project directory '{manifest.ProjectDir}', not to '{scope.RootDir}'. Cross-project restore is refused.");
+            if (!GetBool(args, "confirm", defaultValue: false))
+                throw new TransactionException(TransactionCodes.ConfirmRequired,
+                    $"CONFIRM_REQUIRED: restore_backup overwrites project '{scope.RootDir}' with backup '{manifest.BackupId}'. Pass confirm=true.");
+
+            string backupParentRoot = Path.GetDirectoryName(TransactionPathUtil.Normalize(backupDir)) ?? store.BackupsDir;
+            if (ProjectPaths.IsInside(backupParentRoot, scope.RootDir))
+                throw new TransactionException(TransactionCodes.BackupInsideSource,
+                    $"BACKUP_INSIDE_SOURCE: backup root '{backupParentRoot}' is inside the source project directory.");
+
+            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquire(store.LocksDir, scope.RootDir, "restore:" + backupId, out string? lockError);
+            if (writeLock == null)
+                throw new TransactionException(TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
+
+            try
+            {
+                DirectorySnapshot before = TransactionRules.CaptureScope(scope, scope.RootDir);
+                if (string.Equals(before.Fingerprint, manifest.ProjectFingerprint, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["code"] = TransactionCodes.Ok,
+                        ["tool"] = toolName,
+                        ["toolVersion"] = TransactionCodes.ToolVersion,
+                        ["backupId"] = manifest.BackupId,
+                        ["backupPath"] = backupDir,
+                        ["projectPath"] = scope.InputPath,
+                        ["projectDir"] = scope.RootDir,
+                        ["restored"] = false,
+                        ["noChanges"] = true,
+                        ["verifiedRestored"] = true,
+                        ["restoredFiles"] = new JsonArray(),
+                        ["removedFiles"] = new JsonArray(),
+                        ["beforeSha256"] = before.Fingerprint,
+                        ["afterSha256"] = before.Fingerprint,
+                        ["expectedSha256"] = manifest.ProjectFingerprint
+                    };
+                }
+
+                // Save the current project state first so a mistaken restore can be undone (task book §3.2).
+                BackupManifest pre = ProjectBackupStore.Create(backupParentRoot, scope.RootDir, scope.MatchesScope, "pre-restore-" + manifest.BackupId, toolName);
+
+                ProjectBackupStore.RestoreOutcome outcome;
+                try
+                {
+                    outcome = ProjectBackupStore.RestoreInto(backupDir, manifest, scope.RootDir, before);
+                }
+                catch (Exception rex)
+                {
+                    // Roll back to the pre-restore state.
+                    bool recovered = false;
+                    try
+                    {
+                        DirectorySnapshot mid = TransactionRules.CaptureScope(scope, scope.RootDir);
+                        ProjectBackupStore.RestoreInto(pre.BackupPath, pre, scope.RootDir, mid);
+                        DirectorySnapshot check = TransactionRules.CaptureScope(scope, scope.RootDir);
+                        recovered = string.Equals(check.Fingerprint, before.Fingerprint, StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch { recovered = false; }
+                    string code = recovered ? TransactionCodes.ApplyFailedRolledBack : TransactionCodes.ApplyFailedRollbackFailed;
+                    return TxError(code,
+                        $"{code}: restore of backup '{manifest.BackupId}' failed: {rex.Message}. {(recovered ? "Project was restored to its pre-restore state." : "Rollback to the pre-restore state FAILED - manual recovery required.")}",
+                        toolName,
+                        new
+                        {
+                            backupId = manifest.BackupId,
+                            backupPath = backupDir,
+                            preRestoreBackupId = pre.BackupId,
+                            preRestoreBackupPath = pre.BackupPath,
+                            rolledBack = recovered,
+                            rollbackFailed = !recovered,
+                            beforeSha256 = before.Fingerprint
+                        });
+                }
+
+                DirectorySnapshot after = TransactionRules.CaptureScope(scope, scope.RootDir);
+                bool verified = string.Equals(after.Fingerprint, manifest.ProjectFingerprint, StringComparison.OrdinalIgnoreCase)
+                                && after.Files.Count == manifest.FileCount;
+                var restoredFiles = outcome.Added.Concat(outcome.Restored).ToList();
+                string commitLogPath = store.WriteCommitLog("restore", new
+                {
+                    kind = "restore-backup",
+                    backupId = manifest.BackupId,
+                    projectDir = scope.RootDir,
+                    preRestoreBackupId = pre.BackupId,
+                    preRestoreBackupPath = pre.BackupPath,
+                    beforeFingerprint = before.Fingerprint,
+                    afterFingerprint = after.Fingerprint,
+                    expectedFingerprint = manifest.ProjectFingerprint,
+                    verified,
+                    restoredFiles,
+                    removedFiles = outcome.Removed,
+                    restoredUtc = DateTime.UtcNow.ToString("o")
+                });
+
+                if (!verified)
+                {
+                    return TxError(TransactionCodes.ApplyFailedRollbackFailed,
+                        $"APPLY_FAILED_ROLLBACK_FAILED: project was overwritten from backup '{manifest.BackupId}' but the resulting fingerprint does not match the backup manifest. Pre-restore backup: {pre.BackupId}.",
+                        toolName,
+                        new { backupId = manifest.BackupId, backupPath = backupDir, preRestoreBackupId = pre.BackupId, preRestoreBackupPath = pre.BackupPath, restoredFiles, removedFiles = outcome.Removed, beforeSha256 = before.Fingerprint, afterSha256 = after.Fingerprint, expectedSha256 = manifest.ProjectFingerprint, commitLogPath });
+                }
+
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["code"] = TransactionCodes.Ok,
+                    ["tool"] = toolName,
+                    ["toolVersion"] = TransactionCodes.ToolVersion,
+                    ["backupId"] = manifest.BackupId,
+                    ["backupPath"] = backupDir,
+                    ["projectPath"] = scope.InputPath,
+                    ["projectDir"] = scope.RootDir,
+                    ["restored"] = true,
+                    ["verifiedRestored"] = true,
+                    ["restoredFiles"] = TxStrArray(restoredFiles),
+                    ["removedFiles"] = TxStrArray(outcome.Removed),
+                    ["preRestoreBackupId"] = pre.BackupId,
+                    ["preRestoreBackupPath"] = pre.BackupPath,
+                    ["beforeSha256"] = before.Fingerprint,
+                    ["afterSha256"] = after.Fingerprint,
+                    ["expectedSha256"] = manifest.ProjectFingerprint,
+                    ["commitLogPath"] = commitLogPath
+                };
+            }
+            finally
+            {
+                writeLock.Dispose();
+            }
+        }
+        catch (TransactionException tex)
+        {
+            return TxError(tex.Code, tex.Message, toolName);
+        }
+        catch (Exception ex)
+        {
+            return TxError(TransactionCodes.InternalError, $"INTERNAL_ERROR: {ex.Message}", toolName);
+        }
+    }
+}
