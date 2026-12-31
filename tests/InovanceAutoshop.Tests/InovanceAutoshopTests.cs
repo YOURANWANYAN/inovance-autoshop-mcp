@@ -35,6 +35,32 @@ public class CodecAndConfigUnitTests
         Assert.Contains(files, f => f.FileName == "INT_10MS.LD" && f.ProgType == 2 && f.PouId == 0x0201 && f.TimerMs == 10);
     }
 
+    [Fact]
+    public void H530ProjectDocument_RegistersSystemLibraries()
+    {
+        var model = new PlcModelDescriptor("H6UA16", "H6UA16", "H6UA16", "H6UA16.dll", true, 200000, "Easy522");
+        XDocument doc = HcpProjectXml.CreateCleanProjectDocument(model, "SysLib Test", "4.12.0.3", projectName: "SysLibProj");
+        var files = HcpProjectXml.GetFileRecords(doc);
+        var fileElements = doc.Root!.Elements("file").ToList();
+
+        // 5 .flib + 6 libtemp(FileType 49) + 1 SUSERAXIS(FileType 51) on top of the 12 base entries.
+        Assert.Equal(24, files.Count);
+        Assert.Equal(5, files.Count(f => f.FileType == 48));
+        Assert.Equal(6, files.Count(f => f.FileType == 49));
+        Assert.Equal(1, files.Count(f => f.FileType == 51));
+        Assert.Equal(24, files.Select(f => f.Id).Distinct().Count());
+        Assert.Equal("24", doc.Root.Element("MaxFileID")?.Value);
+
+        Assert.Contains(files, f => f.FileName == "TRIG.flib" && f.FileType == 48 && f.Caption == "TRIG");
+        XElement trigTrigger = fileElements.Single(e => e.Element("FileName")?.Value == "TRIG-F_TRIG.libtemp");
+        Assert.Equal("49", trigTrigger.Element("FileType")?.Value);
+        Assert.Equal("TRIG-F_TRIG", trigTrigger.Element("Caption")?.Value);
+        Assert.Equal("1", trigTrigger.Element("SysSTFunc")?.Value);
+        XElement axisSub = fileElements.Single(e => e.Element("FileName")?.Value == "AXIS_CTRL-SUSERAXIS.libtemp");
+        Assert.Equal("51", axisSub.Element("FileType")?.Value);
+        Assert.Equal("0", axisSub.Element("SysSTFunc")?.Value);
+    }
+
     [Theory]
     [InlineData((ushort)0x0300)]
     [InlineData((ushort)0x0200)]

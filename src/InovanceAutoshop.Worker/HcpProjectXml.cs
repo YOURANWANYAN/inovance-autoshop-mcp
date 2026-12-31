@@ -111,7 +111,8 @@ public static class HcpProjectXml
         int pouId,
         string? timestamp = null,
         string fileDesc = "",
-        int timerMs = 0)
+        int timerMs = 0,
+        int sysStFunc = 0)
     {
         string ts = timestamp ?? FormatTimestamp();
         return new XElement("file",
@@ -128,12 +129,32 @@ public static class HcpProjectXml
             new XElement("POUID", pouId),
             new XElement("Timer", timerMs),
             new XElement("Encrypted", 0),
-            new XElement("SysSTFunc", 0),
+            new XElement("SysSTFunc", sysStFunc),
             new XElement("StbParentID", 0),
             new XElement("nStbRow", -1),
             new XElement("nStbCol", -1)
         );
     }
+
+    // System libraries shipped with AutoShop (sys/SysLib/*.fe). AutoShop's own "new project" flow
+    // registers these in .hcp; without them the headless compiler cannot resolve system types
+    // such as TRIG.R_TRIG ("'上升沿1'不存在或者其成员变量不存在") once a POU using them is compiled.
+    // Layout mirrors records found in IDE-created H530 projects.
+    public static readonly (int FileType, string Caption, string FileName, int SysStFunc)[] H530SystemLibraryFiles =
+    {
+        (48, "TRIG", "TRIG.flib", 0),
+        (49, "TRIG-F_TRIG", "TRIG-F_TRIG.libtemp", 1),
+        (49, "TRIG-R_TRIG", "TRIG-R_TRIG.libtemp", 1),
+        (48, "PID_AT", "PID_AT.flib", 0),
+        (49, "PID_AT-PID_AT", "PID_AT-PID_AT.libtemp", 0),
+        (48, "PID_ATC", "PID_ATC.flib", 0),
+        (49, "PID_ATC-PID_ATC", "PID_ATC-PID_ATC.libtemp", 0),
+        (48, "AXIS_CTRL", "AXIS_CTRL.flib", 0),
+        (49, "AXIS_CTRL-AXIS_CTRL", "AXIS_CTRL-AXIS_CTRL.libtemp", 1),
+        (51, "AXIS_CTRL-SUSERAXIS", "AXIS_CTRL-SUSERAXIS.libtemp", 0),
+        (48, "GetServoSN", "GetServoSN.flib", 0),
+        (49, "GetServoSN-GetServoSN", "GetServoSN-GetServoSN.libtemp", 1),
+    };
 
     public static XDocument CreateCleanProjectDocument(
         PlcModelDescriptor model,
@@ -196,6 +217,10 @@ public static class HcpProjectXml
                 MakeFileNode(11, 25, 3, "Port Comm Param", "PortConfig.cfg", -1, ts),
                 MakeFileNode(12, 54, 3, "", "varid.vid", -1, ts)
             );
+
+            int libId = 13;
+            foreach (var lib in H530SystemLibraryFiles)
+                root.Add(MakeFileNode(libId++, lib.FileType, 3, lib.Caption, lib.FileName, -1, ts, sysStFunc: lib.SysStFunc));
         }
         else
         {

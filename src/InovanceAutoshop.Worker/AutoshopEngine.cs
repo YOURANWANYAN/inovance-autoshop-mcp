@@ -592,6 +592,9 @@ public sealed unsafe partial class AutoshopEngine
             CommitH530GlobalVarTable(pGvt, Path.Combine(ws.ProjectDir, "MainVar.gvt"));
         }
 
+        if (model.IsH530Architecture)
+            CopySystemLibraryFilesToProject(ws.ProjectDir);
+
         // Write clean encrypted .hcp with current AutoShop version history so V4.12 opens cleanly with zero lower-version backup warning
         XDocument hcpDoc = HcpProjectXml.CreateCleanProjectDocument(model, description, AutoShopVersion, projectName: ws.ProjectName);
         HcpProjectXml.SaveHcp(hcpDoc, ws.HcpPath);
@@ -604,6 +607,37 @@ public sealed unsafe partial class AutoshopEngine
             mainIl = "// 主程序初始化网络\nLD M8000\nOUT M0";
 
         ConvertIlAndSaveLd(ws, hcpDoc, model.IsH530Architecture, Path.Combine(ws.ProjectDir, "MAIN.LD"), mainIl);
+    }
+
+    // Copy the system library artifacts registered in .hcp (see HcpProjectXml.H530SystemLibraryFiles) into the new
+    // project folder so it matches the layout of IDE-created projects. Best-effort: records alone are enough for the
+    // headless compiler; missing source folders are skipped silently.
+    private void CopySystemLibraryFilesToProject(string projectDir)
+    {
+        string[] sourceDirs =
+        {
+            Path.Combine(AutoShopDir, "UpLoad"),
+            Path.Combine(AutoShopDir, "临时工程"),
+        };
+        foreach (var lib in HcpProjectXml.H530SystemLibraryFiles)
+        {
+            string dest = Path.Combine(projectDir, lib.FileName);
+            if (File.Exists(dest)) continue;
+            foreach (string dir in sourceDirs)
+            {
+                string src = Path.Combine(dir, lib.FileName);
+                if (!File.Exists(src)) continue;
+                try
+                {
+                    File.Copy(src, dest, overwrite: false);
+                    break;
+                }
+                catch
+                {
+                    // Locked or unreadable source (e.g. IDE temp project in use) - fall through to next candidate.
+                }
+            }
+        }
     }
 
     // =========================================================================
