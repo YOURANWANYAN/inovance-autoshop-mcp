@@ -1,7 +1,7 @@
 ---
 name: inovance-autoshop
 description: Zero-GUI headless MCP engineering workflow for Inovance AutoShop PLCs (H5U, Easy500/300, H3U/H2U/H1U, ITU7000) covering hardware, motion axes, MC_*, IEC types, LD/ST/FB/FC/INT, native compilation, variable-table data values, and HMI export.
-version: 1.2.0
+version: 1.3.0
 author: Open Source Industrial MCP
 license: MIT
 platforms: [windows]
@@ -14,6 +14,8 @@ metadata:
 # Inovance AutoShop v1.1 Headless PLC Engineering Workflow
 
 > **Branch additions (`pr/headless-compile-fixes`, post-v1.0):** offline variable-table data-value tools (`数据值1~4`), native HMI variable EasyMonitor CSV export (`autoshop_export_hmi_variables`), H530 new-project system-library registration, ladder conversion/EXECUTE/STB preservation fixes, and native compile/LD hardening. See §§5–7.
+>
+> **v1.3.0 additions:** read-only verification tools `autoshop_diff_project`, `autoshop_verify_project`, `autoshop_review_project` (see §6.1). They never open a native session on the source directory (isolated `%TEMP%` copies only), return the unified envelope `{ ok, code, projectPath, warnings, summary, evidence, reportPath }` with `evidence.toolVersion = "1.3.0"`, and never replace native compilation or on-site PLC verification.
 
 ## When to Use
 
@@ -114,6 +116,19 @@ AutoShop variable tables keep **declaration initial values / RETAIN attributes**
   - For `BOOL` variables use `ON`/`OFF` (JSON `true`/`false` is normalized to `ON`/`OFF`).
   - For structs/arrays, `name` must be the exact expanded row name, e.g. `父名[下标].成员名`; parent/aggregate rows are not leaf variables.
   - Validates all names/duplicates/fields before writing, preserves UTF-16LE+BOM / Tab / line endings, verifies bytes and fields by read-back, and rolls back on failure. For `.hcpp` inputs it repacks as needed; directory/`.hcp` inputs write the table CSV only.
+
+- `autoshop_diff_project` (read-only, v1.3.0)
+  - Parameters: `{ projectPath, baselinePath, scopes?, outputPath?, format? ("json" | "html"), overwrite? (default false) }`. `projectPath` / `baselinePath` may be a project directory, a `.hcp` or a `.hcpp`.
+  - Raw layer: every file (any extension) with size / SHA-256 / mtime -> `rawFilesChanged { added, removed, modified }`. Semantic layer (normalized model read through isolated native copies): `scopes` subset of `pou, variables, structs, enums, hardware, axes, folders` -> `semanticChanges { added, removed, modified }` with field-level `before`/`after`.
+  - `outputPath` must be outside the source and baseline directories (`OUTPUT_INSIDE_SOURCE`); existing file with `overwrite=false` -> `OUTPUT_EXISTS`. Missing/invalid baseline -> `BASELINE_NOT_FOUND`; UNC/device paths -> `UNSUPPORTED_PATH`.
+- `autoshop_verify_project` (read-only, v1.3.0)
+  - Parameters: `{ projectPath, baselinePath?, compile? (default true), readback? (default true), strict?, reportPath?, reportFormat? ("json" | "html") }`.
+  - Runs readback (`readback.model`, `readback.files`, `readback.pous`, `readback.variables`, `readback.structs`, `readback.enums`, `readback.hardwareAxes`, `readback.folders`, `static.consistency`) and native compile on two independent temp copies, then checks `source.readonly` (fingerprint before/after).
+  - A failed OR skipped required check never passes: `compile:false` / `readback:false` -> `ok:false, code:"VERIFICATION_INCOMPLETE"`; broken project, missing POU file or compile error -> `ok:false, code:"VERIFICATION_FAILED"`; source mutated during the run -> `SOURCE_MODIFIED`. `summary.sourceUnchanged` and `evidence.tempDirCleaned` are reported explicitly.
+- `autoshop_review_project` (read-only static review, v1.3.0)
+  - Parameters: `{ projectPath, rules?: string[], reportPath?, reportFormat? ("json" | "html") }`. `rules` filters by ruleId; unknown ids produce a warning, not an error.
+  - Rule ids: `MULTI_WRITE`, `UNDEFINED_VARIABLE`, `UNDEFINED_FB`, `UNDEFINED_MEMBER`, `CALL_ARG_MISMATCH`, `AXIS_MISMATCH`, `AXIS_OUT_OF_RANGE`, `VAR_ADDR_DUPLICATE`, `VAR_ADDR_OVERLAP`, `FOLDER_MISMATCH`, `HMI_UNEXPECTED_TABLE`, `EXPANSION_DUPLICATE`, `EXPANSION_ADDR_CONFLICT`.
+  - Every finding carries `ruleId`, `severity`, `location`, `file`, optional `line`/`address`, `snippet`, `message`. `summary.staticReviewDisclaimer` states that static review cannot replace native compilation and on-site verification; `autoFixApplied` and `projectModified` are always `false`.
 
 ### 6.2 Important boundaries
 

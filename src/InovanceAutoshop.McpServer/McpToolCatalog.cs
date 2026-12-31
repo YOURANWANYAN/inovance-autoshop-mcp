@@ -590,6 +590,57 @@ public static class McpToolCatalog
                 }, ["projectPath", "outputPath"])
             ),
             new(
+                "autoshop_diff_project",
+                "diff_project",
+                "Read-only two-layer diff of an AutoShop project against a baseline (another project directory, .hcp, .hcpp or backup copy): raw file changes (every file, any extension: path/size/sha256 added/removed/modified) AND normalized semantic changes (POUs, variable tables, structs, enums, hardware, motion axes, HMI folder mapping). Never opens or writes the source project; optional JSON/HTML report must be outside the source/baseline directories and is protected by overwrite=false (OUTPUT_EXISTS / OUTPUT_INSIDE_SOURCE).",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Path to the project to check: project directory, .hcp file, or .hcpp archive (relative or absolute; UNC paths are rejected)."),
+                    ["baselinePath"] = Prop("string", "Baseline to compare against: project directory, .hcp file, .hcpp archive, or backup copy. Missing baseline returns BASELINE_NOT_FOUND."),
+                    ["scopes"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional semantic scopes to compare (default: all): 'pou', 'variables', 'structs', 'enums', 'hardware', 'axes', 'folders'.",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    },
+                    ["outputPath"] = Prop("string", "Optional report file path (must be outside the source and baseline project directories; existing file returns OUTPUT_EXISTS unless overwrite=true)."),
+                    ["format"] = Prop("string", "'json' (default) or 'html' report format."),
+                    ["overwrite"] = Prop("boolean", "If true, overwrite an existing report file (default: false).")
+                }, ["projectPath", "baselinePath"])
+            ),
+            new(
+                "autoshop_verify_project",
+                "verify_project",
+                "Independent read-only verification of an AutoShop project inside clean temp copies: .hcp/.hcpp unpack + readback of every POU, variable table, struct, enum, axis/hardware config and HMI folder mapping; static consistency checks (call arguments, axes, addresses); real native compile on a second fresh copy; full-directory source fingerprint before/after (mtime + sha256 + file list) proving the source was not modified. Never reports unexecuted checks as passed: compile=false yields compile.status='skipped' and verification.passed=false; compile.passed is true only when ok=true and errorCount=0.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Path to the project to verify: project directory, .hcp file, or .hcpp archive."),
+                    ["baselinePath"] = Prop("string", "Optional baseline (directory/.hcp/.hcpp) to semantically diff against the verified project; reported in baselineDiff."),
+                    ["compile"] = Prop("boolean", "Run AutoShop's native headless compiler on a fresh temp copy (default: true). When false, compile.status='skipped' and verification.passed=false."),
+                    ["readback"] = Prop("boolean", "Perform independent readback on a temp copy (default: true). When false, readback checks are 'skipped' and verification.passed=false."),
+                    ["strict"] = Prop("boolean", "When true (default) static warnings also fail verification; when false only severity=error findings fail."),
+                    ["reportPath"] = Prop("string", "Optional report file path (outside the source project; existing file returns OUTPUT_EXISTS)."),
+                    ["reportFormat"] = Prop("string", "'json' (default) or 'html'.")
+                }, ["projectPath"])
+            ),
+            new(
+                "autoshop_review_project",
+                "review_project",
+                "Read-only static review of an AutoShop project returning ruleId, severity, location (POU / variable table / file), line or address, source snippet and explanation. Rules: MULTI_WRITE (duplicate coils / multiple drivers), UNDEFINED_VARIABLE, UNDEFINED_FB, UNDEFINED_MEMBER, CALL_ARG_MISMATCH (argument count/order vs FB/FC interface), AXIS_MISMATCH / AXIS_OUT_OF_RANGE (MC_* Axis operand), VAR_ADDR_DUPLICATE / VAR_ADDR_OVERLAP, FOLDER_MISMATCH (folder.txt vs .gvt ownership), HMI_UNEXPECTED_TABLE, EXPANSION_DUPLICATE / EXPANSION_ADDR_CONFLICT (struct/array expansion). Static review cannot replace native compilation and on-site PLC verification; nothing is auto-fixed and the project is never modified.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Path to the project to review: project directory, .hcp file, or .hcpp archive."),
+                    ["rules"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional subset of ruleIds to run (default: all rules).",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    },
+                    ["reportPath"] = Prop("string", "Optional report file path (outside the source project; existing file returns OUTPUT_EXISTS)."),
+                    ["reportFormat"] = Prop("string", "'json' (default) or 'html'.")
+                }, ["projectPath"])
+            ),
+            new(
                 "autoshop_compile_project",
                 "compile_project",
                 "Run AutoShop's 100% native headless compiler pipeline (CSTCompiler + CH530Compiler + LLVM StLang.exe + ld.lld.exe with live Motion Axis callback for H5U/Easy; CH123UCompiler for H3U/H2U/H1U) with zero GUI windows. Returns error/warning diagnostics, exact ST/LD line numbers, step/memory statistics, and generated .prg artifacts.",

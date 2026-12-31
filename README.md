@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#dual-architecture-plc-coverage-50-models)
-[![MCP Tools](https://img.shields.io/badge/MCP-23%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
+[![MCP Tools](https://img.shields.io/badge/MCP-29%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
 [![Strict BYOI](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#architecture)
 
 Zero-GUI headless **Model Context Protocol (MCP)** server, CLI, and Agent Skill for **Inovance (汇川技术) AutoShop** PLC engineering (`.hcp` projects and `.hcpp` single-file archives).
@@ -15,7 +15,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 
 ## What's New in v1.0
 
-- **23 MCP Tools + 3 MCP Resources + 3 MCP Prompts** so any external AI agent can discover live CPU instructions, author full multi-axis PLC projects, natively compile, and export HMI tags with zero hallucinations.
+- **29 MCP Tools + 3 MCP Resources + 3 MCP Prompts** so any external AI agent can discover live CPU instructions, author full multi-axis PLC projects, natively compile, verify/diff/review projects read-only, and export HMI tags with zero hallucinations.
 - **Full Motion Control & Hardware Configuration (H530)**:
   - Pulse / Virtual / EtherCAT servo axes (`EtherCat.dat` + `MaxMCID`) with live `AxisMgrCallBack` so `MC_Power`, `MC_Home`, `MC_MoveAbsolute`, `MC_MoveRelative`, `MC_MoveVelocity`, `MC_Stop`, and `MC_Reset` compile natively with **0 errors**.
   - Ethernet IP / subnet / gateway / Modbus-TCP port (`config.ini`), COM0/COM1 RS485 Modbus-RTU parameters, and `GL20-*` local expansion I/O modules (`GL20ModuleCfg.data`) with automatic octal `X`/`Y` addressing.
@@ -51,7 +51,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - Headless MFC90U CWinApp host       |
-|  - 23 Tools, 3 Resources,         |                              |  - Live AxisMgrCallBack (ops 0..16)   |
+|  - 29 Tools, 3 Resources,         |                              |  - Live AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + Direct CLI         |                              |  - H530 & H123U Compilers + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -142,7 +142,7 @@ inovance-autoshop-mcp cli autoshop_build_project @examples/specs/h3u_three_pump_
 
 ## MCP Reference
 
-### Tools (23)
+### Tools (29)
 
 | Category | Tool | Description |
 | --- | --- | --- |
@@ -169,6 +169,11 @@ inovance-autoshop-mcp cli autoshop_build_project @examples/specs/h3u_three_pump_
 | | `autoshop_build_project` | One-shot declarative builder handling full dependency ordering, native compile, HMI export, and `.hcpp` packing |
 | | `autoshop_export_hmi_tags` | Export expanded HMI tag tables with Modbus mappings to Weintek EBPro CSV, InoTouch/AutoShop CSV, or JSON |
 | | `autoshop_export_hmi_variables` | Native AutoShop "导出为HMI变量" / EasyMonitor CSV (GBK, 13 columns, folder-scoped tables, arrays/structs expanded with native addresses/comments; read-only + atomic write) |
+| **Read-Only Verification** | `autoshop_diff_project` | Read-only raw (every file: size / SHA-256 / mtime) + semantic (POU, variables, structs, enums, hardware, axes, folders) diff against a baseline directory, `.hcp` or `.hcpp`; optional JSON/HTML report outside the source/baseline (`OUTPUT_EXISTS` / `OUTPUT_INSIDE_SOURCE` guarded) |
+| | `autoshop_verify_project` | Read-only verification on isolated temp copies: readback model/files/POUs/variables/structs/enums/axes/folders + independent native compile + source fingerprint before/after; a failed or skipped required check never passes (`VERIFICATION_FAILED` / `VERIFICATION_INCOMPLETE`); optional baseline diff and JSON/HTML report |
+| | `autoshop_review_project` | Read-only static review with 13 locatable rule families (multi-write, undefined variable/FB/member, call arguments, axis mismatch/range, address duplicate/overlap, folder mapping, HMI table naming, struct expansion duplicate/conflict); advisory only, never auto-fixed, never modifies the project |
+
+> **Read-only verification tools (v1.3.0):** `autoshop_diff_project`, `autoshop_verify_project` and `autoshop_review_project` share one envelope: `{ ok, code, projectPath, warnings, summary, evidence, reportPath }` with `evidence.toolVersion = "1.3.0"`. They never open a native session on the source directory: the project is resolved via `HcppContainer.ResolveReadOnly` and, for live folders, cloned into a private `%TEMP%` copy that is always deleted; `verify` runs readback and compile on two independent copies. Source files (size, SHA-256, mtime) are fingerprinted before and after, and any mutation fails the run (`SOURCE_MODIFIED`). Codes: `OK`, `INVALID_PROJECT`, `BASELINE_NOT_FOUND`, `OUTPUT_EXISTS`, `OUTPUT_INSIDE_SOURCE`, `UNSUPPORTED_PATH` (UNC/device paths), `INVALID_ARGUMENT`, `VERIFICATION_FAILED`, `VERIFICATION_INCOMPLETE`, `SOURCE_MODIFIED`, `INTERNAL_ERROR`. Static review/diff cannot replace native compilation and on-site PLC verification.
 
 ### MCP Resources (3)
 
