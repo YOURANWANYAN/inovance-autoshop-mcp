@@ -245,6 +245,10 @@ public sealed unsafe partial class AutoshopEngine
         XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
         bool isH530 = HcpProjectXml.IsH530Document(doc);
 
+        if (!isH530 && new[] { "GCMModal", "HardwareFile" }.Any(field =>
+            doc.Root?.Element(field)?.Value.Trim().StartsWith("H3U", StringComparison.OrdinalIgnoreCase) == true))
+            throw new NotSupportedException("H3U delete_variables is disabled because the native operation can crash AutoShop Worker.");
+
         using var session = OpenProjectSession(ws, doc, isH530);
         var deleted = new List<string>();
 
@@ -628,7 +632,7 @@ public sealed unsafe partial class AutoshopEngine
         bool onlyMappedOrHmi = GetBool(args, "onlyMappedOrHmi", defaultValue: false);
         string? outputPath = GetStr(args, "outputPath");
 
-        ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: false);
+        ProjectWorkspaceContext ws = HcppContainer.ResolveReadOnly(projectPath);
         XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
         bool isH530 = HcpProjectXml.IsH530Document(doc);
 
@@ -741,6 +745,7 @@ public sealed unsafe partial class AutoshopEngine
         return new
         {
             ok = true,
+            snapshotPath = ws.SnapshotPath, snapshotUtc = ws.SnapshotUtc, warning = ws.SnapshotWarning,
             format,
             plcDeviceName,
             tagCount = exportedTags.Count,
@@ -787,7 +792,8 @@ public sealed unsafe partial class AutoshopEngine
         string language,  // "ST" or "LD"
         string? stCode,
         string? ladderIl,
-        JsonElement? parametersArr)
+        JsonElement? parametersArr,
+        bool allowReplaceParameters = false)
     {
         bool isFc = pouKind.Equals("FC", StringComparison.OrdinalIgnoreCase);
         bool isLd = language.Equals("LD", StringComparison.OrdinalIgnoreCase);
@@ -807,12 +813,27 @@ public sealed unsafe partial class AutoshopEngine
         // EditType: 0 = LD (Ladder), 1 = ST (Structured Text)
         ((delegate* unmanaged[Thiscall]<IntPtr, int, void>)GetVSlot(pInner, 38))(pInner, isLd ? 0 : 1);
 
-        ClearUdMembers(pUd);
+        string ext = isFc ? ".FC" : ".FB";
+        string fileName = stem + ext;
+        string fullPath = Path.Combine(ws.ProjectDir, fileName);
+        bool exists = File.Exists(fullPath);
+        bool hasParamsArr = parametersArr.HasValue && parametersArr.Value.ValueKind == JsonValueKind.Array;
+        int existingParamCount = 0;
+        if (exists && pUd != IntPtr.Zero)
+        {
+            IntPtr pInfoOld = pUd + 0x34;
+            existingParamCount = ((delegate* unmanaged[Thiscall]<IntPtr, int>)GetVSlot(pInfoOld, 1))(pInfoOld);
+        }
 
         int idx = 0;
-        if (parametersArr.HasValue && parametersArr.Value.ValueKind == JsonValueKind.Array)
+        bool parametersPreserved = false;
+        if (hasParamsArr)
         {
-            foreach (JsonElement p in parametersArr.Value.EnumerateArray())
+            if (exists && !allowReplaceParameters)
+                throw new IOException($"现有 {pouKind} '{stem}' 的参数/局部变量表默认保留；如确需按 parameters 重建，请显式传 replaceParameters=true");
+            ClearUdMembers(pUd);
+            var pArrSafe = parametersArr.GetValueOrDefault();
+            foreach (JsonElement p in pArrSafe.EnumerateArray())
             {
                 string pName = RequireStr(p, "name");
                 string pType = NormalizeInovanceDataType(GetStr(p, "dataType") ?? "BOOL");
@@ -829,10 +850,16 @@ public sealed unsafe partial class AutoshopEngine
                 AddUdMember(pUd, idx++, pName, pType, fbVarKind, initVal, comment);
             }
         }
-
-        string ext = isFc ? ".FC" : ".FB";
-        string fileName = stem + ext;
-        string fullPath = Path.Combine(ws.ProjectDir, fileName);
+        else if (exists)
+        {
+            // Preserve existing parameter/local table and internal variables untouched.
+            parametersPreserved = true;
+            idx = existingParamCount;
+        }
+        else
+        {
+            ClearUdMembers(pUd);
+        }
 
         string? decompiledIl = null;
         if (isLd)
@@ -904,6 +931,7 @@ public sealed unsafe partial class AutoshopEngine
             filePath = fullPath,
             sizeBytes = new FileInfo(fullPath).Length,
             parameterCount = idx,
+            parametersPreserved,
             decompiledIl,
             hcpPath = ws.HcpPath,
             hcppPath = packed?.HcppPath

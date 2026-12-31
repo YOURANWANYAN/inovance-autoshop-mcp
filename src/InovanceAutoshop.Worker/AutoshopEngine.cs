@@ -614,7 +614,7 @@ public sealed unsafe partial class AutoshopEngine
     {
         string projectPath = RequireStr(args, "projectPath");
         bool includeCode = GetBool(args, "includePouSource", defaultValue: true);
-        ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: false);
+        ProjectWorkspaceContext ws = HcppContainer.ResolveReadOnly(projectPath);
 
         XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
         bool isH530 = HcpProjectXml.IsH530Document(doc);
@@ -732,6 +732,7 @@ public sealed unsafe partial class AutoshopEngine
         return new
         {
             ok = true,
+            snapshotPath = ws.SnapshotPath, snapshotUtc = ws.SnapshotUtc, warning = ws.SnapshotWarning,
             projectName = ws.ProjectName,
             hcpPath = ws.HcpPath,
             projectDir = ws.ProjectDir,
@@ -1058,7 +1059,7 @@ public sealed unsafe partial class AutoshopEngine
             if (!isH530)
                 throw new InvalidOperationException($"Ladder {pouKind} blocks are only supported on H530-architecture PLCs (H5U / Easy500 / Easy300 / ITU7000).");
             JsonElement? paramArr = args.TryGetProperty("parameters", out var pA) ? pA : (args.TryGetProperty("variables", out var vA) ? vA : null);
-            return UpsertH530FunctionOrFbCore(ws, doc, stem, pouKind, language: "LD", stCode: null, ladderIl: combinedIl, parametersArr: paramArr);
+            return UpsertH530FunctionOrFbCore(ws, doc, stem, pouKind, language: "LD", stCode: null, ladderIl: combinedIl, parametersArr: paramArr, allowReplaceParameters: GetBool(args, "replaceParameters", defaultValue: false));
         }
 
         bool isMain = pouKind == "MAIN" || stem.Equals("MAIN", StringComparison.OrdinalIgnoreCase);
@@ -1115,7 +1116,7 @@ public sealed unsafe partial class AutoshopEngine
         string projectPath = RequireStr(args, "projectPath");
         string pouName = RequireStr(args, "pouName").Trim();
 
-        ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: false);
+        ProjectWorkspaceContext ws = HcppContainer.ResolveReadOnly(projectPath);
         XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
         bool isH530 = HcpProjectXml.IsH530Document(doc);
 
@@ -1136,6 +1137,7 @@ public sealed unsafe partial class AutoshopEngine
             return new
             {
                 ok = true,
+                snapshotPath = ws.SnapshotPath, snapshotUtc = ws.SnapshotUtc, warning = ws.SnapshotWarning,
                 pouName = rec.Caption,
                 fileName = rec.FileName,
                 language = "LD",
@@ -1152,6 +1154,7 @@ public sealed unsafe partial class AutoshopEngine
             return new
             {
                 ok = true,
+                snapshotPath = ws.SnapshotPath, snapshotUtc = ws.SnapshotUtc, warning = ws.SnapshotWarning,
                 pouName = rec.Caption,
                 fileName = rec.FileName,
                 language = "ST",
@@ -1167,6 +1170,7 @@ public sealed unsafe partial class AutoshopEngine
             return new
             {
                 ok = true,
+                snapshotPath = ws.SnapshotPath, snapshotUtc = ws.SnapshotUtc, warning = ws.SnapshotWarning,
                 pouName = rec.Caption,
                 fileName = rec.FileName,
                 language = rec.FileType == 81 ? "ST" : "LD",
@@ -1180,6 +1184,7 @@ public sealed unsafe partial class AutoshopEngine
             return new
             {
                 ok = true,
+                snapshotPath = ws.SnapshotPath, snapshotUtc = ws.SnapshotUtc, warning = ws.SnapshotWarning,
                 pouName = rec.Caption,
                 fileName = rec.FileName,
                 language = rec.FileType == 82 ? "ST" : "LD",
@@ -1193,6 +1198,7 @@ public sealed unsafe partial class AutoshopEngine
             return new
             {
                 ok = true,
+                snapshotPath = ws.SnapshotPath, snapshotUtc = ws.SnapshotUtc, warning = ws.SnapshotWarning,
                 pouName = rec.Caption,
                 fileName = rec.FileName,
                 kind = "ENUM",
@@ -1205,6 +1211,7 @@ public sealed unsafe partial class AutoshopEngine
             return new
             {
                 ok = true,
+                snapshotPath = ws.SnapshotPath, snapshotUtc = ws.SnapshotUtc, warning = ws.SnapshotWarning,
                 pouName = rec.Caption,
                 fileName = rec.FileName,
                 kind = "STRUCT",
@@ -1240,7 +1247,7 @@ public sealed unsafe partial class AutoshopEngine
         if (pouKind is "FB" or "FC")
         {
             JsonElement? paramArr = args.TryGetProperty("parameters", out var pA) ? pA : (args.TryGetProperty("variables", out var vA) ? vA : null);
-            return UpsertH530FunctionOrFbCore(ws, doc, stem, pouKind, language: "ST", stCode: code, ladderIl: null, parametersArr: paramArr);
+            return UpsertH530FunctionOrFbCore(ws, doc, stem, pouKind, language: "ST", stCode: code, ladderIl: null, parametersArr: paramArr, allowReplaceParameters: GetBool(args, "replaceParameters", defaultValue: false));
         }
 
         using var session = OpenProjectSession(ws, doc, isH530: true);
@@ -1362,6 +1369,9 @@ public sealed unsafe partial class AutoshopEngine
 
     private object RunNativeCompileCore(ProjectWorkspaceContext ws)
     {
+        string[] outputs = { "Output.prg", "userprog.prg" };
+        foreach (string name in outputs)
+            File.Delete(Path.Combine(ws.ProjectDir, name));
         var sw = Stopwatch.StartNew();
         XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
         bool isH530 = HcpProjectXml.IsH530Document(doc);
@@ -1430,10 +1440,10 @@ public sealed unsafe partial class AutoshopEngine
             .Select(x => new { relativePath = x.Rel, sizeBytes = new FileInfo(x.Full).Length })
             .ToList();
 
-        bool hasPrgArtifact = artifacts.Any(a => a.relativePath.EndsWith(".prg", StringComparison.OrdinalIgnoreCase) && a.sizeBytes > 0);
+        bool hasPrgArtifact = artifacts.Any(a => outputs.Contains(a.relativePath, StringComparer.OrdinalIgnoreCase) && a.sizeBytes > 0);
         bool ok = !hasError && errorCount == 0 && hasPrgArtifact;
 
-        HcppPackSummary? packed = ws.CommitIfNeeded();
+        HcppPackSummary? packed = ok ? ws.CommitIfNeeded() : null;
 
         return new
         {
@@ -1683,6 +1693,7 @@ public sealed unsafe partial class AutoshopEngine
                 pouKind = kind,
                 code,
                 parameters,
+                replaceParameters = GetBool(pou, "replaceParameters", false),
                 interruptEvent,
                 eventId,
                 timerMs,
@@ -1700,6 +1711,7 @@ public sealed unsafe partial class AutoshopEngine
                 pouKind = kind,
                 il,
                 parameters,
+                replaceParameters = GetBool(pou, "replaceParameters", false),
                 interruptEvent,
                 eventId,
                 timerMs,

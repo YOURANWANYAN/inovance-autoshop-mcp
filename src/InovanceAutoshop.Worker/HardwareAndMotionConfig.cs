@@ -110,6 +110,14 @@ public static class HardwareAndMotionConfig
         return ms.ToArray();
     }
 
+    // EtherCat.dat can use UTF-8 even in a GB2312 ST project.
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static string DecodeAxisName(ReadOnlySpan<byte> value)
+    {
+        try { return StrictUtf8.GetString(value).Trim('\0'); }
+        catch (DecoderFallbackException) { return HcppContainer.GbkEncoding.GetString(value).Trim('\0'); }
+    }
+
     public static List<MotionAxisSpec> ReadAxesFromProject(string projectDir)
     {
         var axes = new List<MotionAxisSpec>();
@@ -131,10 +139,11 @@ public static class HardwareAndMotionConfig
         for (int a = 0; a < axisCount && pos + 8 <= buf.Length; a++)
         {
             uint startTag = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(pos, 4));
-            if ((startTag >> 24) != 0x80)
+            if (startTag != 0x80000000)
                 break;
 
             var spec = new MotionAxisSpec { AxisId = a, Name = $"Axis_{a}" };
+            int recordStart = pos;
             int realFlag = 1;
             int localPulseFlag = 0;
 
@@ -142,7 +151,9 @@ public static class HardwareAndMotionConfig
             {
                 uint tag = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(pos, 4));
                 int len = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(pos + 4, 4));
-                if ((tag >> 24) != 0x80 || len < 0 || pos + 8 + len > buf.Length)
+                // Extended exports contain more TLVs after 0x80000149.
+                if (tag == 0x80000000 && pos != recordStart) break;
+                if ((tag >> 24) != 0x80 || len < 0 || len > buf.Length - pos - 8)
                     break;
 
                 ReadOnlySpan<byte> val = buf.AsSpan(pos + 8, len);
@@ -158,14 +169,7 @@ public static class HardwareAndMotionConfig
                         spec.AxisId = BinaryPrimitives.ReadInt32LittleEndian(val);
                         break;
                     case 0x80000107 when len > 0:
-                        try
-                        {
-                            spec.SlaveModelName = new UTF8Encoding(false, true).GetString(val).Trim('\0');
-                        }
-                        catch
-                        {
-                            spec.SlaveModelName = HcppContainer.GbkEncoding.GetString(val).Trim('\0');
-                        }
+                        spec.SlaveModelName = DecodeAxisName(val);
                         break;
                     case 0x80000108 when len == 4:
                         realFlag = BinaryPrimitives.ReadInt32LittleEndian(val);
@@ -210,14 +214,7 @@ public static class HardwareAndMotionConfig
                         spec.HomeAcceleration = BinaryPrimitives.ReadInt32LittleEndian(val);
                         break;
                     case 0x80000129 when len > 0:
-                        try
-                        {
-                            spec.Name = new UTF8Encoding(false, true).GetString(val).Trim('\0');
-                        }
-                        catch
-                        {
-                            spec.Name = HcppContainer.GbkEncoding.GetString(val).Trim('\0');
-                        }
+                        spec.Name = DecodeAxisName(val);
                         break;
                     case 0x8000012A when len == 4:
                         spec.MaxVelocity = BinaryPrimitives.ReadSingleLittleEndian(val);
@@ -234,8 +231,6 @@ public static class HardwareAndMotionConfig
                 }
 
                 pos += 8 + len;
-                if (tag == 0x80000149)
-                    break;
             }
 
             if (realFlag == 0)

@@ -380,6 +380,7 @@ public static class McpToolCatalog
                     ["interruptEvent"] = Prop("string", "When pouKind='INT': event name (e.g. 'TIMED_1'..'TIMED_4' / 'X0'..'X3' on H530; 'TIMED_0'..'TIMED_2' / 'X0_RISE' / 'HSC_0' on H3U)."),
                     ["eventId"] = Prop("integer", "Optional explicit numeric interrupt event ID (overrides interruptEvent)."),
                     ["timerMs"] = Prop("integer", "Timed interrupt period in milliseconds when bound to a timed interrupt (e.g. 10, 50, 100)."),
+                    ["replaceParameters"] = Prop("boolean", "Existing FB/FC only: explicitly allow replacing the entire parameter and local variable table (default: false). Omit parameters to preserve the existing table."),
                     ["parameters"] = new JsonObject
                     {
                         ["type"] = "array",
@@ -461,6 +462,7 @@ public static class McpToolCatalog
                     ["interruptEvent"] = Prop("string", "When pouKind='INT': interrupt event name (e.g. 'TIMED_1'..'TIMED_4', 'X0'..'X3')."),
                     ["eventId"] = Prop("integer", "Optional explicit numeric interrupt event ID."),
                     ["timerMs"] = Prop("integer", "Timed interrupt period in milliseconds when pouKind='INT'."),
+                    ["replaceParameters"] = Prop("boolean", "Existing FB/FC only: explicitly allow replacing the entire parameter and local variable table (default: false). Omit parameters to preserve the existing table."),
                     ["parameters"] = new JsonObject
                     {
                         ["type"] = "array",
@@ -578,6 +580,7 @@ public static class McpToolCatalog
                                 ["networks"] = new JsonObject { ["type"] = "array", ["description"] = "Structured Ladder networks when language='LD'." },
                                 ["il"] = Prop("string", "Raw Ladder IL text when language='LD'."),
                                 ["code"] = Prop("string", "ST source code when language='ST'."),
+                                ["replaceParameters"] = Prop("boolean", "Explicitly allow full parameter and local table replacement on this existing FB/FC (default: false)."),
                                 ["parameters"] = new JsonObject { ["type"] = "array", ["description"] = "Formal parameters when kind='FB' or 'FC'." }
                             },
                             ["required"] = new JsonArray("name")
