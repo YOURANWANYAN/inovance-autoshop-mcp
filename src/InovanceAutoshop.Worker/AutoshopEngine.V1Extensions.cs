@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -632,12 +633,41 @@ public sealed unsafe partial class AutoshopEngine
         bool onlyMappedOrHmi = GetBool(args, "onlyMappedOrHmi", defaultValue: false);
         string? outputPath = GetStr(args, "outputPath");
 
+        bool writeBack = GetBool(args, "writeBack", defaultValue: false);
+        string? backupRoot = GetStr(args, "backupRoot");
+
         ProjectWorkspaceContext ws = HcppContainer.ResolveReadOnly(projectPath);
-        XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
+        string originalCwd = Directory.GetCurrentDirectory();
+        string? tempRoot = null;
+        ProjectWorkspaceContext workWs = ws;
+        bool sourceModified = false;
+        var modifiedFiles = new List<string>();
+        string? backupPath = null;
+        Dictionary<string, string>? beforeSnapshot = null;
+        if (ws.SnapshotPath == null)
+        {
+            if (writeBack)
+            {
+                // Explicit opt-in: legacy behaviour where the native session initialises and writes addresses back
+                // into the project directory. Snapshot + full backup first so the caller sees and can undo what changed.
+                beforeSnapshot = SnapshotAllFiles(ws.ProjectDir);
+                backupPath = BackupProjectDir(ws.ProjectDir, backupRoot);
+            }
+            else
+            {
+                // Default: isolate the native session in a throwaway temp copy; the source project stays untouched.
+                workWs = CloneWorkspaceToTemp(ws, out tempRoot);
+            }
+        }
+
+        try
+        {
+        XDocument doc = HcpProjectXml.LoadHcp(workWs.HcpPath);
         bool isH530 = HcpProjectXml.IsH530Document(doc);
 
-        using var session = OpenProjectSession(ws, doc, isH530);
         var rawTags = new List<ExportedHmiTag>();
+        using (var session = OpenProjectSession(workWs, doc, isH530))
+        {
 
         if (isH530)
         {
@@ -728,6 +758,21 @@ public sealed unsafe partial class AutoshopEngine
             }
         }
 
+        }
+
+        if (writeBack && beforeSnapshot != null)
+        {
+            Dictionary<string, string> afterSnapshot = SnapshotAllFiles(ws.ProjectDir);
+            foreach (var kv in afterSnapshot.OrderBy(k => k.Key, StringComparer.Ordinal))
+            {
+                if (!beforeSnapshot.TryGetValue(kv.Key, out string? oldVal) || !string.Equals(oldVal, kv.Value, StringComparison.Ordinal))
+                    modifiedFiles.Add(kv.Key.Replace('\\', '/'));
+            }
+            foreach (string rel in beforeSnapshot.Keys.Where(k => !afterSnapshot.ContainsKey(k)).OrderBy(k => k, StringComparer.Ordinal))
+                modifiedFiles.Add(rel.Replace('\\', '/'));
+            sourceModified = modifiedFiles.Count > 0;
+        }
+
         var (formatted, exportedTags) = InstructionAndHmiCatalog.FormatHmiExport(rawTags, format, plcDeviceName, onlyMappedOrHmi);
         string? writtenFile = null;
         if (!string.IsNullOrWhiteSpace(outputPath))
@@ -751,8 +796,57 @@ public sealed unsafe partial class AutoshopEngine
             tagCount = exportedTags.Count,
             outputPath = writtenFile,
             csvContent = string.IsNullOrEmpty(formatted) ? null : formatted,
-            tags = exportedTags
+            tags = exportedTags,
+            writeBack,
+            isolated = workWs != ws,
+            sourceModified,
+            modifiedFiles,
+            backupPath
         };
+        }
+        finally
+        {
+            try { Directory.SetCurrentDirectory(originalCwd); } catch { }
+            if (tempRoot != null)
+            {
+                try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+            }
+        }
+    }
+
+    // Full-directory snapshot (relative path -> "length:sha256") used by writeBack mode to report changed files.
+    private static Dictionary<string, string> SnapshotAllFiles(string projectDir)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string file in Directory.EnumerateFiles(projectDir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(projectDir, file);
+            map[rel] = ComputeFileDigest(file);
+        }
+        return map;
+    }
+
+    private static string ComputeFileDigest(string file)
+    {
+        using FileStream fs = File.OpenRead(file);
+        return fs.Length.ToString(CultureInfo.InvariantCulture) + ":" + Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+    }
+
+    private static string BackupProjectDir(string projectDir, string? backupRoot)
+    {
+        string root = !string.IsNullOrWhiteSpace(backupRoot)
+            ? Path.GetFullPath(backupRoot!)
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "InovanceAutoshopMcp", "backups");
+        string dst = Path.Combine(root, "hmi-export-tags-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dst);
+        foreach (string file in Directory.EnumerateFiles(projectDir, "*", SearchOption.AllDirectories))
+        {
+            string target = Path.Combine(dst, Path.GetRelativePath(projectDir, file));
+            string? parent = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            File.Copy(file, target, overwrite: true);
+        }
+        return dst;
     }
 
     // =========================================================================

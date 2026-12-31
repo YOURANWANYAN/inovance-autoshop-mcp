@@ -438,19 +438,27 @@ public class HmiVariableExportLiveTests
             Assert.Equal(firstBytes, File.ReadAllBytes(outPath));
             Assert.True(code2 != 0 || doc2.RootElement.TryGetProperty("code", out _));
 
-            // Regression: existing autoshop_export_hmi_tags still works and returns ok.
-            // The legacy tool rewrites the project directory it opens, so it runs against a throwaway copy only.
+            // Regression: existing autoshop_export_hmi_tags still works, returns ok, and is read-only by default:
+            // the legacy tool now runs its native session in a throwaway temp copy and leaves the project untouched.
             string regCopy = Path.Combine(Path.GetTempPath(), "inovance_hmi_reg_" + Guid.NewGuid().ToString("N"));
-            CopyDirectory(projectDir, regCopy);
+            string regDir = Path.Combine(regCopy, "proj");
+            CopyDirectory(projectDir, regDir);
             try
             {
-                string regProj = Directory.Exists(regCopy)
-                    ? (Directory.GetFiles(regCopy, "*.hcp", SearchOption.TopDirectoryOnly).FirstOrDefault() ?? regCopy)
-                    : regCopy;
+                string regProj = Directory.GetFiles(regDir, "*.hcp", SearchOption.TopDirectoryOnly).FirstOrDefault() ?? regDir;
+                var regBefore = SnapshotProject(regDir);
                 var (code3, stdout3, stderr3) = RunCli("autoshop_export_hmi_tags", new { projectPath = regProj, format = "json" });
                 Assert.True(code3 == 0, $"export_hmi_tags failed ({code3}): {stdout3}\n{stderr3}");
                 using var doc3 = JsonDocument.Parse(stdout3);
                 Assert.True(doc3.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(doc3.RootElement.GetProperty("isolated").GetBoolean());
+                Assert.False(doc3.RootElement.GetProperty("writeBack").GetBoolean());
+                Assert.False(doc3.RootElement.GetProperty("sourceModified").GetBoolean());
+                Assert.Equal(0, doc3.RootElement.GetProperty("modifiedFiles").GetArrayLength());
+                var regAfter = SnapshotProject(regDir);
+                Assert.Equal(regBefore.Count, regAfter.Count);
+                foreach (var kv in regBefore)
+                    Assert.Equal(kv.Value, regAfter[kv.Key]);
             }
             finally
             {

@@ -566,14 +566,16 @@ public static class McpToolCatalog
             new(
                 "autoshop_export_hmi_tags",
                 "export_hmi_tags",
-                "Export all PLC global variables (expanding STRUCT fields) or H3U symbols with automatic Inovance Modbus address mapping into Weintek EasyBuilder Pro CSV ('ebpro_csv'), Inovance InoTouch / AutoShop standard CSV ('autoshop_csv'), or JSON.",
+                "Export all PLC global variables (expanding STRUCT fields) or H3U symbols with automatic Inovance Modbus address mapping into Weintek EasyBuilder Pro CSV ('ebpro_csv'), Inovance InoTouch / AutoShop standard CSV ('autoshop_csv'), or JSON. Read-only by default: the native session runs in a throwaway temp copy and the source project is never modified. Only writeBack=true runs the native session against the project directory itself (legacy behaviour) and rewrites .gvt/.csv/varid.vid etc.; that mode takes a full backup first and reports sourceModified/modifiedFiles/backupPath.",
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Absolute path to the .hcpp or .hcp project."),
                     ["format"] = Prop("string", "'ebpro_csv' (Weintek EasyBuilder Pro, default), 'autoshop_csv' (InoTouch / AutoShop standard CSV), or 'json'."),
                     ["plcDeviceName"] = Prop("string", "PLC device name column for EBPro CSV (default: 'Inovance_PLC')."),
                     ["onlyMappedOrHmi"] = Prop("boolean", "If true, export only soft-element-mapped or HMI/g_-prefixed tags (default: false)."),
-                    ["outputPath"] = Prop("string", "Optional file path to save the exported CSV/JSON file (UTF-8 with BOM for Excel/EBPro compatibility).")
+                    ["outputPath"] = Prop("string", "Optional file path to save the exported CSV/JSON file (UTF-8 with BOM for Excel/EBPro compatibility)."),
+                    ["writeBack"] = Prop("boolean", "Default false: run the native session in a temp copy (source untouched). true: legacy write-back mode, the native init/address allocation rewrites project files; a backup is taken first and modifiedFiles lists every changed file."),
+                    ["backupRoot"] = Prop("string", "Optional backup root directory for writeBack=true (default: %LOCALAPPDATA%\\InovanceAutoshopMcp\\backups).")
                 }, ["projectPath"])
             ),
             new(

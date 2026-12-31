@@ -358,9 +358,13 @@ public static class HcppContainer
     }
 
     /// <summary>
-    /// Read-only workspace resolution for read_pou / inspect_project / export_hmi_tags.
+    /// Workspace resolution for read_pou / inspect_project / export_hmi_tags.
     /// When AutoShop holds the live .hcp open, reads an isolated temp snapshot
     /// unpacked from the sibling .hcpp archive instead of touching the live project.
+    /// NOTE: this only guards against the locked-file case. When no GUI lock is held it returns the
+    /// live project directory itself, so callers that start a native session (which writes .gvt/.csv/
+    /// varid.vid back) must clone the workspace to a temp copy — export_hmi_tags does that by default
+    /// and only runs on the live directory when the caller passes writeBack=true.
     /// </summary>
     public static ProjectWorkspaceContext ResolveReadOnly(string projectPath)
     {
