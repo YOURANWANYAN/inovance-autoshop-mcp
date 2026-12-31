@@ -1,7 +1,7 @@
 ---
 name: inovance-autoshop
-description: Zero-GUI headless MCP engineering workflow for Inovance AutoShop PLCs (H5U, Easy500/300, H3U/H2U/H1U, ITU7000) covering hardware, motion axes, MC_*, IEC types, LD/ST/FB/FC/INT, native compilation, and HMI export.
-version: 1.0.0
+description: Zero-GUI headless MCP engineering workflow for Inovance AutoShop PLCs (H5U, Easy500/300, H3U/H2U/H1U, ITU7000) covering hardware, motion axes, MC_*, IEC types, LD/ST/FB/FC/INT, native compilation, variable-table data values, and HMI export.
+version: 1.1.0
 author: Open Source Industrial MCP
 license: MIT
 platforms: [windows]
@@ -11,7 +11,9 @@ metadata:
     related_skills: []
 ---
 
-# Inovance AutoShop v1.0 Headless PLC Engineering Workflow
+# Inovance AutoShop v1.1 Headless PLC Engineering Workflow
+
+> **Branch additions (`pr/headless-compile-fixes`, post-v1.0):** offline variable-table data-value tools (`数据值1~4`), H530 new-project system-library registration, ladder conversion/EXECUTE/STB preservation fixes, and native compile/LD hardening. See §§6–7.
 
 ## When to Use
 
@@ -90,3 +92,42 @@ MC_Reset(Execute := bResetReq, Axis := Axis_X, Done => , Busy => , Error => , Er
 1. **HMI Variable Export**: Call `autoshop_export_hmi_tags` (`format: "ebpro_csv"` for Weintek EasyBuilder Pro, `"autoshop_csv"` for Inovance InoTouch / AutoShop standard CSV, or `"json"`). Struct fields are automatically expanded and standard Inovance Modbus addresses (`0x`/`1x`/`4x`) are calculated.
 2. **Mandatory Zero-Error Native Compile**: Never deliver an uncompiled project. Verify `autoshop_compile_project` returns `ok: true`, `errorCount: 0`, and non-empty `.prg` artifacts (`Output.prg`, `userprog.prg`).
 3. **Octal Physical I/O**: `X` and `Y` are strictly octal (`X0..X7, X10..X17`; never `X8` or `Y9`).
+
+---
+
+## 6. Offline Variable-Table Data Values (数据值1~4)
+
+AutoShop variable tables keep **declaration initial values / RETAIN attributes** separate from the offline **data values (数据值1~4)** columns. Use the dedicated data-value tools; do not use `autoshop_upsert_variables` to fill data-value columns.
+
+### 6.1 Tools
+
+- `autoshop_read_variable_data_values`
+  - Parameters: `{ projectPath, tableName, names? }`
+  - `projectPath`: absolute path to `.hcpp`, `.hcp`, or the project directory.
+  - `tableName`: exact table name, e.g. `H_自动` or a renamed table such as `测试表格A`.
+  - `names` (optional): exact expanded variable names; if omitted, returns every variable row in the table.
+  - Returns `checkPosition` and rows with `value1`…`value4` from the project's internal per-table `<tableName>.csv` cache. It does **not** read online PLC values or change initial values.
+- `autoshop_upsert_variable_data_values`
+  - Parameters: `{ projectPath, tableName, items: [{ name, value1?, value2?, value3?, value4? }], packHcpp? }`
+  - Only the specified value columns are changed; omitted columns remain unchanged and an empty string clears a cell.
+  - For `BOOL` variables use `ON`/`OFF` (JSON `true`/`false` is normalized to `ON`/`OFF`).
+  - For structs/arrays, `name` must be the exact expanded row name, e.g. `父名[下标].成员名`; parent/aggregate rows are not leaf variables.
+  - Validates all names/duplicates/fields before writing, preserves UTF-16LE+BOM / Tab / line endings, verifies bytes and fields by read-back, and rolls back on failure. For `.hcpp` inputs it repacks as needed; directory/`.hcp` inputs write the table CSV only.
+
+### 6.2 Important boundaries
+
+- The per-table `<tableName>.csv` with `vertion / checkposition / FullName / Vaule1 / _var_begin` is **AutoShop internal cache**, not the 10-column UI import/export format. Do not import it as a UI export file.
+- The data-value tools do not validate AutoShop type/range semantics and do not change `RETAIN` or initial values. Check `.hcp` is not locked by a running AutoShop before writing.
+- For bulk parameter setup, prefer reusing same-named fields or existing project parameters first, then ask only for missing mechanical coordinates or critical values.
+
+---
+
+## 7. PR2 Branch Fix Highlights & Verification Notes
+
+The branch `pr/headless-compile-fixes` (including `bd527a4` and `612b741`) adds fixes beyond the original v1.0 workflow:
+
+- **New H530 projects register AutoShop system libraries (`bd527a4`)**: `create_project` / `build_project` write the 12 system-library file records (`TRIG`, `PID_AT`, `PID_ATC`, `AXIS_CTRL`, `GetServoSN`; `FileType` 48/49/51, `SysSTFunc=1` where applicable) and copy matching `.flib` / `.libtemp` files from AutoShop `UpLoad` (preferred) or `临时工程`. This prevents headless compile failures such as `'上升沿1'不存在或者其成员变量不存在` when ST FBs use `TRIG.R_TRIG`.
+- **ST/LD preservation and ladder conversion fixes**: in-place ladder conversion preserves EXECUTE/STB content; ST execution block contents survive ladder IL rewrite; native LD application-block and 2D comparison-contact to inline 1D conversion preserve topology flags; LD call argument silent reordering is removed so real type errors surface.
+- **Compile and hardware fixes**: ST model-series registration before headless compile, read all H530 motion axes with UTF-8 names, H530 compile-chain hardening, and demo safety/preservation fixes ported.
+- **Related crash fix**: `upsert_structs` native access violation (`0xC0000005`) present on baseline `66bbde7` is fixed on this branch.
+- **Verification**: `dotnet test` 17/17 passed; E0066 (`%s:主程序为空`) was not reproduced in r1–r10 across baseline/PR branch, real/new projects, ST/LD `CALL_FB`, struct/TRIG combinations; r10 negative control confirmed IDE compiles called FBs. Known unresolved item: headless compile `参数地址编码无效 (code 36)` remains unchanged.
