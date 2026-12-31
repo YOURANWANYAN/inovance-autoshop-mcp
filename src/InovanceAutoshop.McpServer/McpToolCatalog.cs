@@ -577,6 +577,19 @@ public static class McpToolCatalog
                 }, ["projectPath"])
             ),
             new(
+                "autoshop_export_hmi_variables",
+                "export_hmi_variables",
+                "Headless, read-only export of InoTouch / AutoShop native 'Export as HMI variable' CSV (GBK, CRLF, 13 columns, EasyMonitor header) for all H_* variable tables of a project folder (default folder resolved from folder.txt). Arrays and structs expand to one row per leaf element/member with native UB/UW hex addresses, matching AutoShop's native export.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Absolute path to the .hcp/.hcpp project or project directory."),
+                    ["folderName"] = Prop("string", "Variable folder name from folder.txt (e.g. 'FU002触摸屏变量'). Exports all H_* tables in that folder. Takes precedence over 'tables'."),
+                    ["tables"] = Prop("string", "Optional comma-separated list of table names (e.g. 'H_IO,H_手动') instead of folderName."),
+                    ["outputPath"] = Prop("string", "Absolute path of the CSV file to write (atomic temp file + replace)."),
+                    ["overwrite"] = Prop("boolean", "If true overwrite an existing output file (default: false; existing file returns code OUTPUT_EXISTS).")
+                }, ["projectPath", "outputPath"])
+            ),
+            new(
                 "autoshop_compile_project",
                 "compile_project",
                 "Run AutoShop's 100% native headless compiler pipeline (CSTCompiler + CH530Compiler + LLVM StLang.exe + ld.lld.exe with live Motion Axis callback for H5U/Easy; CH123UCompiler for H3U/H2U/H1U) with zero GUI windows. Returns error/warning diagnostics, exact ST/LD line numbers, step/memory statistics, and generated .prg artifacts.",

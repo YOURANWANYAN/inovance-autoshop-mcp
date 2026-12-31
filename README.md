@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#dual-architecture-plc-coverage-50-models)
-[![MCP Tools](https://img.shields.io/badge/MCP-22%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
+[![MCP Tools](https://img.shields.io/badge/MCP-23%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
 [![Strict BYOI](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#architecture)
 
 Zero-GUI headless **Model Context Protocol (MCP)** server, CLI, and Agent Skill for **Inovance (汇川技术) AutoShop** PLC engineering (`.hcp` projects and `.hcpp` single-file archives).
@@ -15,7 +15,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 
 ## What's New in v1.0
 
-- **22 MCP Tools + 3 MCP Resources + 3 MCP Prompts** so any external AI agent can discover live CPU instructions, author full multi-axis PLC projects, natively compile, and export HMI tags with zero hallucinations.
+- **23 MCP Tools + 3 MCP Resources + 3 MCP Prompts** so any external AI agent can discover live CPU instructions, author full multi-axis PLC projects, natively compile, and export HMI tags with zero hallucinations.
 - **Full Motion Control & Hardware Configuration (H530)**:
   - Pulse / Virtual / EtherCAT servo axes (`EtherCat.dat` + `MaxMCID`) with live `AxisMgrCallBack` so `MC_Power`, `MC_Home`, `MC_MoveAbsolute`, `MC_MoveRelative`, `MC_MoveVelocity`, `MC_Stop`, and `MC_Reset` compile natively with **0 errors**.
   - Ethernet IP / subnet / gateway / Modbus-TCP port (`config.ini`), COM0/COM1 RS485 Modbus-RTU parameters, and `GL20-*` local expansion I/O modules (`GL20ModuleCfg.data`) with automatic octal `X`/`Y` addressing.
@@ -27,6 +27,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 - **Live Zero-Hallucination Instruction Catalog & HMI Export**:
   - `autoshop_search_instructions` parses the user's local CPU device DLL (`H5U.dll`, `H3U.dll`, etc.), `SysDataTypeDef.xml`, `SysVarDef.xml`, and `localModule.xml` live at runtime.
   - `autoshop_export_hmi_tags` expands STRUCTs, computes standard Inovance Modbus mappings (`0x`/`1x`/`4x`), and exports **Weintek EasyBuilder Pro CSV (`ebpro_csv`)**, **Inovance InoTouch / AutoShop CSV (`autoshop_csv`)**, or JSON.
+  - `autoshop_export_hmi_variables` is a headless, read-only export of AutoShop's native **"导出为HMI变量" / EasyMonitor CSV** (GBK without BOM, CRLF, 13 columns, native header block) for every `H_*` table of a variable folder resolved from `folder.txt` (`folderName`, or explicit `tables`). Arrays/structs expand leaf-by-leaf with native `UB`/`UW` hex bit addresses and native comments; write is atomic (temp file + replace) and `overwrite=false` returns `OUTPUT_EXISTS` when the target exists.
 
 ---
 
@@ -50,7 +51,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - Headless MFC90U CWinApp host       |
-|  - 22 Tools, 3 Resources,         |                              |  - Live AxisMgrCallBack (ops 0..16)   |
+|  - 23 Tools, 3 Resources,         |                              |  - Live AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + Direct CLI         |                              |  - H530 & H123U Compilers + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -141,7 +142,7 @@ inovance-autoshop-mcp cli autoshop_build_project @examples/specs/h3u_three_pump_
 
 ## MCP Reference
 
-### Tools (22)
+### Tools (23)
 
 | Category | Tool | Description |
 | --- | --- | --- |
@@ -167,6 +168,7 @@ inovance-autoshop-mcp cli autoshop_build_project @examples/specs/h3u_three_pump_
 | **Build & HMI Export** | `autoshop_compile_project` | Run AutoShop's native headless compiler (`CSTCompiler` + `CH530Compiler` / `CH123UCompiler`) |
 | | `autoshop_build_project` | One-shot declarative builder handling full dependency ordering, native compile, HMI export, and `.hcpp` packing |
 | | `autoshop_export_hmi_tags` | Export expanded HMI tag tables with Modbus mappings to Weintek EBPro CSV, InoTouch/AutoShop CSV, or JSON |
+| | `autoshop_export_hmi_variables` | Native AutoShop "导出为HMI变量" / EasyMonitor CSV (GBK, 13 columns, folder-scoped tables, arrays/structs expanded with native addresses/comments; read-only + atomic write) |
 
 ### MCP Resources (3)
 

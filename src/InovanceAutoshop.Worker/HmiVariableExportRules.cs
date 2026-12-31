@@ -1,0 +1,237 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace InovanceAutoshop.Worker;
+
+public readonly record struct HmiTypeSpec(string BaseType, int ArrayLen, bool Valid);
+
+public sealed record HmiCsvRow(string Name, string DataType, string Length, string Address, string Comment);
+
+// Pure, managed rules for AutoShop's native "导出为HMI变量" (EasyMonitor CSV) format.
+// Kept free of native interop so they can be unit-tested without AutoShop installed.
+public static class HmiVariableExportRules
+{
+    public const string HeaderType = "#变量导出文件（汇川）";
+    public const string ColumnRow = "名称,连接,数据类型,长度,数组计数,地址,采集周期,采集模式,上限,下限,初始值,注释,变量组Id";
+
+    public static readonly string[] ColumnDocLines =
+    {
+        "#列A:名称",
+        "#列B:连接（如果为空，则是内部连接）",
+        "#列C:数据类型（取决于连接，有以下几种类型：Int16 、UInt16、Int32、UInt32、Float、Double、Bool、String、WString、DateTime，类型区分大小写。）",
+        "#列D:长度",
+        "#列E:数组计数",
+        "#列F:地址（取决于连接，寄存器名和数字之间的空格不能缺少。）",
+        "#列G:采集周期",
+        "#列H:采集模式（=根据命令1=循环使用（默认值）2=循环连续）",
+        "#列I:上限",
+        "#列J:下限",
+        "#列K:初始值（初始值类型取决于变量数据类型）",
+        "#列L:注释",
+        "#列M:变量组Id"
+    };
+
+    public static HmiTypeSpec ParseTypeSpec(string? typeStr)
+    {
+        string t = (typeStr ?? "").Trim();
+        if (t.Length == 0) return new HmiTypeSpec(t, 1, false);
+        int len = 1;
+        Match m = Regex.Match(t, @"^(.*)\[(\d+)\]$");
+        if (m.Success)
+        {
+            // only single numeric dimension supported
+            if (t.IndexOf('[') != m.Groups[1].Value.Length) return new HmiTypeSpec(t, 1, false);
+            int n = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+            if (n < 1) return new HmiTypeSpec(t, 1, false);
+            len = n;
+            t = m.Groups[1].Value;
+            if (t.Contains('[')) return new HmiTypeSpec(typeStr ?? "", 1, false);
+        }
+        else if (t.Contains('[') || t.Contains(']'))
+        {
+            return new HmiTypeSpec(typeStr ?? t, 1, false); // multi-dimensional or malformed array type
+        }
+        return new HmiTypeSpec(t, len, true);
+    }
+
+    public static bool IsEasyMonitorPrimitive(string baseType)
+    {
+        string u = baseType.ToUpperInvariant();
+        if (u.StartsWith("STRING", StringComparison.Ordinal) || u.StartsWith("WSTRING", StringComparison.Ordinal))
+            return true;
+        return u is "BOOL" or "INT" or "UINT" or "WORD" or "DINT" or "UDINT" or "DWORD" or "REAL" or "LREAL" or "TIME";
+    }
+
+    // EasyMonitor column C (数据类型) + column D (长度) for a primitive base type.
+    public static (string EasyType, string Length)? MapPrimitiveToEasyMonitor(string baseType, int scalarBitLen)
+    {
+        string u = baseType.ToUpperInvariant();
+        Match sm = Regex.Match(u, @"^(W?STRING)\s*<(\d+)>$");
+        if (sm.Success)
+        {
+            bool wide = sm.Groups[1].Value.StartsWith("W", StringComparison.Ordinal);
+            string n = int.Parse(sm.Groups[2].Value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
+            return (wide ? "WString" : "String", n);
+        }
+        if (u is "STRING" or "WSTRING")
+        {
+            int chars = scalarBitLen > 0 ? scalarBitLen / (u == "WSTRING" ? 16 : 8) : 128;
+            if (chars <= 0) chars = 128;
+            return (u == "WSTRING" ? "WString" : "String", chars.ToString(CultureInfo.InvariantCulture));
+        }
+        return u switch
+        {
+            "BOOL" => ("Bool", "1"),
+            "INT" => ("Int16", "2"),
+            "UINT" or "WORD" => ("UInt16", "2"),
+            "DINT" => ("Int32", "4"),
+            "UDINT" or "DWORD" => ("UInt32", "4"),
+            "REAL" => ("Float", "4"),
+            "LREAL" => ("Double", "8"),
+            _ => null
+        };
+    }
+
+    public static string MakeAddress(bool isBool, uint bitAddr) =>
+        (isBool ? "UB " : "UW ") + bitAddr.ToString("X7", CultureInfo.InvariantCulture);
+
+    public static HmiCsvRow MakeRow(string name, string easyType, string length, uint bitAddr, string baseType, string? comment)
+    {
+        bool isBool = baseType.Equals("BOOL", StringComparison.OrdinalIgnoreCase);
+        return new HmiCsvRow(name, easyType, length, MakeAddress(isBool, bitAddr), comment ?? "");
+    }
+
+    // Parses AutoShop's array init-value text, e.g.
+    //   [, \x07停止NC, OFF\x07启动按钮, 2(), \x07料多光眼]
+    // Each comma+space separated entry is "value" or "value\x07comment"; "N()" means N empty entries.
+    // The text omits trailing empty entries; callers treat missing indices as empty comments.
+    public static List<string> ParseArrayInitComments(string? initVal)
+    {
+        var list = new List<string>();
+        string s = (initVal ?? "").Trim();
+        if (s.Length < 2 || s[0] != '[' || s[^1] != ']') return list;
+        string inner = s.Substring(1, s.Length - 2);
+        if (inner.Length == 0) return list;
+        string[] parts = inner.Split(", ");
+        foreach (string raw in parts)
+        {
+            Match m = Regex.Match(raw, @"^(\d+)\(\)$");
+            if (m.Success)
+            {
+                int n = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                for (int i = 0; i < n; i++) list.Add("");
+                continue;
+            }
+            int sep = raw.IndexOf('\x07');
+            list.Add(sep >= 0 ? raw.Substring(sep + 1) : "");
+        }
+        return list;
+    }
+
+    public static string EscapeCsvQuoted(string? s) => (s ?? "").Replace("\"", "\"\"");
+
+    // Parses folder.txt VAR section:
+    //   VAR
+    //   ROOT
+    //       STRUROOT  结构体
+    //           FILE    ST_xxx.stru
+    //       ENUMROOT  枚举
+    //       FILE      H_弹窗与脚本.gvt       (root-level table, not in a folder)
+    //       FOLDER    FU002触摸屏变量
+    //           FILE    H_IO.gvt
+    //   FB
+    // Returns FOLDER name -> ordered list of .gvt table names (without extension).
+    public static Dictionary<string, List<string>> ParseFolderTxtVarFoldersText(string folderTxtText, out bool sawVarSection)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        sawVarSection = false;
+        string[] lines = folderTxtText.TrimStart('\uFEFF').Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        bool inVar = false;
+        string? currentFolder = null;
+        foreach (string rawLine in lines)
+        {
+            string line = rawLine.TrimEnd();
+            if (!inVar)
+            {
+                if (line.Trim() == "VAR") { inVar = true; sawVarSection = true; }
+                continue;
+            }
+            if (line.Length == 0) continue;
+            if (!line.StartsWith('\t') && !line.StartsWith(' '))
+            {
+                // Inside VAR, a bare ROOT line is just a sub-heading; another non-indented line starts the next section (FB/...).
+                if (line.Trim() == "ROOT" || line.Trim() == "VAR") continue;
+                break;
+            }
+            string[] parts = line.Split('\t', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) continue;
+            int depth = 0;
+            foreach (char c in line) { if (c == '\t') depth++; else break; }
+            string kind = parts[0].Trim();
+            string value = parts.Length > 1 ? parts[1].Trim() : "";
+            if (kind == "FOLDER" && depth == 1)
+            {
+                currentFolder = value;
+                if (!result.ContainsKey(currentFolder)) result[currentFolder] = new List<string>();
+            }
+            else if (kind == "FILE" && depth >= 2 && currentFolder != null)
+            {
+                if (value.EndsWith(".gvt", StringComparison.OrdinalIgnoreCase))
+                    result[currentFolder].Add(value[..^4]);
+            }
+            else if (depth == 1)
+            {
+                currentFolder = null; // root-level FILE or other directive ends folder scope
+            }
+        }
+        return result;
+    }
+
+    public static Dictionary<string, List<string>> ParseFolderTxtVarFoldersFile(string projectDir, out bool found)
+    {
+        found = false;
+        string path = Path.Combine(projectDir, "folder.txt");
+        if (!File.Exists(path)) return new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        try
+        {
+            byte[] raw = File.ReadAllBytes(path);
+            string text = Encoding.UTF8.GetString(raw);
+            var map = ParseFolderTxtVarFoldersText(text, out bool sawVar);
+            found = sawVar;
+            return map;
+        }
+        catch
+        {
+            return new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        }
+    }
+
+    public static string BuildCsvText(IEnumerable<HmiCsvRow> rows, DateTime timestamp, Guid guid)
+    {
+        var sb = new StringBuilder(1024);
+        sb.Append(HeaderType).Append("\r\n");
+        sb.Append('#').Append(timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("\r\n");
+        sb.Append("#AutoShop:EasyMonitor{").Append(guid.ToString().ToUpperInvariant()).Append("}\r\n");
+        foreach (string line in ColumnDocLines) sb.Append(line).Append("\r\n");
+        sb.Append("\r\n");
+        sb.Append(ColumnRow).Append("\r\n");
+        foreach (HmiCsvRow r in rows)
+        {
+            sb.Append('"').Append(EscapeCsvQuoted(r.Name)).Append('"').Append(',');
+            sb.Append(','); // 连接 (internal connection -> empty)
+            sb.Append('"').Append(EscapeCsvQuoted(r.DataType)).Append('"').Append(',');
+            sb.Append('"').Append(EscapeCsvQuoted(r.Length)).Append('"').Append(',');
+            sb.Append("\"1\","); // 数组计数 (elements are already expanded)
+            sb.Append('"').Append(EscapeCsvQuoted(r.Address)).Append('"').Append(',');
+            sb.Append("\"100ms\",\"1\","); // 采集周期, 采集模式
+            sb.Append(",,,"); // 上限, 下限, 初始值
+            sb.Append('"').Append(EscapeCsvQuoted(r.Comment)).Append('"').Append(',');
+            sb.Append("\"1\"\r\n"); // 变量组Id
+        }
+        return sb.ToString();
+    }
+}

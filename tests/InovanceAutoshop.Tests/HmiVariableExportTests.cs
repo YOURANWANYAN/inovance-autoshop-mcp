@@ -1,0 +1,423 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using InovanceAutoshop.Worker;
+using Xunit;
+
+namespace InovanceAutoshop.Tests;
+
+public class HmiVariableExportUnitTests
+{
+    [Fact]
+    public void FolderTxtParser_ExtractsOnlyTargetVarFolderTablesInOrder()
+    {
+        const string folderTxt =
+            "AutoShop\r\n\t2\r\nPROG\r\nROOT\r\n\tFOLDER\tPOU_A\r\n\t\tFILE\tSBR_001.ST\r\n" +
+            "VAR\r\nROOT\r\n\tSTRUROOT\t结构体\r\n\t\tFILE\tST_Demo.stru\r\n\tENUMROOT\t枚举\r\n" +
+            "\tFILE\tVarList.gdt\r\n\tFILE\tH_RootOnly.gvt\r\n" +
+            "\tFOLDER\tFU001内部变量\r\n\t\tFILE\tEN_枚举.gvt\r\n\t\tFILE\tG_内部变量.gvt\r\n" +
+            "\tFOLDER\tFU002触摸屏变量\r\n\t\tFILE\tH_IO.gvt\r\n\t\tFILE\tH_手动.gvt\r\n\t\tFILE\tH_PID温控.gvt\r\n\t\tFILE\tNotATable.txt\r\n" +
+            "\tFOLDER\tFU003空文件夹\r\n" +
+            "FB\r\nROOT\r\n\tFILE\tFB_Demo.FB\r\n";
+
+        Dictionary<string, List<string>> map = HmiVariableExportRules.ParseFolderTxtVarFoldersText(folderTxt, out bool sawVar);
+
+        Assert.True(sawVar);
+        Assert.Equal(new[] { "FU001内部变量", "FU002触摸屏变量", "FU003空文件夹" }, map.Keys.ToArray());
+        Assert.Equal(new[] { "H_IO", "H_手动", "H_PID温控" }, map["FU002触摸屏变量"].ToArray());
+        Assert.Equal(new[] { "EN_枚举", "G_内部变量" }, map["FU001内部变量"].ToArray());
+        Assert.Empty(map["FU003空文件夹"]);
+        // Root-level tables and PROG/FB entries must not leak into any folder.
+        Assert.DoesNotContain(map.Values.SelectMany(v => v), t => t is "H_RootOnly" or "VarList" or "SBR_001" or "FB_Demo");
+    }
+
+    [Fact]
+    public void FolderTxtParser_MissingVarSectionReturnsEmpty()
+    {
+        var map = HmiVariableExportRules.ParseFolderTxtVarFoldersText("AutoShop\r\nPROG\r\nROOT\r\n\tFOLDER\tX\r\n\t\tFILE\tA.gvt\r\n", out bool sawVar);
+        Assert.False(sawVar);
+        Assert.Empty(map);
+    }
+
+    [Fact]
+    public void FolderTxtParser_HandlesRootSubHeadingWithoutClosingVarSection()
+    {
+        // Real folder.txt layout has a bare ROOT line directly under VAR (not a new section).
+        const string text = "AutoShop\r\n\t2\r\nPROG\r\nROOT\r\n\tFOLDER\tX\r\nVAR\r\nROOT\r\n\tFILE\tRoot.gvt\r\n\tFOLDER\tFU002屏幕\r\n\t\tFILE\tA.gvt\r\n\t\tFILE\tB.gvt\r\nFB\r\n";
+        var map = HmiVariableExportRules.ParseFolderTxtVarFoldersText(text, out bool saw);
+        Assert.True(saw);
+        Assert.Single(map);
+        Assert.Equal(new[] { "A", "B" }, map["FU002屏幕"].ToArray());
+    }
+
+    [Theory]
+    [InlineData("BOOL", "BOOL", 1, true)]
+    [InlineData("BOOL[300]", "BOOL", 300, true)]
+    [InlineData("ST_气缸[50]", "ST_气缸", 50, true)]
+    [InlineData("STRING<18>", "STRING<18>", 1, true)]
+    [InlineData("INT[2,3]", "INT[2,3]", 1, false)]
+    [InlineData("INT[2][3]", "INT[2][3]", 1, false)]
+    public void TypeSpecParser_HandlesNativeSingleDimArrays(string type, string baseType, int len, bool valid)
+    {
+        HmiTypeSpec spec = HmiVariableExportRules.ParseTypeSpec(type);
+        Assert.Equal(valid, spec.Valid);
+        Assert.Equal(baseType, spec.BaseType);
+        Assert.Equal(len, spec.ArrayLen);
+    }
+
+    [Theory]
+    [InlineData("BOOL", "Bool", "1")]
+    [InlineData("INT", "Int16", "2")]
+    [InlineData("DINT", "Int32", "4")]
+    [InlineData("REAL", "Float", "4")]
+    [InlineData("STRING<20>", "String", "20")]
+    [InlineData("STRING<18>", "String", "18")]
+    [InlineData("WSTRING<8>", "WString", "8")]
+    public void PrimitiveTypeMap_MatchesEasyMonitorColumns(string plcType, string easyType, string length)
+    {
+        var mapped = HmiVariableExportRules.MapPrimitiveToEasyMonitor(plcType, 0);
+        Assert.NotNull(mapped);
+        Assert.Equal(easyType, mapped!.Value.EasyType);
+        Assert.Equal(length, mapped.Value.Length);
+    }
+
+    [Fact]
+    public void AddressFormat_MatchesSevenDigitHexStyle()
+    {
+        Assert.Equal("UB 220150A", HmiVariableExportRules.MakeAddress(true, 0x220150A));
+        Assert.Equal("UW 0603E80", HmiVariableExportRules.MakeAddress(false, 0x0603E80));
+        HmiCsvRow row = HmiVariableExportRules.MakeRow("X_Coil[2]", "Bool", "1", 0x2201BB2, "BOOL", "电机过载NC");
+        Assert.Equal("UB 2201BB2", row.Address);
+        Assert.Equal("UW 0603E80", HmiVariableExportRules.MakeRow("fSpeed", "Float", "4", 0x0603E80, "REAL", "").Address);
+    }
+
+    [Fact]
+    public void ArrayInitComments_ParseValueCommentPairsAndCompression()
+    {
+        const string init = "[, \x07停止NC, OFF\x07启动按钮, 2(), \x07料多光眼, ON\x07带逗号,值]";
+        List<string> comments = HmiVariableExportRules.ParseArrayInitComments(init);
+        Assert.Equal(new[] { "", "停止NC", "启动按钮", "", "", "料多光眼", "带逗号,值" }, comments.ToArray());
+        Assert.Empty(HmiVariableExportRules.ParseArrayInitComments(""));
+        Assert.Empty(HmiVariableExportRules.ParseArrayInitComments("OFF"));
+        Assert.Empty(HmiVariableExportRules.ParseArrayInitComments("[]"));
+    }
+
+    [Fact]
+    public void BuildCsvText_ProducesNativeEasyMonitorStructure()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var rows = new List<HmiCsvRow>
+        {
+            HmiVariableExportRules.MakeRow("X_Coil[0]", "Bool", "1", 0x2201BB0, "BOOL", ""),
+            HmiVariableExportRules.MakeRow("fSpeed", "Float", "4", 0x0603E80, "REAL", "速度,上限"),
+            HmiVariableExportRules.MakeRow("SName", "String", "18", 0x0616B60, "STRING<18>", "含\"引号\"和\x06控制符"),
+            HmiVariableExportRules.MakeRow("iMode", "Int16", "2", 0x22165C0, "INT", "")
+        };
+        var guid = Guid.Parse("A5CC6E50-DE15-432E-AE66-941BBFDB1449");
+        var ts = new DateTime(2026, 12, 24, 9, 1, 10);
+        string csv = HmiVariableExportRules.BuildCsvText(rows, ts, guid);
+
+        Assert.StartsWith("#变量导出文件（汇川）\r\n#2026-12-24 09:01:10\r\n#AutoShop:EasyMonitor{A5CC6E50-DE15-432E-AE66-941BBFDB1449}\r\n", csv);
+        string[] lines = csv.Split("\r\n");
+        Assert.Equal("", lines[^1]); // trailing CRLF
+        Assert.Equal("", lines[16]); // blank line after column docs
+        Assert.Equal("名称,连接,数据类型,长度,数组计数,地址,采集周期,采集模式,上限,下限,初始值,注释,变量组Id", lines[17]);
+        Assert.Equal(19 + rows.Count, lines.Length); // 18 header lines + rows + trailing empty
+        Assert.Equal("#列A:名称", lines[3]);
+        Assert.Equal("#列M:变量组Id", lines[15]);
+
+        byte[] bytes = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback).GetBytes(csv);
+        Assert.False(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF); // no BOM
+        Assert.Equal(csv.Count(c => c == '\n'), csv.Count(c => c == '\r')); // every LF is part of CRLF
+        Assert.DoesNotContain("\n", csv.Replace("\r\n", ""));
+
+        string[] data = lines.Skip(18).Take(rows.Count).ToArray();
+        Assert.Equal("\"X_Coil[0]\",,\"Bool\",\"1\",\"1\",\"UB 2201BB0\",\"100ms\",\"1\",,,,\"\",\"1\"", data[0]);
+        Assert.Equal("\"fSpeed\",,\"Float\",\"4\",\"1\",\"UW 0603E80\",\"100ms\",\"1\",,,,\"速度,上限\",\"1\"", data[1]);
+        Assert.Equal("\"SName\",,\"String\",\"18\",\"1\",\"UW 0616B60\",\"100ms\",\"1\",,,,\"含\"\"引号\"\"和\x06控制符\",\"1\"", data[2]);
+        Assert.Equal("\"iMode\",,\"Int16\",\"2\",\"1\",\"UW 22165C0\",\"100ms\",\"1\",,,,\"\",\"1\"", data[3]);
+
+        foreach (string line in data)
+        {
+            List<string> cols = ParseCsvLine(line);
+            Assert.Equal(13, cols.Count);
+            Assert.Equal("", cols[1]);
+            Assert.Equal("1", cols[4]);
+            Assert.Equal("100ms", cols[6]);
+            Assert.Equal("1", cols[7]);
+            Assert.Equal("", cols[8]);
+            Assert.Equal("", cols[9]);
+            Assert.Equal("", cols[10]);
+            Assert.Equal("1", cols[12]);
+            Assert.Matches(@"^(UB|UW) [0-9A-F]{7}$", cols[5]);
+            Assert.Equal(cols[2] == "Bool", cols[5].StartsWith("UB ", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public void CsvText_WhenComparedWithOptionalOldNativeSample_HasSameStructuralSignature()
+    {
+        string? oldPath = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_OLD_SAMPLE");
+        string? newPath = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_NEW_EXPORT");
+        if (string.IsNullOrWhiteSpace(oldPath) || string.IsNullOrWhiteSpace(newPath) ||
+            !File.Exists(oldPath) || !File.Exists(newPath)) return;
+
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        Encoding gbk = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+        foreach (string path in new[] { oldPath, newPath })
+        {
+            byte[] raw = File.ReadAllBytes(path);
+            Assert.False(raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF);
+            Assert.True(raw.Length >= 2 && raw[^2] == (byte)'\r' && raw[^1] == (byte)'\n');
+            string text = gbk.GetString(raw);
+            Assert.DoesNotContain("\n", text.Replace("\r\n", ""));
+            string[] lines = text.Split("\r\n");
+            Assert.Equal("#变量导出文件（汇川）", lines[0]);
+            Assert.Matches(@"^#\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", lines[1]);
+            Assert.Matches(@"^#AutoShop:EasyMonitor\{[0-9A-F-]{36}\}$", lines[2]);
+            Assert.Equal("", lines[16]);
+            Assert.Equal("名称,连接,数据类型,长度,数组计数,地址,采集周期,采集模式,上限,下限,初始值,注释,变量组Id", lines[17]);
+            for (int i = 18; i < lines.Length - 1; i++)
+            {
+                string line = lines[i];
+                Assert.True(line.Length > 0);
+                List<string> cols = ParseCsvLine(line);
+                Assert.Equal(13, cols.Count);
+                Assert.Equal("", cols[1]);
+                Assert.Equal("1", cols[4]);
+                Assert.Equal("100ms", cols[6]);
+                Assert.Equal("1", cols[7]);
+                Assert.Equal("", cols[8]);
+                Assert.Equal("", cols[9]);
+                Assert.Equal("", cols[10]);
+                Assert.Equal("1", cols[12]);
+                Assert.Matches(@"^(UB|UW) [0-9A-F]{7}$", cols[5]);
+                Assert.Equal(cols[2] == "Bool", cols[5].StartsWith("UB ", StringComparison.Ordinal));
+                // Quote style: name/type/length/arraycount/address/comment/group are quoted, fixed columns are bare.
+                Assert.StartsWith("\"", line);
+                Assert.Contains("\",\"", line);
+                Assert.Contains("\",\"100ms\",\"1\",,,,\"", line);
+                Assert.EndsWith("\",\"1\"", line);
+                Assert.Matches(@"^(Bool|Int16|UInt16|Int32|UInt32|Float|Double|String|WString|DateTime)$", cols[2]);
+            }
+        }
+    }
+
+    internal static List<string> ParseCsvLine(string line)
+    {
+        var cols = new List<string>();
+        var sb = new StringBuilder();
+        bool inQuotes = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (inQuotes)
+            {
+                if (c == '"')
+                {
+                    if (i + 1 < line.Length && line[i + 1] == '"') { sb.Append('"'); i++; }
+                    else inQuotes = false;
+                }
+                else sb.Append(c);
+            }
+            else if (c == '"') inQuotes = true;
+            else if (c == ',') { cols.Add(sb.ToString()); sb.Clear(); }
+            else sb.Append(c);
+        }
+        cols.Add(sb.ToString());
+        return cols;
+    }
+}
+
+public class HmiVariableExportLiveTests
+{
+    private static string RepoRoot
+    {
+        get
+        {
+            string dir = AppContext.BaseDirectory;
+            while (!string.IsNullOrEmpty(dir))
+            {
+                if (File.Exists(Path.Combine(dir, "InovanceAutoshopMcp.sln"))) return dir;
+                dir = Path.GetDirectoryName(dir) ?? "";
+            }
+            throw new DirectoryNotFoundException("Could not locate InovanceAutoshopMcp.sln ancestor.");
+        }
+    }
+
+    private static string McpExePath
+    {
+        get
+        {
+            string rel = Path.Combine(RepoRoot, "src", "InovanceAutoshop.McpServer", "bin", "Release", "net8.0", "inovance-autoshop-mcp.exe");
+            if (File.Exists(rel)) return rel;
+            string dbg = Path.Combine(RepoRoot, "src", "InovanceAutoshop.McpServer", "bin", "Debug", "net8.0", "inovance-autoshop-mcp.exe");
+            return File.Exists(dbg) ? dbg : rel;
+        }
+    }
+
+    private static (int ExitCode, string Stdout, string Stderr) RunCli(string toolName, object? argsObj = null)
+    {
+        string? tmpArgFile = null;
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = McpExePath,
+                WorkingDirectory = RepoRoot,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            psi.ArgumentList.Add("cli");
+            psi.ArgumentList.Add(toolName);
+            if (argsObj != null)
+            {
+                tmpArgFile = Path.Combine(Path.GetTempPath(), "mcp_cli_arg_" + Guid.NewGuid().ToString("N") + ".json");
+                File.WriteAllText(tmpArgFile, JsonSerializer.Serialize(argsObj), new UTF8Encoding(false));
+                psi.ArgumentList.Add("@" + tmpArgFile);
+            }
+            using Process p = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start inovance-autoshop-mcp.exe");
+            string stdout = p.StandardOutput.ReadToEnd();
+            string stderr = p.StandardError.ReadToEnd();
+            p.WaitForExit(180_000);
+            return (p.ExitCode, stdout, stderr);
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(tmpArgFile) && File.Exists(tmpArgFile)) File.Delete(tmpArgFile);
+        }
+    }
+
+    [Fact]
+    public void ExportHmiVariables_OptionalLiveProject_IsScopedFormattedReadOnlyAndRegressesOldTool()
+    {
+        string? projectPath = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_E2E_PROJECT");
+        string? folderName = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_E2E_FOLDER");
+        if (string.IsNullOrWhiteSpace(projectPath) || string.IsNullOrWhiteSpace(folderName) || !File.Exists(projectPath) && !Directory.Exists(projectPath))
+            return; // optional local verification, skipped in environments without AutoShop project
+
+        Assert.True(File.Exists(McpExePath), $"Build solution first so '{McpExePath}' exists.");
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        string projectDir = Directory.Exists(projectPath) ? projectPath : Path.GetDirectoryName(projectPath)!;
+        string outPath = Path.Combine(Path.GetTempPath(), "inovance_hmi_e2e_" + Guid.NewGuid().ToString("N") + ".csv");
+        try
+        {
+            var before = SnapshotProject(projectDir);
+            var args = new { projectPath, folderName, outputPath = outPath, overwrite = false };
+            var (code, stdout, stderr) = RunCli("autoshop_export_hmi_variables", args);
+            Assert.True(code == 0, $"CLI failed ({code}): {stdout}\n{stderr}");
+            using var doc = JsonDocument.Parse(stdout);
+            JsonElement root = doc.RootElement;
+            Assert.True(root.GetProperty("ok").GetBoolean());
+            Assert.Equal("easymonitor_csv", root.GetProperty("format").GetString());
+            Assert.Equal("GBK", root.GetProperty("encoding").GetString());
+            Assert.True(root.GetProperty("rowCount").GetInt32() > 0);
+            Assert.Equal(0, root.GetProperty("warnings").GetArrayLength());
+            string[] tablesUsed = root.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray();
+            Assert.NotEmpty(tablesUsed);
+            Assert.Equal(tablesUsed.Length, tablesUsed.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+
+            // Scope must exactly match folder.txt VAR section for the requested folder.
+            var folderMap = HmiVariableExportRules.ParseFolderTxtVarFoldersFile(projectDir, out bool sawVar);
+            Assert.True(sawVar);
+            Assert.True(folderMap.ContainsKey(folderName), $"Folder '{folderName}' missing in fixture folder.txt");
+            Assert.Equal(folderMap[folderName].ToArray(), tablesUsed);
+            foreach (string t in tablesUsed)
+                Assert.True(File.Exists(Path.Combine(projectDir, t + ".gvt")), $"Table {t}.gvt missing");
+            int sumRows = root.GetProperty("tableRowCounts").EnumerateArray().Sum(e => e.GetProperty("rowCount").GetInt32());
+            Assert.Equal(root.GetProperty("rowCount").GetInt32(), sumRows);
+
+            // File format + returned hash.
+            byte[] raw = File.ReadAllBytes(outPath);
+            Assert.False(raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF);
+            Assert.True(raw[^2] == (byte)'\r' && raw[^1] == (byte)'\n');
+            string sha = Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant();
+            Assert.Equal(sha, root.GetProperty("sha256").GetString());
+            Assert.Equal(raw.Length, root.GetProperty("byteLength").GetInt32());
+            string text = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback).GetString(raw);
+            Assert.DoesNotContain("\n", text.Replace("\r\n", ""));
+            string[] lines = text.Split("\r\n");
+            Assert.Equal("#变量导出文件（汇川）", lines[0]);
+            Assert.Matches(@"^#\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", lines[1]);
+            Assert.Matches(@"^#AutoShop:EasyMonitor\{[0-9A-F-]{36}\}$", lines[2]);
+            Assert.Equal("名称,连接,数据类型,长度,数组计数,地址,采集周期,采集模式,上限,下限,初始值,注释,变量组Id", lines[17]);
+            Assert.Equal(18 + sumRows, lines.Length - 1); // trailing empty from final CRLF
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var bitOwner = new Dictionary<ulong, string>();
+            for (int i = 18; i < lines.Length - 1; i++)
+            {
+                List<string> cols = HmiVariableExportUnitTests.ParseCsvLine(lines[i]);
+                Assert.Equal(13, cols.Count);
+                Assert.True(names.Add(cols[0]), $"Duplicate leaf name: {cols[0]}");
+                Assert.Equal("", cols[1]);
+                Assert.Equal("1", cols[4]);
+                Assert.Equal("", cols[8]);
+                Assert.Equal("", cols[9]);
+                Assert.Equal("", cols[10]);
+                Assert.Equal("100ms", cols[6]);
+                Assert.Equal("1", cols[7]);
+                Assert.Equal("1", cols[12]);
+                Assert.Matches(@"^(UB|UW) [0-9A-F]{7}$", cols[5]);
+                Assert.Equal(cols[2] == "Bool", cols[5].StartsWith("UB ", StringComparison.Ordinal));
+                Assert.Matches(@"^(Bool|Int16|UInt16|Int32|UInt32|Float|Double|String|WString|DateTime)$", cols[2]);
+                ulong bitAddr = Convert.ToUInt64(cols[5].Substring(3), 16);
+                int bits = cols[2] switch { "Bool" => 1, "Int16" or "UInt16" => 16, "Int32" or "UInt32" or "Float" => 32, "Double" => 64, _ => int.Parse(cols[3]) * 8 };
+                for (int b = 0; b < bits; b++)
+                {
+                    ulong bit = bitAddr + (ulong)b;
+                    Assert.False(bitOwner.ContainsKey(bit), $"Address overlap at bit 0x{bit:X} between {bitOwner.GetValueOrDefault(bit)} and {cols[0]}");
+                    bitOwner[bit] = cols[0];
+                }
+            }
+
+            // Read-only: no source file content or mtime changes.
+            var after = SnapshotProject(projectDir);
+            Assert.Equal(before.Count, after.Count);
+            foreach (var kv in before)
+                Assert.Equal(kv.Value, after[kv.Key]);
+
+            // Existing output + overwrite=false -> explicit OUTPUT_EXISTS, file untouched.
+            byte[] firstBytes = File.ReadAllBytes(outPath);
+            var (code2, stdout2, _) = RunCli("autoshop_export_hmi_variables", args);
+            using var doc2 = JsonDocument.Parse(stdout2);
+            Assert.False(doc2.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal("OUTPUT_EXISTS", doc2.RootElement.GetProperty("code").GetString());
+            Assert.Equal(firstBytes, File.ReadAllBytes(outPath));
+            Assert.True(code2 != 0 || doc2.RootElement.TryGetProperty("code", out _));
+
+            // Regression: existing autoshop_export_hmi_tags still works and returns ok.
+            var (code3, stdout3, stderr3) = RunCli("autoshop_export_hmi_tags", new { projectPath, format = "json" });
+            Assert.True(code3 == 0, $"export_hmi_tags failed ({code3}): {stdout3}\n{stderr3}");
+            using var doc3 = JsonDocument.Parse(stdout3);
+            Assert.True(doc3.RootElement.GetProperty("ok").GetBoolean());
+        }
+        finally
+        {
+            try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
+        }
+    }
+
+    private static Dictionary<string, string> SnapshotProject(string projectDir)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string file in Directory.EnumerateFiles(projectDir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(projectDir, file);
+            if (!rel.EndsWith(".hcp", StringComparison.OrdinalIgnoreCase) &&
+                !rel.EndsWith(".gvt", StringComparison.OrdinalIgnoreCase) &&
+                !rel.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) &&
+                !rel.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) &&
+                !rel.EndsWith(".stru", StringComparison.OrdinalIgnoreCase)) continue;
+            using FileStream fs = File.OpenRead(file);
+            string hash = Convert.ToHexString(SHA256.HashData(fs));
+            map[rel] = hash + "@" + File.GetLastWriteTimeUtc(file).Ticks;
+        }
+        return map;
+    }
+}

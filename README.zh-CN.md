@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#双架构全系列-plc-覆盖50-机型)
 [![Architecture](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#架构设计)
-[![MCP Tools](https://img.shields.io/badge/MCP-22%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-工具全览22-个工具)
+[![MCP Tools](https://img.shields.io/badge/MCP-23%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-工具全览22-个工具)
 
 </div>
 
@@ -19,7 +19,7 @@
 ## 🎯 为什么选择 `inovance-autoshop-mcp`？
 
 - **100% 零窗口、零弹窗无头运行**：严格采用 **BYOI（自带本机安装）** 合法开源架构，仓库**零捆绑任何厂商闭源二进制文件**。运行时由轻量 `.NET 8 x86` 无头工作进程动态加载你本机正版 AutoShop 编译引擎（`InterfaceMgr.dll`、`STCompiler.dll`、`H530Converter.dll`、`Converter.dll` 与 LLVM `StLang.exe`/`ld.lld.exe`），全程无界面闪烁、无低版本备份弹窗阻塞。
-- **22 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程。
+- **23 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程。
 - **完整 H530 运动控制与硬件组态**：
   - 支持脉冲轴 / 虚拟轴 / EtherCAT 伺服轴（`EtherCat.dat` + `MaxMCID`）与实时 `AxisMgrCallBack`，`MC_Power`、`MC_Home`、`MC_MoveAbsolute`、`MC_MoveRelative`、`MC_MoveVelocity`、`MC_Stop`、`MC_Reset` 原生 **0 错误编译**；
   - 支持以太网 IP/子网/网关/Modbus-TCP、COM0/COM1 RS485 Modbus-RTU 及 `GL20-*` 本地扩展模块（自动八进制 `X`/`Y` 编址）。
@@ -48,7 +48,7 @@
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - 无头 MFC90U CWinApp 宿主            |
-|  - 22 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
+|  - 23 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + 终端 CLI           |                              |  - H530 & H123U 原厂编译器 + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -96,14 +96,15 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 
 ---
 
-## 🔧 MCP 工具全览（22 个工具）
+## 🔧 MCP 工具全览（23 个工具）
 
 - **环境与指令反查**：`autoshop_doctor`、`autoshop_list_models`、`autoshop_search_instructions`
 - **工程与归档**：`autoshop_create_project`、`autoshop_inspect_project`、`autoshop_unpack_hcpp`、`autoshop_pack_hcpp`、`autoshop_import_library`
 - **硬件与运动轴**：`autoshop_configure_hardware`、`autoshop_configure_motion_axes`
 - **IEC 数据类型与变量**：`autoshop_upsert_enums`、`autoshop_upsert_structs`、`autoshop_upsert_variables`、`autoshop_delete_variables`
 - **POU 读写与管理**：`autoshop_write_ladder_il`、`autoshop_upsert_st_pou`、`autoshop_read_pou`、`autoshop_rename_pou`、`autoshop_delete_pou`
-- **真编译与 HMI 点表**：`autoshop_compile_project`、`autoshop_build_project`、`autoshop_export_hmi_tags`
+- **真编译与 HMI 点表**：`autoshop_compile_project`、`autoshop_build_project`、`autoshop_export_hmi_tags`、`autoshop_export_hmi_variables`
+  - `autoshop_export_hmi_variables`：无头、只读导出 AutoShop 原生“导出为HMI变量”/EasyMonitor CSV（GBK 无 BOM、CRLF、13 列 + 原生头部），按 `folder.txt` 解析目标 `folderName`（或显式 `tables`）并仅导出该文件夹表中全部叶子变量；数组/结构体逐元素/成员展开，地址保持原生 `UB`/`UW` 十六进制位地址与原生注释；同目录临时文件原子替换，目标已存在且 `overwrite=false` 返回 `OUTPUT_EXISTS`。
 
 完整参数文档、MCP Resources 与 Prompts 说明见 [英文原版 README](./README.md)。
 

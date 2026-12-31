@@ -19,5 +19,6 @@
     <Compile Include="..\..\src\InovanceAutoshop.Worker\HcppContainer.cs" Link="Shared\HcppContainer.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\HardwareAndMotionConfig.cs" Link="Shared\HardwareAndMotionConfig.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\InstructionAndHmiCatalog.cs" Link="Shared\InstructionAndHmiCatalog.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\HmiVariableExportRules.cs" Link="Shared\HmiVariableExportRules.cs" />
   </ItemGroup>
 </Project>

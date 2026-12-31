@@ -293,6 +293,7 @@ public sealed unsafe partial class AutoshopEngine
                 "configure_hardware" => HandleConfigureHardware(args),
                 "search_instructions" => HandleSearchInstructions(args),
                 "export_hmi_tags" => HandleExportHmiTags(args),
+                "export_hmi_variables" => HandleExportHmiVariables(args),
                 "compile_project" => HandleCompileProject(args),
                 "build_project" => HandleBuildProject(args),
                 _ => new { ok = false, error = $"Unknown worker action '{action}'." }
