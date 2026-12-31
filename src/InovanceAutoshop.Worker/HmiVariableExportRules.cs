@@ -7,7 +7,20 @@ using System.Text.RegularExpressions;
 
 namespace InovanceAutoshop.Worker;
 
-public readonly record struct HmiTypeSpec(string BaseType, int ArrayLen, bool Valid);
+public sealed record HmiTypeSpec(string BaseType, int[] Dimensions, bool Valid)
+{
+    public bool IsArray => Dimensions.Length > 0;
+    public int ArrayLen
+    {
+        get
+        {
+            if (Dimensions.Length == 0) return 1;
+            long p = 1;
+            foreach (int d in Dimensions) p *= d;
+            return p > int.MaxValue ? int.MaxValue : (int)p;
+        }
+    }
+}
 
 public sealed record HmiCsvRow(string Name, string DataType, string Length, string Address, string Comment);
 
@@ -38,24 +51,54 @@ public static class HmiVariableExportRules
     public static HmiTypeSpec ParseTypeSpec(string? typeStr)
     {
         string t = (typeStr ?? "").Trim();
-        if (t.Length == 0) return new HmiTypeSpec(t, 1, false);
-        int len = 1;
-        Match m = Regex.Match(t, @"^(.*)\[(\d+)\]$");
-        if (m.Success)
+        if (t.Length == 0) return new HmiTypeSpec(t, Array.Empty<int>(), false);
+        var dims = new List<int>();
+        int end = t.Length;
+        while (end > 0 && t[end - 1] == ']')
         {
-            // only single numeric dimension supported
-            if (t.IndexOf('[') != m.Groups[1].Value.Length) return new HmiTypeSpec(t, 1, false);
-            int n = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
-            if (n < 1) return new HmiTypeSpec(t, 1, false);
-            len = n;
-            t = m.Groups[1].Value;
-            if (t.Contains('[')) return new HmiTypeSpec(typeStr ?? "", 1, false);
+            int open = t.LastIndexOf('[', end - 1);
+            if (open < 0) return new HmiTypeSpec(typeStr ?? t, Array.Empty<int>(), false);
+            string inner = t.Substring(open + 1, end - open - 2);
+            var parts = inner.Split(',');
+            var cur = new List<int>(parts.Length);
+            foreach (string part in parts)
+            {
+                if (!int.TryParse(part.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int d) || d < 1)
+                    return new HmiTypeSpec(typeStr ?? t, Array.Empty<int>(), false);
+                cur.Add(d);
+            }
+            if (cur.Count == 0) return new HmiTypeSpec(typeStr ?? t, Array.Empty<int>(), false);
+            dims.InsertRange(0, cur);
+            if (dims.Count > 8) return new HmiTypeSpec(typeStr ?? t, Array.Empty<int>(), false);
+            end = open;
         }
-        else if (t.Contains('[') || t.Contains(']'))
+        string baseType = t.Substring(0, end).Trim();
+        if (baseType.Length == 0 || baseType.Contains('[') || baseType.Contains(']'))
+            return new HmiTypeSpec(typeStr ?? t, Array.Empty<int>(), false);
+        long total = 1;
+        foreach (int d in dims)
         {
-            return new HmiTypeSpec(typeStr ?? t, 1, false); // multi-dimensional or malformed array type
+            total *= d;
+            if (total > 10_000_000) return new HmiTypeSpec(typeStr ?? t, Array.Empty<int>(), false);
         }
-        return new HmiTypeSpec(t, len, true);
+        return new HmiTypeSpec(baseType, dims.ToArray(), true);
+    }
+
+    // Formats the bracket suffix for a flat row-major element index of a (possibly multi-dimensional) array.
+    // e.g. dims [10,20], flat 21 -> "[1,1]"; single dimension [300], flat 2 -> "[2]".
+    public static string FormatArrayIndex(int flatIndex, int[] dimensions)
+    {
+        if (dimensions.Length == 0) return "";
+        if (dimensions.Length == 1) return "[" + flatIndex.ToString(CultureInfo.InvariantCulture) + "]";
+        var idx = new int[dimensions.Length];
+        int rem = flatIndex;
+        for (int i = dimensions.Length - 1; i >= 0; i--)
+        {
+            int d = dimensions[i];
+            idx[i] = rem % d;
+            rem /= d;
+        }
+        return "[" + string.Join(",", idx) + "]";
     }
 
     public static bool IsEasyMonitorPrimitive(string baseType)

@@ -57,14 +57,26 @@ public class HmiVariableExportUnitTests
     [InlineData("BOOL[300]", "BOOL", 300, true)]
     [InlineData("ST_气缸[50]", "ST_气缸", 50, true)]
     [InlineData("STRING<18>", "STRING<18>", 1, true)]
-    [InlineData("INT[2,3]", "INT[2,3]", 1, false)]
-    [InlineData("INT[2][3]", "INT[2][3]", 1, false)]
-    public void TypeSpecParser_HandlesNativeSingleDimArrays(string type, string baseType, int len, bool valid)
+    [InlineData("INT[2,3]", "INT", 6, true)]
+    [InlineData("INT[2][3]", "INT", 6, true)]
+    [InlineData("INT[0]", "INT[0]", 1, false)]
+    public void TypeSpecParser_HandlesNativeArrays(string type, string baseType, int len, bool valid)
     {
         HmiTypeSpec spec = HmiVariableExportRules.ParseTypeSpec(type);
         Assert.Equal(valid, spec.Valid);
         Assert.Equal(baseType, spec.BaseType);
         Assert.Equal(len, spec.ArrayLen);
+    }
+
+    [Fact]
+    public void MultiDimensionalArrayIndex_IsRowMajor()
+    {
+        int[] dims = { 10, 20 };
+        Assert.Equal("[0,0]", HmiVariableExportRules.FormatArrayIndex(0, dims));
+        Assert.Equal("[0,19]", HmiVariableExportRules.FormatArrayIndex(19, dims));
+        Assert.Equal("[1,0]", HmiVariableExportRules.FormatArrayIndex(20, dims));
+        Assert.Equal("[9,19]", HmiVariableExportRules.FormatArrayIndex(199, dims));
+        Assert.Equal("[2]", HmiVariableExportRules.FormatArrayIndex(2, new[] { 300 }));
     }
 
     [Theory]

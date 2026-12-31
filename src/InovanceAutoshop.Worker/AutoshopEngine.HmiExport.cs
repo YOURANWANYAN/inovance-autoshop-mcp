@@ -88,13 +88,34 @@ public sealed unsafe partial class AutoshopEngine
 
         if (string.IsNullOrWhiteSpace(folderName) && requestedTables.Count == 0)
             throw new ArgumentException("Either 'folderName' or 'tables' must be provided.");
-        if (folderName != null && requestedTables.Count > 0)
+        if (!string.IsNullOrWhiteSpace(folderName) && requestedTables.Count > 0)
         {
             // folderName takes precedence per tool contract; keep behaviour explicit instead of silently mixing.
             requestedTables.Clear();
         }
 
         string fullOutput = Path.GetFullPath(outputPath.Trim());
+        // Never write inside the source project directory (read-only guarantee / protects project files).
+        string projectFull = Path.GetFullPath(projectPath.Trim());
+        string sourceDir = Directory.Exists(projectFull) ? projectFull : Path.GetDirectoryName(projectFull) ?? "";
+        if (sourceDir.Length > 0)
+        {
+            string srcNorm = sourceDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string outNorm = fullOutput.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            bool inside = outNorm.Equals(srcNorm, StringComparison.OrdinalIgnoreCase) ||
+                          outNorm.StartsWith(srcNorm + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                          outNorm.StartsWith(srcNorm + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            if (inside)
+            {
+                return new
+                {
+                    ok = false,
+                    code = "OUTPUT_INSIDE_PROJECT",
+                    error = $"OUTPUT_INSIDE_PROJECT: outputPath must be outside the source project directory: {fullOutput}",
+                    outputPath = fullOutput
+                };
+            }
+        }
         if (File.Exists(fullOutput) && !overwrite)
         {
             return new
@@ -306,16 +327,18 @@ public sealed unsafe partial class AutoshopEngine
                 WarnOnce(st, $"UNSUPPORTED_TYPE:{typeStr}", $"Unsupported primitive type '{typeStr}' on {table}.{name}; skipped.");
                 return;
             }
-            if (spec.ArrayLen <= 1)
+            if (!spec.IsArray)
             {
                 rows.Add(HmiVariableExportRules.MakeRow(name, mapped.Value.EasyType, mapped.Value.Length, baseAddr, spec.BaseType, varComment));
                 return;
             }
             List<string> elemComments = HmiVariableExportRules.ParseArrayInitComments(initVal);
-            for (int i = 0; i < spec.ArrayLen; i++)
+            int total = spec.ArrayLen;
+            for (int i = 0; i < total; i++)
             {
                 string c = i < elemComments.Count ? elemComments[i] : "";
-                rows.Add(HmiVariableExportRules.MakeRow($"{name}[{i}]", mapped.Value.EasyType, mapped.Value.Length, baseAddr + (uint)(i * elemBits), spec.BaseType, c));
+                string idx = HmiVariableExportRules.FormatArrayIndex(i, spec.Dimensions);
+                rows.Add(HmiVariableExportRules.MakeRow(name + idx, mapped.Value.EasyType, mapped.Value.Length, baseAddr + (uint)(i * elemBits), spec.BaseType, c));
             }
             return;
         }
@@ -333,11 +356,11 @@ public sealed unsafe partial class AutoshopEngine
             WarnOnce(st, $"UNKNOWN_STRUCT_SIZE:{spec.BaseType}", $"Struct type '{spec.BaseType}' on {table}.{name} has no resolvable size; skipped.");
             return;
         }
-        int elements = spec.ArrayLen <= 1 ? 1 : spec.ArrayLen;
+        int elements = spec.IsArray ? spec.ArrayLen : 1;
         for (int i = 0; i < elements; i++)
         {
             uint elemAddr = baseAddr + (uint)(i * structBits);
-            string prefix = elements == 1 && spec.ArrayLen <= 1 ? name : $"{name}[{i}]";
+            string prefix = spec.IsArray ? name + HmiVariableExportRules.FormatArrayIndex(i, spec.Dimensions) : name;
             FlattenStruct(st, def, elemAddr, prefix, 0, rows);
         }
     }
@@ -358,7 +381,7 @@ public sealed unsafe partial class AutoshopEngine
                 WarnOnce(st, $"MEMBER_TYPE:{m.Type}", $"Unsupported member type '{m.Type}' ({def.Name}.{m.Name}); skipped.");
                 continue;
             }
-            bool scalarBool = ms.ArrayLen <= 1 && ms.BaseType.Equals("BOOL", StringComparison.OrdinalIgnoreCase);
+            bool scalarBool = !ms.IsArray && ms.BaseType.Equals("BOOL", StringComparison.OrdinalIgnoreCase);
             if (!scalarBool) offset = AlignUp(offset, 16);
 
             int memberBits = GetTypeBitLen(st, m.Type, ms);
@@ -378,11 +401,11 @@ public sealed unsafe partial class AutoshopEngine
                     offset += memberBits;
                     continue;
                 }
-                int n = ms.ArrayLen <= 1 ? 1 : ms.ArrayLen;
+                int n = ms.IsArray ? ms.ArrayLen : 1;
                 for (int k = 0; k < n; k++)
                 {
                     uint addr = baseAddr + (uint)(offset + k * elemBits);
-                    string nm = n == 1 && ms.ArrayLen <= 1 ? $"{prefix}.{m.Name}" : $"{prefix}.{m.Name}[{k}]";
+                    string nm = ms.IsArray ? $"{prefix}.{m.Name}{HmiVariableExportRules.FormatArrayIndex(k, ms.Dimensions)}" : $"{prefix}.{m.Name}";
                     rows.Add(HmiVariableExportRules.MakeRow(nm, mapped.Value.EasyType, mapped.Value.Length, addr, ms.BaseType, m.Comment));
                 }
             }
@@ -395,12 +418,12 @@ public sealed unsafe partial class AutoshopEngine
                     offset += memberBits;
                     continue;
                 }
-                int n = ms.ArrayLen <= 1 ? 1 : ms.ArrayLen;
+                int n = ms.IsArray ? ms.ArrayLen : 1;
                 int subElemBits = GetScalarBitLen(st, ms.BaseType);
                 for (int k = 0; k < n; k++)
                 {
                     uint addr = baseAddr + (uint)(offset + k * subElemBits);
-                    string nm = n == 1 && ms.ArrayLen <= 1 ? $"{prefix}.{m.Name}" : $"{prefix}.{m.Name}[{k}]";
+                    string nm = ms.IsArray ? $"{prefix}.{m.Name}{HmiVariableExportRules.FormatArrayIndex(k, ms.Dimensions)}" : $"{prefix}.{m.Name}";
                     FlattenStruct(st, sub, addr, nm, depth + 1, rows);
                 }
             }
@@ -412,12 +435,6 @@ public sealed unsafe partial class AutoshopEngine
 
     private uint GetVariableBitAddress(HmiExportState st, string name)
     {
-        if (st.FnGetAddrByName != IntPtr.Zero)
-        {
-            uint addr = 0;
-            int rc = ((delegate* unmanaged[Cdecl]<uint*, IntPtr, int>)st.FnGetAddrByName)(&addr, MakeByValCStringW(name));
-            if (rc != 0) return addr;
-        }
         if (st.AddrMapFallback == null)
         {
             st.AddrMapFallback = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
@@ -442,6 +459,12 @@ public sealed unsafe partial class AutoshopEngine
             catch { /* best-effort fallback */ }
         }
         if (st.AddrMapFallback.TryGetValue(name, out uint mapped)) return mapped;
+        if (st.FnGetAddrByName != IntPtr.Zero)
+        {
+            uint addr = 0;
+            int rc = ((delegate* unmanaged[Cdecl]<uint*, IntPtr, int>)st.FnGetAddrByName)(&addr, MakeByValCStringW(name));
+            if (rc != 0) return addr;
+        }
         return uint.MaxValue;
     }
 
@@ -482,7 +505,7 @@ public sealed unsafe partial class AutoshopEngine
         if (st.BitLenCache.TryGetValue(typeStr, out int cached)) return cached;
         int elemBits = GetScalarBitLen(st, spec.BaseType);
         if (elemBits <= 0) return 0;
-        int len = spec.ArrayLen <= 1 ? elemBits : AlignUp(elemBits * spec.ArrayLen, 16);
+        int len = !spec.IsArray ? elemBits : AlignUp(elemBits * spec.ArrayLen, 16);
         st.BitLenCache[typeStr] = len;
         return len;
     }

@@ -1815,6 +1815,10 @@ public sealed unsafe partial class AutoshopEngine
             if (_fnSetGcmModal != null)
                 _fnSetGcmModal(MakeByValCStringW(modalName));
 
+            // Address ranges must be set before InitSysRes; otherwise native init may treat stored
+            // addresses outside the default range as invalid and reallocate them (e.g. H6UA16).
+            ApplyGcmAddrRange(hwQ);
+
             _fnInitSysRes(
                 (IntPtr)(&fileList),
                 MakeByValCStringW(hwDllFullPath),
