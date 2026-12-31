@@ -118,6 +118,37 @@ public static class HardwareAndMotionConfig
         catch (DecoderFallbackException) { return HcppContainer.GbkEncoding.GetString(value).Trim('\0'); }
     }
 
+    /// <summary>
+    /// Reads the EtherCAT slave device names (TLV tag 0x20000122) from EtherCat.dat. The program
+    /// can reference these names directly (e.g. '驱0纸箱宽窄'.wSlaveRingPos), in addition to the
+    /// axis-side names stored on each axis record (tag 0x80000107).
+    /// </summary>
+    public static List<string> ReadEtherCatSlaveNames(string projectDir)
+    {
+        var names = new List<string>();
+        string ecatPath = Path.Combine(projectDir, "EtherCat.dat");
+        if (!File.Exists(ecatPath))
+            return names;
+
+        byte[] buf = File.ReadAllBytes(ecatPath);
+        byte[] tag = { 0x22, 0x01, 0x00, 0x20 }; // TLV 0x20000122 = slave device name
+        int pos = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (pos + 8 <= buf.Length)
+        {
+            int rel = buf.AsSpan(pos).IndexOf(tag);
+            if (rel < 0) break;
+            int at = pos + rel;
+            int len = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(at + 4, 4));
+            pos = at + 4;
+            if (len <= 0 || len > 128 || at + 8 + len > buf.Length) continue;
+            string name = DecodeAxisName(buf.AsSpan(at + 8, len)).Trim();
+            if (!string.IsNullOrWhiteSpace(name) && seen.Add(name)) names.Add(name);
+            pos = at + 8 + len;
+        }
+        return names;
+    }
+
     public static List<MotionAxisSpec> ReadAxesFromProject(string projectDir)
     {
         var axes = new List<MotionAxisSpec>();

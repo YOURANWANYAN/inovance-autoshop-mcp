@@ -1828,7 +1828,10 @@ public sealed unsafe partial class AutoshopEngine
                 varAllocVer,
                 MakeByValCStringW(modalName),
                 1,
-                1);
+                // Last flag = 0 preserves variable addresses saved in the .gvt tables; passing 1 makes
+                // InitSysRes reallocate every variable from scratch. Unallocated variables (FFFFFFFF)
+                // are still assigned by the explicit AllocUDVarAddr call below.
+                0);
 
             SyncH530Libraries(ws.ProjectDir);
             ApplyGcmAddrRange(hwQ);
@@ -1845,16 +1848,23 @@ public sealed unsafe partial class AutoshopEngine
 
             RegisterProjectEcamVariables(doc);
 
-            // Register AutoShop's built-in EtherCAT slave status variables (_sETCSLV_INFO, type code 64)
+            // Register AutoShop's built-in EtherCAT slave status variables (_sETCSLV_INFO, type code 64).
+            // ST code may reference either the axis-side name (tag 0x80000107) or the EtherCAT slave
+            // device name (tag 0x20000122) — register both, deduplicated.
             if (_fnCreateEtherCATVar != null)
             {
                 if (_fnClearEtherCATVarTable != null) _fnClearEtherCATVarTable();
+                var ecatVarNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var ax in ActiveProjectAxes)
                 {
                     if (!string.IsNullOrWhiteSpace(ax.SlaveModelName))
-                    {
-                        IntPtr pEcatVar = _fnCreateEtherCATVar(MakeByValCStringW(ax.SlaveModelName), 64, MakeByValCStringW("_sETCSLV_INFO"));
-                    }
+                        ecatVarNames.Add(ax.SlaveModelName);
+                }
+                foreach (string slaveName in HardwareAndMotionConfig.ReadEtherCatSlaveNames(ws.ProjectDir))
+                    ecatVarNames.Add(slaveName);
+                foreach (string ecatVarName in ecatVarNames)
+                {
+                    IntPtr pEcatVar = _fnCreateEtherCATVar(MakeByValCStringW(ecatVarName), 64, MakeByValCStringW("_sETCSLV_INFO"));
                 }
             }
 
