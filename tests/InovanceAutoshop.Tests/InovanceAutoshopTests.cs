@@ -387,7 +387,7 @@ public class EndToEndMcpAndCompilerTests
             Assert.True(File.Exists(hcppPath));
 
             // Test variable deletion + HMI export + inspect
-            var (cDel, outDel, _) = RunCli("autoshop_delete_variables", new { projectPath = hcppPath, names = new[] { "TempSym" } });
+            var (cDel, outDel, _) = RunCli("autoshop_delete_variables", new { projectPath = hcppPath, names = new[] { "TempSym" }, confirm = true });
             Assert.Equal(0, cDel);
             Assert.Contains("TempSym", outDel);
 

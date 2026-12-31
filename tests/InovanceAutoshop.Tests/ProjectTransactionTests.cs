@@ -390,4 +390,96 @@ public class ProjectTransactionUnitTests
         }
         finally { try { Directory.Delete(root, true); } catch { } }
     }
+
+    [Fact]
+    public void NewProjectTargetRules_DetectsClearAndOccupiedTargets()
+    {
+        string root = TempRoot("newproj");
+        try
+        {
+            // .hcp target inside a directory that does not exist yet -> clear
+            string missingDir = Path.Combine(root, "fresh");
+            NewProjectTargetProbe p1 = NewProjectTargetRules.Probe(Path.Combine(missingDir, "P1.hcp"));
+            Assert.Equal("hcp", p1.Kind);
+            Assert.True(p1.IsClear);
+            Assert.Equal(Path.Combine(missingDir, "P1.hcp"), p1.TargetHcpPath);
+
+            // empty existing directory -> clear
+            string emptyDir = Path.Combine(root, "empty");
+            Directory.CreateDirectory(emptyDir);
+            Assert.True(NewProjectTargetRules.Probe(Path.Combine(emptyDir, "P1.hcp")).IsClear);
+            Assert.True(NewProjectTargetRules.Probe(emptyDir).IsClear);
+
+            // existing .hcp file -> not clear
+            Write(emptyDir, "P1.hcp", "<x/>");
+            NewProjectTargetProbe p3 = NewProjectTargetRules.Probe(Path.Combine(emptyDir, "P1.hcp"));
+            Assert.False(p3.IsClear);
+            Assert.True(p3.TargetFileExists);
+            Assert.Contains(Path.Combine(emptyDir, "P1.hcp"), p3.ExistingPaths());
+
+            // directory path whose dir already holds files -> not clear
+            NewProjectTargetProbe p4 = NewProjectTargetRules.Probe(emptyDir);
+            Assert.Equal("directory", p4.Kind);
+            Assert.False(p4.IsClear);
+            Assert.False(p4.TargetDirEmpty);
+            Assert.Equal(Path.Combine(emptyDir, "empty.hcp"), p4.TargetHcpPath);
+
+            // .hcpp target: existing working dir with content -> not clear
+            string packParent = Path.Combine(root, "pack");
+            Directory.CreateDirectory(packParent);
+            NewProjectTargetProbe p5 = NewProjectTargetRules.Probe(Path.Combine(packParent, "Line.hcpp"));
+            Assert.Equal("hcpp", p5.Kind);
+            Assert.True(p5.IsClear);
+            string workDir = Path.Combine(packParent, "Line_project");
+            Write(workDir, "Line.hcp", "<x/>");
+            NewProjectTargetProbe p6 = NewProjectTargetRules.Probe(Path.Combine(packParent, "Line.hcpp"));
+            Assert.False(p6.IsClear);
+            Assert.True(p6.WorkDirExists);
+            Assert.False(p6.WorkDirEmpty);
+            Assert.Contains(workDir, p6.ExistingPaths());
+            // .hcpp archive alone also counts as existing content
+            File.WriteAllText(Path.Combine(packParent, "Other.hcpp"), "x");
+            NewProjectTargetProbe p7 = NewProjectTargetRules.Probe(Path.Combine(packParent, "Other.hcpp"));
+            Assert.False(p7.IsClear);
+            Assert.True(p7.TargetFileExists);
+            Assert.False(p7.TargetDirExists);
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
+
+    [Fact]
+    public void BuildOverwriteRules_ComparesBackupManifestToRebuiltProject()
+    {
+        string root = TempRoot("buildovr");
+        try
+        {
+            string proj = Path.Combine(root, "proj");
+            Write(proj, "a.st", "A1");
+            Write(proj, "b.gvt", "B1");
+            Write(proj, "sub/c.ld", "C1");
+            string backupsRoot = Path.Combine(root, "backups");
+            BackupManifest manifest = ProjectBackupStore.Create(backupsRoot, proj, null, "pre-build-overwrite", "build_project");
+            Assert.Equal(ProjectPaths.Normalize(proj), manifest.ProjectDir);
+            Assert.Equal(3, manifest.FileCount);
+
+            // manifestProjectDir override records the real target while backing up another temp copy
+            string other = Path.Combine(root, "unpacked");
+            Write(other, "x.hcp", "<x/>");
+            BackupManifest overridden = ProjectBackupStore.Create(backupsRoot, other, null, "pre-build-overwrite", "build_project", manifestProjectDir: proj);
+            Assert.Equal(ProjectPaths.Normalize(proj), overridden.ProjectDir);
+            Assert.Equal(1, overridden.FileCount);
+
+            // rebuild simulation: modify a, delete b, keep sub/c identical, create d.hcp
+            File.WriteAllText(Path.Combine(proj, "a.st"), "A2");
+            File.Delete(Path.Combine(proj, "b.gvt"));
+            File.WriteAllText(Path.Combine(proj, "d.hcp"), "<hcp/>");
+
+            BuildOverwriteDiff diff = BuildOverwriteRules.CompareWithManifest(manifest, proj);
+            Assert.True(diff.HasChanges);
+            Assert.Equal(new[] { "d.hcp" }, diff.Created);
+            Assert.Equal(new[] { "a.st" }, diff.Modified);
+            Assert.Equal(new[] { "b.gvt" }, diff.Removed);
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
 }

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using static InovanceAutoshop.Worker.NativeInterop;
@@ -491,28 +492,66 @@ public sealed unsafe partial class AutoshopEngine
         bool? packOverride = GetNullableBool(args, "packHcpp");
         string? initialMainIl = GetStr(args, "mainLadderIl");
 
+        // Task book §3.4(3): create_project (writeMode=newProject) only creates into a target that does
+        // not exist or is empty. It is never a channel for overwriting an existing source project.
+        NewProjectTargetProbe target = NewProjectTargetRules.Probe(projectPath);
+        if (!target.IsClear)
+        {
+            var existing = new JsonArray();
+            foreach (string p in target.ExistingPaths()) existing.Add(p);
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = TransactionCodes.OutputExists,
+                ["error"] = $"OUTPUT_EXISTS: create_project (writeMode=newProject) only creates into a new or empty target, but '{target.TargetDir}' already contains project content ({string.Join("; ", target.ExistingPaths())}). Nothing was created. Use the transactional edit tools (or build_project with confirm=true) for an existing project, or choose a new project path.",
+                ["tool"] = "create_project",
+                ["writeMode"] = "newProject",
+                ["target"] = new JsonObject
+                {
+                    ["projectPath"] = target.InputPath,
+                    ["targetDir"] = target.TargetDir,
+                    ["targetFileExists"] = target.TargetFileExists,
+                    ["targetDirExists"] = target.TargetDirExists,
+                    ["targetDirEmpty"] = target.TargetDirEmpty,
+                    ["workDirExists"] = target.WorkDirExists,
+                    ["workDirEmpty"] = target.WorkDirEmpty,
+                    ["existingPaths"] = existing
+                },
+                ["sourceUntouched"] = true
+            };
+        }
+
         PlcModelDescriptor model = HcpProjectXml.ResolveModel(AutoShopDir, requestedModel);
         ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: true, packHcppOverride: packOverride);
 
         CreateCleanProjectOnDisk(ws, model, description, initialMainIl);
         HcppPackSummary? packed = ws.CommitIfNeeded();
 
-        return new
+        return new JsonObject
         {
-            ok = true,
-            projectName = ws.ProjectName,
-            hcpPath = ws.HcpPath,
-            projectDir = ws.ProjectDir,
-            hcppPath = packed?.HcppPath,
-            hcppSize = packed?.FileSize,
-            model = new
+            ["ok"] = true,
+            ["writeMode"] = "newProject",
+            ["declaredScope"] = new JsonObject
             {
-                requested = requestedModel,
-                resolvedAlias = model.DisplayAlias,
-                gcmModal = model.GcmModal,
-                hardwareFile = model.HardwareFile,
-                architecture = model.IsH530Architecture ? "H530" : "H123U",
-                capabilitySteps = model.DefaultCapabilitySteps
+                ["kind"] = "newProject",
+                ["targetDir"] = ws.ProjectDir,
+                ["hcpPath"] = ws.HcpPath,
+                ["hcppPath"] = packed?.HcppPath,
+                ["preExistingContent"] = false
+            },
+            ["projectName"] = ws.ProjectName,
+            ["hcpPath"] = ws.HcpPath,
+            ["projectDir"] = ws.ProjectDir,
+            ["hcppPath"] = packed?.HcppPath,
+            ["hcppSize"] = packed?.FileSize,
+            ["model"] = new JsonObject
+            {
+                ["requested"] = requestedModel,
+                ["resolvedAlias"] = model.DisplayAlias,
+                ["gcmModal"] = model.GcmModal,
+                ["hardwareFile"] = model.HardwareFile,
+                ["architecture"] = model.IsH530Architecture ? "H530" : "H123U",
+                ["capabilitySteps"] = model.DefaultCapabilitySteps
             }
         };
     }
@@ -1520,6 +1559,78 @@ public sealed unsafe partial class AutoshopEngine
         string description = GetStr(args, "description") ?? "";
         bool? packOverride = GetNullableBool(args, "packHcpp");
         bool compile = GetBool(args, "compile", defaultValue: true);
+        bool confirm = GetBool(args, "confirm", defaultValue: false);
+
+        // Task book §3.4(4): build_project rebuilds its target from scratch (writeMode=buildOutput).
+        // An existing target is never overwritten silently: confirm=true is required and a full backup
+        // of the existing project is taken before anything is written; replaced files are listed.
+        var txStore = new TransactionStore();
+        NewProjectTargetProbe buildTarget = NewProjectTargetRules.Probe(projectPath);
+        bool preExistingProject = !buildTarget.IsClear;
+        BackupManifest? preBuildBackup = null;
+        if (preExistingProject)
+        {
+            var existingPaths = new JsonArray();
+            foreach (string p in buildTarget.ExistingPaths()) existingPaths.Add(p);
+            var targetNode = new JsonObject
+            {
+                ["projectPath"] = buildTarget.InputPath,
+                ["targetDir"] = buildTarget.TargetDir,
+                ["existingPaths"] = existingPaths
+            };
+            if (!confirm)
+            {
+                return new JsonObject
+                {
+                    ["ok"] = false,
+                    ["code"] = TransactionCodes.ConfirmRequired,
+                    ["error"] = $"CONFIRM_REQUIRED: build_project (writeMode=buildOutput) rebuilds '{buildTarget.TargetDir}' from scratch and would overwrite the existing project content ({string.Join("; ", buildTarget.ExistingPaths())}). Nothing was written. Pass confirm=true to proceed (a full backup of the existing project is created first; its id/path and the replaced files are returned), or use prepare_edit/apply_edit for an existing project.",
+                    ["tool"] = "build_project",
+                    ["writeMode"] = "buildOutput",
+                    ["requiresConfirm"] = true,
+                    ["target"] = targetNode,
+                    ["sourceUntouched"] = true
+                };
+            }
+            try
+            {
+                string backupRoot = txStore.ResolveBackupRoot(GetStr(args, "backupRoot"), buildTarget.TargetDir);
+                if (buildTarget.Kind == "hcpp" && !buildTarget.WorkDirExists && buildTarget.TargetFileExists)
+                {
+                    // Only the archive exists: unpack a temp copy and back that up, recording the real
+                    // target project directory on the manifest.
+                    string tmp = Path.Combine(Path.GetTempPath(), "inovance-build-pre-" + Guid.NewGuid().ToString("N"));
+                    try
+                    {
+                        Directory.CreateDirectory(tmp);
+                        HcppContainer.Unpack(buildTarget.InputPath, tmp, out string? unpackedHcp, out _, out _);
+                        string unpackDir = !string.IsNullOrEmpty(unpackedHcp) ? (Path.GetDirectoryName(unpackedHcp) ?? tmp) : tmp;
+                        preBuildBackup = ProjectBackupStore.Create(backupRoot, unpackDir, null, "pre-build-overwrite", "build_project", manifestProjectDir: buildTarget.TargetDir);
+                    }
+                    finally
+                    {
+                        try { if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true); } catch { }
+                    }
+                }
+                else if (Directory.Exists(buildTarget.TargetDir) && !buildTarget.TargetDirEmpty)
+                {
+                    preBuildBackup = ProjectBackupStore.Create(backupRoot, buildTarget.TargetDir, null, "pre-build-overwrite", "build_project");
+                }
+            }
+            catch (TransactionException tex)
+            {
+                return new JsonObject
+                {
+                    ["ok"] = false,
+                    ["code"] = tex.Code,
+                    ["error"] = tex.Message,
+                    ["tool"] = "build_project",
+                    ["writeMode"] = "buildOutput",
+                    ["target"] = targetNode,
+                    ["sourceUntouched"] = true
+                };
+            }
+        }
 
         PlcModelDescriptor model = HcpProjectXml.ResolveModel(AutoShopDir, requestedModel);
         // Defer .hcpp packing until the end of the full build + compile pipeline
@@ -1684,27 +1795,72 @@ public sealed unsafe partial class AutoshopEngine
         }
 
         // 6. Native Compile + Pack .hcpp
+        object rawResult;
         if (compile)
         {
             object compResult = RunNativeCompileCore(ws);
-            if (hmiExportSummary != null)
-            {
-                return new { compile = compResult, hmiExport = hmiExportSummary, ok = true };
-            }
-            return compResult;
+            rawResult = hmiExportSummary != null
+                ? new { compile = compResult, hmiExport = hmiExportSummary, ok = true }
+                : compResult;
         }
-
-        CleanupTempXmlFiles(ws.ProjectDir);
-        HcppPackSummary? packed = ws.CommitIfNeeded();
-        return new
+        else
         {
-            ok = true,
-            projectName = ws.ProjectName,
-            hcpPath = ws.HcpPath,
-            hcppPath = packed?.HcppPath,
-            hcppSize = packed?.FileSize,
-            hmiExport = hmiExportSummary
+            CleanupTempXmlFiles(ws.ProjectDir);
+            HcppPackSummary? packed = ws.CommitIfNeeded();
+            rawResult = new
+            {
+                ok = true,
+                projectName = ws.ProjectName,
+                hcpPath = ws.HcpPath,
+                hcppPath = packed?.HcppPath,
+                hcppSize = packed?.FileSize,
+                hmiExport = hmiExportSummary
+            };
+        }
+        return AttachBuildOutputDeclaration(rawResult, ws, buildTarget, preExistingProject, preBuildBackup);
+    }
+
+    // Declares build_project output explicitly (writeMode=buildOutput): target directory scope, plus
+    // the pre-build backup and the list of replaced/created/removed files when an existing project
+    // was rebuilt with confirm=true.
+    private static JsonObject AttachBuildOutputDeclaration(object rawResult, ProjectWorkspaceContext ws, NewProjectTargetProbe target, bool preExistingProject, BackupManifest? preBuildBackup)
+    {
+        JsonObject node = rawResult as JsonObject
+            ?? JsonSerializer.SerializeToNode(rawResult, Program.WireJson) as JsonObject
+            ?? new JsonObject { ["ok"] = true, ["result"] = JsonSerializer.SerializeToNode(rawResult, Program.WireJson) };
+        node["writeMode"] = "buildOutput";
+        node["allowedInsideProject"] = true;
+        node["preExistingProject"] = preExistingProject;
+        node["declaredScope"] = new JsonObject
+        {
+            ["kind"] = "buildOutput",
+            ["targetDir"] = ws.ProjectDir,
+            ["hcpPath"] = ws.HcpPath,
+            ["hcppPath"] = target.Kind == "hcpp" ? target.HcppPath : null,
+            ["allowedGlobs"] = TxStrArray(new[] { ws.ProjectDir.Replace('\\', '/').TrimEnd('/') + "/**" })
         };
+        node["backupId"] = preBuildBackup?.BackupId;
+        node["backupPath"] = preBuildBackup?.BackupPath;
+        node["rollbackAvailable"] = preBuildBackup != null;
+        if (preBuildBackup != null)
+        {
+            BuildOverwriteDiff diff = Directory.Exists(ws.ProjectDir)
+                ? BuildOverwriteRules.CompareWithManifest(preBuildBackup, ws.ProjectDir)
+                : new BuildOverwriteDiff();
+            node["overwrittenExistingProject"] = new JsonObject
+            {
+                ["backupId"] = preBuildBackup.BackupId,
+                ["backupPath"] = preBuildBackup.BackupPath,
+                ["filesCreated"] = TxStrArray(diff.Created),
+                ["filesModified"] = TxStrArray(diff.Modified),
+                ["filesRemoved"] = TxStrArray(diff.Removed),
+                ["createdCount"] = diff.Created.Count,
+                ["modifiedCount"] = diff.Modified.Count,
+                ["removedCount"] = diff.Removed.Count,
+                ["changedFileCount"] = diff.Created.Count + diff.Modified.Count + diff.Removed.Count
+            };
+        }
+        return node;
     }
 
     private void UpsertSingleDeclarativePou(string hcpPath, JsonElement pou)

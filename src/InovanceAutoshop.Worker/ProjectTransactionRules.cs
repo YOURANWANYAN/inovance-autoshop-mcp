@@ -494,7 +494,7 @@ public static class ProjectBackupStore
 {
     public const string ManifestFileName = "manifest.json";
 
-    public static BackupManifest Create(string backupsRoot, string sourceRootDir, Func<string, bool>? includeRel, string label, string tool)
+    public static BackupManifest Create(string backupsRoot, string sourceRootDir, Func<string, bool>? includeRel, string label, string tool, string? manifestProjectDir = null)
     {
         string root = Path.GetFullPath(backupsRoot);
         Directory.CreateDirectory(root);
@@ -506,7 +506,9 @@ public static class ProjectBackupStore
         {
             BackupId = id,
             BackupPath = dir,
-            ProjectDir = ProjectPaths.Normalize(sourceRootDir),
+            // manifestProjectDir lets callers back up an unpacked temp copy (e.g. a .hcpp archive) while
+            // recording the real target project directory in the manifest.
+            ProjectDir = ProjectPaths.Normalize(manifestProjectDir ?? sourceRootDir),
             Label = label,
             Tool = tool,
             ToolVersion = TransactionCodes.ToolVersion,
@@ -750,6 +752,8 @@ public sealed class TransactionPlan
     public bool RequiresConfirm { get; set; }
     public bool AllowDestructive { get; set; }
     public bool Verify { get; set; } = true;
+    public bool Compile { get; set; }
+    public string? SemanticChangesJson { get; set; }
     public string? VerificationSummary { get; set; }
     public List<string> Warnings { get; set; } = new();
     public string? AppliedUtc { get; set; }
@@ -1132,5 +1136,154 @@ public static class ArtifactOutputs
             record = rec,
             writtenUtc = DateTime.UtcNow.ToString("o")
         });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// New-project / build target declaration rules (task book §3.4 item 3 & 4):
+//  - create_project (writeMode = newProject) may only create into a target that
+//    does not exist or is completely empty; it is never an overwrite channel.
+//  - build_project (writeMode = buildOutput) rebuilds its target from scratch;
+//    when the target already holds project content it must be declared and
+//    confirmed, fully backed up first, and the replaced files listed.
+// ---------------------------------------------------------------------------
+
+public sealed class NewProjectTargetProbe
+{
+    public string Kind { get; init; } = "";            // "hcp" | "hcpp" | "directory"
+    public string InputPath { get; init; } = "";
+    public string TargetDir { get; init; } = "";        // directory that receives the project files
+    public string TargetHcpPath { get; init; } = "";    // .hcp path (hcp / directory targets)
+    public string WorkDir { get; init; } = "";          // hcpp: "<stem>_project"
+    public string HcppPath { get; init; } = "";         // hcpp: archive path
+    public bool TargetFileExists { get; init; }         // .hcp or .hcpp file already exists
+    public bool TargetDirExists { get; init; }
+    public bool TargetDirEmpty { get; init; } = true;
+    public bool WorkDirExists { get; init; }
+    public bool WorkDirEmpty { get; init; } = true;
+
+    // True only when nothing exists in the target yet (no project file, empty dirs).
+    public bool IsClear => !TargetFileExists && TargetDirEmpty && WorkDirEmpty;
+
+    public IEnumerable<string> ExistingPaths()
+    {
+        if (!string.IsNullOrEmpty(TargetHcpPath) && File.Exists(TargetHcpPath)) yield return TargetHcpPath;
+        if (!string.IsNullOrEmpty(HcppPath) && File.Exists(HcppPath)) yield return HcppPath;
+        if (TargetDirExists && !TargetDirEmpty) yield return TargetDir;
+        if (WorkDirExists && !WorkDirEmpty && !string.Equals(WorkDir, TargetDir, StringComparison.OrdinalIgnoreCase)) yield return WorkDir;
+    }
+}
+
+public static class NewProjectTargetRules
+{
+    public static NewProjectTargetProbe Probe(string? rawProjectPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawProjectPath))
+            throw new TransactionException(TransactionCodes.InvalidArgument, "INVALID_ARGUMENT: projectPath is required.");
+        string raw = rawProjectPath!.Trim();
+        string full;
+        try { full = Path.GetFullPath(raw); }
+        catch (Exception ex)
+        {
+            throw new TransactionException(TransactionCodes.InvalidArgument, $"INVALID_ARGUMENT: projectPath is not a valid path ({ex.Message}): {raw}");
+        }
+        string ext = Path.GetExtension(full);
+
+        bool DirExists(string d) => Directory.Exists(d);
+        bool DirEmpty(string d) => !Directory.Exists(d) || !Directory.EnumerateFileSystemEntries(d).Any();
+
+        if (string.Equals(ext, ".hcpp", StringComparison.OrdinalIgnoreCase))
+        {
+            string parent = Path.GetDirectoryName(full) ?? Directory.GetCurrentDirectory();
+            string stem = Path.GetFileNameWithoutExtension(full);
+            string workDir = Path.Combine(parent, stem + "_project");
+            return new NewProjectTargetProbe
+            {
+                Kind = "hcpp",
+                InputPath = full,
+                TargetDir = workDir,
+                WorkDir = workDir,
+                HcppPath = full,
+                TargetFileExists = File.Exists(full),
+                TargetDirExists = DirExists(workDir),
+                TargetDirEmpty = DirEmpty(workDir),
+                WorkDirExists = DirExists(workDir),
+                WorkDirEmpty = DirEmpty(workDir)
+            };
+        }
+
+        if (string.Equals(ext, ".hcp", StringComparison.OrdinalIgnoreCase))
+        {
+            string dir = Path.GetDirectoryName(full) ?? Directory.GetCurrentDirectory();
+            return new NewProjectTargetProbe
+            {
+                Kind = "hcp",
+                InputPath = full,
+                TargetDir = dir,
+                TargetHcpPath = full,
+                TargetFileExists = File.Exists(full),
+                TargetDirExists = DirExists(dir),
+                TargetDirEmpty = DirEmpty(dir),
+                WorkDirExists = false,
+                WorkDirEmpty = true
+            };
+        }
+
+        // Directory / extension-less path: <dir>/<dirName>.hcp
+        string trimmed = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string dirName = Path.GetFileName(trimmed);
+        return new NewProjectTargetProbe
+        {
+            Kind = "directory",
+            InputPath = full,
+            TargetDir = trimmed,
+            TargetHcpPath = Path.Combine(trimmed, dirName + ".hcp"),
+            TargetFileExists = false,
+            TargetDirExists = DirExists(trimmed),
+            TargetDirEmpty = DirEmpty(trimmed),
+            WorkDirExists = false,
+            WorkDirEmpty = true
+        };
+    }
+}
+
+public sealed class BuildOverwriteDiff
+{
+    public List<string> Created { get; } = new();
+    public List<string> Modified { get; } = new();
+    public List<string> Removed { get; } = new();
+    public bool HasChanges => Created.Count > 0 || Modified.Count > 0 || Removed.Count > 0;
+}
+
+public static class BuildOverwriteRules
+{
+    // Compares the current directory content against a pre-build backup manifest.
+    public static BuildOverwriteDiff CompareWithManifest(BackupManifest manifest, string currentDir)
+    {
+        var diff = new BuildOverwriteDiff();
+        var before = manifest.Files.ToDictionary(f => f.RelativePath, f => f.Sha256, StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (Directory.Exists(currentDir))
+        {
+            foreach (string file in StagingWorkspace.EnumerateFilesNoLinks(currentDir))
+            {
+                string rel = Path.GetRelativePath(currentDir, file).Replace('\\', '/');
+                seen.Add(rel);
+                if (!before.TryGetValue(rel, out string? oldSha))
+                {
+                    diff.Created.Add(rel);
+                    continue;
+                }
+                string newSha = ProjectSnapshotRules.ComputeSha256(file);
+                if (!string.Equals(oldSha, newSha, StringComparison.OrdinalIgnoreCase))
+                    diff.Modified.Add(rel);
+            }
+        }
+        foreach (string rel in before.Keys)
+            if (!seen.Contains(rel)) diff.Removed.Add(rel);
+        diff.Created.Sort(StringComparer.OrdinalIgnoreCase);
+        diff.Modified.Sort(StringComparer.OrdinalIgnoreCase);
+        diff.Removed.Sort(StringComparer.OrdinalIgnoreCase);
+        return diff;
     }
 }

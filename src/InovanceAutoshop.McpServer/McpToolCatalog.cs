@@ -127,10 +127,10 @@ public static class McpToolCatalog
             new(
                 "autoshop_create_project",
                 "create_project",
-                "Create a clean, zero-template-dependency Inovance PLC project (.hcp or .hcpp) aligned to the local AutoShop V4.12 version stamp (zero lower-version backup warning) for any supported model.",
+                "Create a clean, zero-template-dependency Inovance PLC project (.hcp or .hcpp) aligned to the local AutoShop V4.12 version stamp (zero lower-version backup warning) for any supported model. writeMode=newProject: the target directory must not exist or must be completely empty; an existing project/file is never overwritten (returns OUTPUT_EXISTS and creates nothing) — use the transactional edit tools for existing projects.",
                 Schema(new JsonObject
                 {
-                    ["projectPath"] = Prop("string", "Target .hcpp or .hcp file path (e.g. 'D:/Projects/PumpCtrl.hcpp'). Passing .hcpp automatically creates the working project folder and packs the .hcpp archive."),
+                    ["projectPath"] = Prop("string", "Target .hcpp or .hcp file path (e.g. 'D:/Projects/PumpCtrl.hcpp') that does not exist yet, or an empty directory. Passing .hcpp automatically creates the working project folder and packs the .hcpp archive. A non-empty target is rejected with OUTPUT_EXISTS."),
                     ["model"] = Prop("string", "Target PLC model or ordering part number (e.g. 'H5U', 'Easy521', 'Easy320', 'H3U-3232MT', 'H2U-XP'). Defaults to 'H5U'."),
                     ["description"] = Prop("string", "Optional engineering project description stored in .hcp."),
                     ["mainLadderIl"] = Prop("string", "Optional initial Ladder IL instructions for MAIN.LD."),
@@ -659,11 +659,13 @@ public static class McpToolCatalog
             new(
                 "autoshop_build_project",
                 "build_project",
-                "High-level declarative one-shot PLC project builder: creates a clean .hcp/.hcpp project for any Inovance model, imports .flib libraries, configures Ethernet/Modbus-TCP/COM-RTU/GL20 modules and Pulse/Virtual/EtherCAT motion axes, authors ENUMs, STRUCTs, ST & LD Functions (.FC) and Function Blocks (.FB), multi-GVT Global Variables (including 1D-3D ARRAYs, FB instances, RETAIN, soft elements), Interrupts (INT_*), Subroutines (SBR_*), and MAIN.LD in strict dependency order, runs native headless compilation, optionally exports HMI tags, and packs the verified .hcpp deliverable.",
+                "High-level declarative one-shot PLC project builder: creates a clean .hcp/.hcpp project for any Inovance model, imports .flib libraries, configures Ethernet/Modbus-TCP/COM-RTU/GL20 modules and Pulse/Virtual/EtherCAT motion axes, authors ENUMs, STRUCTs, ST & LD Functions (.FC) and Function Blocks (.FB), multi-GVT Global Variables (including 1D-3D ARRAYs, FB instances, RETAIN, soft elements), Interrupts (INT_*), Subroutines (SBR_*), and MAIN.LD in strict dependency order, runs native headless compilation, optionally exports HMI tags, and packs the verified .hcpp deliverable. writeMode=buildOutput: rebuilding an existing project target requires confirm=true (otherwise CONFIRM_REQUIRED); with confirm=true a full backup is created first (backupId/backupPath) and the replaced files are listed as overwrittenExistingProject.",
                 Schema(new JsonObject
                 {
-                    ["projectPath"] = Prop("string", "Target .hcpp or .hcp output path."),
+                    ["projectPath"] = Prop("string", "Target .hcpp or .hcp output path. An existing project is rebuilt only with confirm=true; otherwise the call fails with CONFIRM_REQUIRED and writes nothing."),
                     ["model"] = Prop("string", "Target PLC model (e.g. 'H5U', 'Easy521', 'Easy320', 'H3U-3232MT', 'H2U-XP')."),
+                    ["confirm"] = Prop("boolean", "Required true when the target already contains an existing project (writeMode=buildOutput rebuilds from scratch). A full backup is created before overwriting and the replaced files are returned."),
+                    ["backupRoot"] = Prop("string", "Optional backup root OUTSIDE the target project directory for the pre-build overwrite backup (default: %LOCALAPPDATA%\\InovanceAutoshopMcp\\backups)."),
                     ["description"] = Prop("string", "Optional engineering project description."),
                     ["libraries"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of .flib file paths to import." },
                     ["hardware"] = new JsonObject { ["type"] = "object", ["description"] = "Optional hardware config object (plcIp, subnetMask, gateway, modbusTcpPort, comPorts, localModules)." },
@@ -780,7 +782,7 @@ public static class McpToolCatalog
         tools.Add(new McpToolDefinition(
             "autoshop_prepare_edit",
             "prepare_edit",
-            "Prepare a transactional edit plan without touching the source project: whitelisted write-tool operations (upsert_*/delete_*/write_ladder_il/rename_pou/import_library/configure_*/convert_ladder_inplace) are replayed on a private staging clone; returns planId, expiry, baseline fingerprint, full backup (backupId/backupPath), writeMode/allowedWriteScope, expectedChangedFiles/expectedArtifacts, verification and destructive/requiresConfirm flags. Plans live under %LOCALAPPDATA%\\InovanceAutoshopMcp\\plans (override with AUTOSHOP_TX_HOME). Applying requires apply_edit with the same planId.",
+            "Prepare a transactional edit plan without touching the source project: whitelisted write-tool operations (upsert_*/delete_*/write_ladder_il/rename_pou/import_library/configure_*/convert_ladder_inplace) are replayed on a private staging clone; returns planId, expiry, baseline fingerprint, full backup (backupId/backupPath), writeMode/allowedWriteScope, expectedChangedFiles/expectedArtifacts, verification, semanticChanges (model-level diff: POUs/variables/structs/enums/hardware/axes) and destructive/requiresConfirm flags. With compile=true the real headless compiler also runs on the staged copy (compilation node; failure returns VERIFICATION_FAILED and creates no plan). Plans live under %LOCALAPPDATA%\\InovanceAutoshopMcp\\plans (override with AUTOSHOP_TX_HOME). Applying requires apply_edit with the same planId.",
             Schema(new JsonObject
             {
                 ["projectPath"] = Prop("string", "Target AutoShop project: .hcp file, project directory, or .hcpp archive."),
@@ -802,6 +804,7 @@ public static class McpToolCatalog
                 ["backupRoot"] = Prop("string", "Optional backup root outside the project directory (default: %LOCALAPPDATA%\\InovanceAutoshopMcp\\backups)."),
                 ["allowDestructive"] = Prop("boolean", "Pre-approve destructive operations (delete/overwrite) at prepare time; otherwise the plan sets requiresConfirm=true and apply_edit needs confirm=true."),
                 ["verify"] = Prop("boolean", "Run isolated readback verification of the staged result during prepare (default: true)."),
+                ["compile"] = Prop("boolean", "Also run the real headless native compiler on an isolated copy of the staged result during prepare and again before commit in apply_edit (default: false). Compile failure returns VERIFICATION_FAILED and nothing is committed to the source project."),
                 ["ttlMinutes"] = Prop("integer", "Plan validity in minutes (default: 30, 1..1440). Expired plans return PLAN_EXPIRED on apply.")
             }, new[] { "projectPath", "operations" })
         ));
@@ -809,7 +812,7 @@ public static class McpToolCatalog
         tools.Add(new McpToolDefinition(
             "autoshop_apply_edit",
             "apply_edit",
-            "Apply a prepared edit plan to the source project with the P0-B transaction guarantees: project lock (PROJECT_LOCKED), baseline fingerprint check (PLAN_STALE), expiry check (PLAN_EXPIRED), destructive confirmation (CONFIRM_REQUIRED), replay on a fresh staging clone, comparison of every actual file change against the plan's expectedChangedFiles/expectedArtifacts (any undeclared change returns UNEXPECTED_SOURCE_MUTATION and nothing is committed), isolated readback verification, full backup first, then file-level commit with automatic rollback (APPLY_FAILED_ROLLED_BACK / APPLY_FAILED_ROLLBACK_FAILED). Returns changedFiles, beforeSha256/afterSha256, sourceFilesChanged, artifactsCreated/Overwritten/Deleted, unexpectedChanges, verification, rollback status and commitLogPath.",
+            "Apply a prepared edit plan to the source project with the P0-B transaction guarantees: project lock (PROJECT_LOCKED), baseline fingerprint check (PLAN_STALE), expiry check (PLAN_EXPIRED), destructive confirmation (CONFIRM_REQUIRED), replay on a fresh staging clone, comparison of every actual file change against the plan's expectedChangedFiles/expectedArtifacts (any undeclared change returns UNEXPECTED_SOURCE_MUTATION and nothing is committed), isolated readback verification (plus native compile when the plan was prepared with compile=true), full backup first, then file-level commit with automatic rollback (APPLY_FAILED_ROLLED_BACK / APPLY_FAILED_ROLLBACK_FAILED). Returns changedFiles, beforeSha256/afterSha256, sourceFilesChanged, artifactsCreated/Overwritten/Deleted, unexpectedChanges, verification, compilation (when compile=true), semanticChanges (planned model diff), rollback status and commitLogPath.",
             Schema(new JsonObject
             {
                 ["planId"] = Prop("string", "Plan id returned by autoshop_prepare_edit (e.g. 'plan-20261231-211500-ab12cd34')."),

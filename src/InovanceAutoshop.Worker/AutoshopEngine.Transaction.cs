@@ -204,6 +204,226 @@ public sealed unsafe partial class AutoshopEngine
     }
 
     // ------------------------------------------------------------------
+    // Optional native compile verification and semantic diff
+    // ------------------------------------------------------------------
+
+    private sealed class TxSemanticDiffOutcome
+    {
+        public bool Available { get; set; }
+        public string? Reason { get; set; }
+        public JsonArray Changes { get; set; } = new();
+
+        public JsonObject ToJson()
+        {
+            var o = new JsonObject
+            {
+                ["available"] = Available,
+                ["changeCount"] = Changes.Count,
+                ["changes"] = Changes.DeepClone()
+            };
+            if (!string.IsNullOrEmpty(Reason)) o["reason"] = Reason;
+            return o;
+        }
+    }
+
+    private static JsonArray TxSemanticChangesToJson(List<SemanticChange> changes)
+    {
+        var arr = new JsonArray();
+        foreach (SemanticChange c in changes)
+        {
+            var cn = new JsonObject { ["scope"] = c.Scope, ["key"] = c.Key, ["kind"] = c.Kind, ["changeType"] = c.ChangeType };
+            if (c.ChangeType == "modified")
+            {
+                var chArr = new JsonArray();
+                foreach (FieldChange fc in c.Changes)
+                    chArr.Add(new JsonObject { ["field"] = fc.Field, ["before"] = fc.Before, ["after"] = fc.After });
+                cn["changes"] = chArr;
+            }
+            arr.Add(cn);
+        }
+        return arr;
+    }
+
+    // Baseline model is read from an isolated copy of the source project; the staged model is read
+    // from an isolated copy of the staging clone. The source project is never opened for writing.
+    private TxSemanticDiffOutcome ComputeStagedSemanticDiff(TransactionProjectScope scope, string stagingRoot, string stagingDir, List<string> warnings)
+    {
+        var outcome = new TxSemanticDiffOutcome();
+        string semRoot = Path.Combine(stagingRoot, "sem-" + Guid.NewGuid().ToString("N")[..8]);
+        string oldCwd = Directory.GetCurrentDirectory();
+        try
+        {
+            var readWarnings = new List<string>();
+            ProjectModel baselineModel = LoadProjectModelIsolated(scope.InputPath, scope.Kind, readWarnings);
+            StagingWorkspace.CopyDirectory(stagingDir, semRoot);
+            string hcpRel = scope.StagedHcpRelativePath();
+            string hcpPath = Path.Combine(semRoot, hcpRel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(hcpPath))
+            {
+                outcome.Reason = $"staged project file not found: {hcpRel}";
+                return outcome;
+            }
+            var sws = new ProjectWorkspaceContext
+            {
+                HcpPath = hcpPath,
+                ProjectDir = semRoot,
+                ProjectName = Path.GetFileNameWithoutExtension(hcpPath),
+                AutoPackHcpp = false
+            };
+            ProjectModel stagedModel = ReadProjectModel(sws, readWarnings);
+            List<SemanticChange> changes = SemanticDiffEngine.Compare(
+                SemanticSnapshotBuilder.FromModel(baselineModel),
+                SemanticSnapshotBuilder.FromModel(stagedModel),
+                null);
+            outcome.Changes = TxSemanticChangesToJson(changes);
+            outcome.Available = true;
+            if (readWarnings.Count > 0)
+                warnings.AddRange(readWarnings.Take(10).Select(w => "semanticDiff: " + w));
+            return outcome;
+        }
+        catch (Exception ex)
+        {
+            outcome.Available = false;
+            outcome.Reason = "semantic diff unavailable: " + ex.Message;
+            warnings.Add("semanticDiff: " + ex.Message);
+            return outcome;
+        }
+        finally
+        {
+            try { Directory.SetCurrentDirectory(oldCwd); } catch { }
+            StagingWorkspace.DeleteRoot(semRoot);
+        }
+    }
+
+    // Runs the real headless native compiler on an isolated copy of the staged project.
+    private JsonObject TxCompileStaged(TransactionProjectScope scope, string stagingRoot, string stagingDir, List<string> warnings)
+    {
+        string compRoot = Path.Combine(stagingRoot, "compile-" + Guid.NewGuid().ToString("N")[..8]);
+        string oldCwd = Directory.GetCurrentDirectory();
+        try
+        {
+            StagingWorkspace.CopyDirectory(stagingDir, compRoot);
+            string hcpRel = scope.StagedHcpRelativePath();
+            string hcpPath = Path.Combine(compRoot, hcpRel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(hcpPath))
+            {
+                return new JsonObject
+                {
+                    ["attempted"] = true,
+                    ["passed"] = false,
+                    ["ok"] = false,
+                    ["reason"] = $"staged project file not found: {hcpRel}"
+                };
+            }
+            var cws = new ProjectWorkspaceContext
+            {
+                HcpPath = hcpPath,
+                ProjectDir = compRoot,
+                ProjectName = Path.GetFileNameWithoutExtension(hcpPath),
+                AutoPackHcpp = false
+            };
+            object compileRes = RunNativeCompileCore(cws);
+            JsonObject? node = JsonSerializer.SerializeToNode(compileRes, Program.WireJson) as JsonObject;
+            bool cOk = node?["ok"]?.GetValue<bool>() == true;
+            int errorCount = node?["errorCount"]?.GetValue<int>() ?? -1;
+            bool passed = cOk && errorCount == 0;
+            var diagArr = new JsonArray();
+            int diagTotal = 0;
+            if (node?["diagnostics"] is JsonArray diags)
+            {
+                diagTotal = diags.Count;
+                int n = 0;
+                foreach (JsonNode? d in diags)
+                {
+                    if (n++ >= 30) break;
+                    diagArr.Add(d?.DeepClone());
+                }
+            }
+            return new JsonObject
+            {
+                ["attempted"] = true,
+                ["passed"] = passed,
+                ["ok"] = cOk,
+                ["errorCount"] = errorCount,
+                ["warningCount"] = node?["warningCount"]?.GetValue<int>() ?? 0,
+                ["compileCompleted"] = node?["compileCompleted"]?.GetValue<bool>() ?? false,
+                ["elapsedMs"] = node?["elapsedMs"]?.GetValue<long>() ?? 0,
+                ["summary"] = node?["summary"]?.ToString() ?? "",
+                ["diagnosticCount"] = diagTotal,
+                ["diagnostics"] = diagArr
+            };
+        }
+        catch (Exception ex)
+        {
+            return new JsonObject
+            {
+                ["attempted"] = true,
+                ["passed"] = false,
+                ["ok"] = false,
+                ["errorCount"] = -1,
+                ["reason"] = "native compilation could not be executed: " + ex.Message
+            };
+        }
+        finally
+        {
+            try { Directory.SetCurrentDirectory(oldCwd); } catch { }
+            StagingWorkspace.DeleteRoot(compRoot);
+        }
+    }
+
+    // Readback (optional, default) + native compile (optional, default off) on staged copies.
+    private TxVerificationOutcome TxVerifyWithOptions(TransactionProjectScope scope, string stagingRoot, string stagingDir, bool verify, bool compile, List<string> warnings)
+    {
+        TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
+        if (verify)
+        {
+            ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
+            if (!ver.Passed) return ver;
+        }
+        if (compile)
+        {
+            JsonObject comp = TxCompileStaged(scope, stagingRoot, stagingDir, warnings);
+            bool compPassed = comp["passed"]?.GetValue<bool>() == true;
+            ver.Performed = true;
+            ver.Method = verify ? "readback+compile" : "compile";
+            ver.Details["compile"] = comp;
+            if (!compPassed)
+            {
+                ver.Passed = false;
+                string? reason = comp["reason"]?.ToString();
+                ver.Reason = string.IsNullOrEmpty(reason)
+                    ? $"native compile failed: ok={comp["ok"]}, errorCount={comp["errorCount"]}"
+                    : reason;
+            }
+        }
+        return ver;
+    }
+
+    private static JsonObject TxPlanSemanticChangesJson(TransactionPlan plan)
+    {
+        JsonArray arr = new();
+        if (!string.IsNullOrWhiteSpace(plan.SemanticChangesJson))
+        {
+            try { arr = JsonNode.Parse(plan.SemanticChangesJson!) as JsonArray ?? new JsonArray(); }
+            catch { arr = new JsonArray(); }
+        }
+        return new JsonObject
+        {
+            ["available"] = !string.IsNullOrWhiteSpace(plan.SemanticChangesJson),
+            ["changeCount"] = arr.Count,
+            ["changes"] = arr,
+            ["source"] = "plan"
+        };
+    }
+
+    private static JsonObject? TxCompilationFromVerification(TxVerificationOutcome ver)
+    {
+        if (ver.Details.TryGetValue("compile", out object? comp) && comp is JsonObject jo)
+            return (JsonObject)jo.DeepClone();
+        return null;
+    }
+
+    // ------------------------------------------------------------------
     // Transaction result builders
     // ------------------------------------------------------------------
 
@@ -286,7 +506,7 @@ public sealed unsafe partial class AutoshopEngine
     private JsonObject TxVerificationFailed(string tool, TxVerificationOutcome ver, TransactionRules.ChangeClassification cls)
     {
         return TxError(TransactionCodes.VerificationFailed,
-            $"VERIFICATION_FAILED: staged readback verification failed ({ver.Reason}); nothing was committed to the source project (auto-rollback: source untouched).",
+            $"VERIFICATION_FAILED: staged verification failed ({ver.Reason}); nothing was committed to the source project (auto-rollback: source untouched).",
             tool,
             new
             {
@@ -294,7 +514,8 @@ public sealed unsafe partial class AutoshopEngine
                 sourceUntouched = true,
                 rolledBack = true,
                 rollbackFailed = false,
-                verification = ver,
+                verification = ver.ToJson(),
+                compilation = TxCompilationFromVerification(ver),
                 changes = cls.All.Select(c => new { path = c.RelativePath, changeType = c.ChangeType, beforeSha256 = c.BeforeSha256, afterSha256 = c.AfterSha256 })
             });
     }
@@ -577,6 +798,7 @@ public sealed unsafe partial class AutoshopEngine
 
             bool allowDestructive = GetBool(args, "allowDestructive", defaultValue: false);
             bool verify = GetBool(args, "verify", defaultValue: true);
+            bool compile = GetBool(args, "compile", defaultValue: false);
             int ttlMinutes = GetNullableInt(args, "ttlMinutes") ?? 30;
             if (ttlMinutes < 1 || ttlMinutes > 1440)
                 throw new TransactionException(TransactionCodes.InvalidArgument, "INVALID_ARGUMENT: ttlMinutes must be between 1 and 1440.");
@@ -610,12 +832,10 @@ public sealed unsafe partial class AutoshopEngine
                     if (cls.HasUnexpected) return TxUnexpected(toolName, cls, baseline, scope);
 
                     var warnings = new List<string>();
-                    TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
-                    if (verify)
-                    {
-                        ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
-                        if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
-                    }
+                    TxVerificationOutcome ver = TxVerifyWithOptions(scope, stagingRoot, stagingDir, verify, compile, warnings);
+                    if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
+
+                    TxSemanticDiffOutcome sem = ComputeStagedSemanticDiff(scope, stagingRoot, stagingDir, warnings);
 
                     bool destructiveTool = planOps.Any(o => WriteToolCatalog.Get(o.Tool).RequiresConfirm);
                     bool removedFile = cls.SourceChanged.Any(c => c.ChangeType == "removed");
@@ -654,6 +874,8 @@ public sealed unsafe partial class AutoshopEngine
                         RequiresConfirm = requiresConfirm,
                         AllowDestructive = allowDestructive,
                         Verify = verify,
+                        Compile = compile,
+                        SemanticChangesJson = sem.Available ? sem.Changes.ToJsonString() : null,
                         VerificationSummary = ver.Performed ? (ver.Passed ? "passed" : "failed") : "skipped",
                         Warnings = warnings
                     };
@@ -698,6 +920,9 @@ public sealed unsafe partial class AutoshopEngine
                         ["artifactsDeleted"] = TxStrArray(cls.ArtifactsDeleted.Select(c => c.RelativePath)),
                         ["unexpectedChanges"] = new JsonArray(),
                         ["verification"] = ver.ToJson(),
+                        ["compile"] = compile,
+                        ["compilation"] = TxCompilationFromVerification(ver),
+                        ["semanticChanges"] = sem.ToJson(),
                         ["warnings"] = TxStrArray(warnings),
                         ["sourceUntouched"] = true
                     };
@@ -807,12 +1032,8 @@ public sealed unsafe partial class AutoshopEngine
                     // different bytes on every run; the planned file set/change types must match, byte drift is reported.
                     if (cmp.Mismatched.Count > 0)
                         warnings.Add($"PLAN_HASH_DRIFT: {cmp.Mismatched.Count} planned file(s) were regenerated with different bytes than the prepare preview ({string.Join(", ", cmp.Mismatched.Select(c => c.RelativePath).Take(8))}); the committed file set matches the plan.");
-                    TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
-                    if (plan.Verify)
-                    {
-                        ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
-                        if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
-                    }
+                    TxVerificationOutcome ver = TxVerifyWithOptions(scope, stagingRoot, stagingDir, plan.Verify, plan.Compile, warnings);
+                    if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
 
                     CommitResult commit = TransactionCommitter.Commit(scope, stagingDir, scope.RootDir, manifest.BackupPath!, baseline, diff, null);
                     if (!commit.Ok)
@@ -897,6 +1118,8 @@ public sealed unsafe partial class AutoshopEngine
                         ["unexpectedChanges"] = new JsonArray(),
                         ["changes"] = TxChangeDetails(cls.All),
                         ["verification"] = ver.ToJson(),
+                        ["compilation"] = TxCompilationFromVerification(ver),
+                        ["semanticChanges"] = TxPlanSemanticChangesJson(plan),
                         ["rollback"] = rollbackInfo,
                         ["commitLogPath"] = commitLogPath,
                         ["operationResults"] = new JsonArray(opResults.ToArray()),
