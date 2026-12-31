@@ -418,6 +418,27 @@ public static class McpToolCatalog
                 }, ["projectPath"])
             ),
             new(
+                "autoshop_convert_ladder_inplace",
+                "convert_ladder_inplace",
+                "Native in-place 2D-block -> 1D-element conversion of an existing Ladder POU (.LD): opens the original LD data object and rewrites 2D instruction blocks / comparator contacts with AutoShop's native templates WITHOUT rebuilding via IL->ConvIlToLd, so EXECUTE/STB execution blocks keep their ST code, geometry, display size and layout. Checks the loaded ElementEntity.dll version first (fails closed), supports dryRun (check only), creates a timestamped backup, verifies after save+reopen (IL equality, STB signature equality, element/connector counts, zero residual 2D blocks, overlap non-regression) and rolls back automatically on any verification failure.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Absolute path to the .hcpp, .hcp project or project directory."),
+                    ["pouName"] = Prop("string", "Single Ladder POU to convert (e.g. 'SBR_060_自动D')."),
+                    ["pouNames"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional batch list of Ladder POUs to convert in one call. Each POU is verified and rolled back independently.",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    },
+                    ["dryRun"] = Prop("boolean", "true = inspect only: report baseline health, planned conversions and STB snapshot without writing, backing up or saving anything. Default false."),
+                    ["backupDir"] = Prop("string", "Optional root directory for timestamped backups (default: %TEMP%/InovanceAutoshopMcp/backups/<projectName>/inplace_<yyyyMMdd_HHmmss>/)."),
+                    ["allowUnhealthyBaseline"] = Prop("boolean", "Default false: abort with E_BASELINE_UNHEALTHY when the POU already has empty/missing STB code, invalid STB geometry or element rectangle overlaps. Set true only for deliberate experiments."),
+                    ["includeElements"] = Prop("boolean", "Include per-element rows (conn, elem, vtRva, type, x, y, width, height, caption, text) in before/after snapshots. Default false."),
+                    ["packHcpp"] = Prop("boolean", "Optional override for .hcpp repacking after a successful conversion.")
+                }, ["projectPath"])
+            ),
+            new(
                 "autoshop_read_pou",
                 "read_pou",
                 "Read a single POU or data type (.LD Ladder decompiled to IL, .ST subroutine/interrupt, ST or LD .FB Function Block, ST or LD .FC Function, .enum, or .stru) from an .hcp or .hcpp project.",

@@ -281,6 +281,7 @@ public sealed unsafe partial class AutoshopEngine
                 "upsert_variables" => HandleUpsertVariables(args),
                 "delete_variables" => HandleDeleteVariables(args),
                 "write_ladder_il" => HandleWriteLadderIl(args),
+                "convert_ladder_inplace" => HandleConvertLadderInplace(args),
                 "read_pou" => HandleReadPou(args),
                 "upsert_st_pou" => HandleUpsertStPou(args),
                 "delete_pou" => HandleDeletePou(args),

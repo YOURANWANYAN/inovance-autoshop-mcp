@@ -1,0 +1,1153 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Xml.Linq;
+using static InovanceAutoshop.Worker.NativeInterop;
+
+namespace InovanceAutoshop.Worker;
+
+// convert_ladder_inplace: productized in-place native 2D-block -> 1D-element conversion.
+// It opens the existing .LD data object and lets AutoShop's own native block conversion run on the
+// loaded elements (never ConvIlToLd full rebuild), so EXECUTE/STB objects are not recreated and keep
+// their ST code, geometry and layering. Around the conversion it adds native-version validation,
+// before/after snapshots, timestamped backup, reopen verification and automatic rollback.
+public sealed unsafe partial class AutoshopEngine
+{
+    private const string LadderInplaceAction = "convert_ladder_inplace";
+    // ElementEntity.dll shipped with AutoShop 4.12.0 (2026-11-03). All vtable RVAs / IAT RVAs below were
+    // reverse-engineered against exactly this binary; any other build must fail closed.
+    private const string VerifiedElementEntitySha256 = "7601b9ec305992efa78cc756bf715fd4264c1f0bf36fa8770d550f57d7924734";
+    private const long LadderBlock2dVtableRva = 0x6C1BC;
+    private const long LadderInst1dVtableRva = 0x6E644;
+    private const long LadderCompareContactVtableRva = 0x6E0B4;
+    private const long LadderIatHeadPosRva = 0x69098;
+    private const long LadderIatNextRva = 0x690A0;
+    private const int LadderElementSize = 192;
+    private const int LadderConnListOffset = 0x58;
+    private const int LadderElementTypeOffset = 0x20;
+    private const int LadderStbElementType = 17;
+    private const int LadderInstElementType = 5;
+    private const int LadderCompareContactElementType = 10;
+    private const int LadderTextOffset = 0x4C;
+    private const int LadderStbCodeOffset = 0x1D0;
+    private const int LadderStbWidthFloatOffset = 0x1DC;
+    private const int LadderStbHeightFloatOffset = 0x1E0;
+
+    private sealed class LadderInplaceException : Exception
+    {
+        public string Code { get; }
+        public string? Hint { get; }
+        public LadderInplaceException(string code, string message, string? hint = null) : base(message)
+        {
+            Code = code;
+            Hint = hint;
+        }
+    }
+
+    private sealed class LadderNativeEnv
+    {
+        public long EeBase { get; init; }
+        public string ElementEntityPath { get; init; } = "";
+        public string ElementEntitySha256 { get; init; } = "";
+        public string AutoShopVersion { get; init; } = "";
+        public IntPtr FnHeadPos { get; init; }
+        public IntPtr FnNext { get; init; }
+        public long FnHeadPosRva { get; init; }
+        public long FnNextRva { get; init; }
+    }
+
+    private sealed class LadderElementRef
+    {
+        public IntPtr Ptr { get; init; }
+        public int Conn { get; init; }
+        public int Elem { get; init; }
+        public long VtRva { get; init; }
+        public int Type { get; init; }
+    }
+
+    private sealed class LadderStbSnap
+    {
+        public string Caption { get; set; } = "";
+        public bool Found { get; set; }
+        public int Conn { get; set; }
+        public int Elem { get; set; }
+        public string VtRva { get; set; } = "";
+        public int Type { get; set; }
+        public int PosX { get; set; }
+        public int PosY { get; set; }
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public int WidthFloatBits { get; set; }
+        public int HeightFloatBits { get; set; }
+        public float WidthFloat { get; set; }
+        public float HeightFloat { get; set; }
+        public int CodeLen { get; set; }
+        public string CodeSha256 { get; set; } = "";
+        public string CodeHead { get; set; } = "";
+        public string Signature { get; set; } = "";
+    }
+
+    private sealed class LadderOverlapPair
+    {
+        public string A { get; set; } = "";
+        public string B { get; set; } = "";
+    }
+
+    private sealed class LadderSnapshot
+    {
+        public int ElementCount { get; set; }
+        public int ConnectorCount { get; set; }
+        public string IlLength { get; set; } = "0";
+        public string IlSha256 { get; set; } = "";
+        public Dictionary<string, int> VtCounts { get; set; } = new();
+        public int TwoDBlocks { get; set; }
+        public int CompareContacts { get; set; }
+        public List<LadderStbSnap> Stbs { get; set; } = new();
+        public int OverlapCount { get; set; }
+        public List<LadderOverlapPair> Overlaps { get; set; } = new();
+        public List<object>? Elements { get; set; }
+    }
+
+    private sealed class LadderConvertItem
+    {
+        public int Conn { get; set; }
+        public int Elem { get; set; }
+        public string Kind { get; set; } = ""; // "instructionBlock" | "compareContact"
+        public string OldVtRva { get; set; } = "";
+        public string Text { get; set; } = "";
+        public IntPtr Ptr { get; set; }
+    }
+
+    private sealed class LadderConvertPlan
+    {
+        public List<LadderConvertItem> Items { get; } = new();
+        public int InstructionBlockCount => Items.Count(i => i.Kind == "instructionBlock");
+        public int CompareContactCount => Items.Count(i => i.Kind == "compareContact");
+    }
+
+    private LadderNativeEnv RequireLadderNativeEnv()
+    {
+        ProcessModule? eeMod = null;
+        foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
+        {
+            if (m.ModuleName.Equals("ElementEntity.dll", StringComparison.OrdinalIgnoreCase)) { eeMod = m; break; }
+        }
+        if (eeMod == null)
+            throw new LadderInplaceException("E_NATIVE_MODULE_MISSING", "ElementEntity.dll 未加载到当前 Worker 进程，无法执行原生转换。");
+
+        string sha = Sha256FileHex(eeMod.FileName);
+        string fault = Environment.GetEnvironmentVariable("INOVANCE_MCP_FAULT") ?? "";
+        if (!sha.Equals(VerifiedElementEntitySha256, StringComparison.OrdinalIgnoreCase) || fault == "version_mismatch")
+        {
+            if (fault == "version_mismatch")
+                sha = new string('0', 64) + " (simulated by INOVANCE_MCP_FAULT=version_mismatch)";
+            throw new LadderInplaceException(
+                "E_NATIVE_VERSION_MISMATCH",
+                $"ElementEntity.dll 版本未被验证（sha256={sha}，期望 {VerifiedElementEntitySha256}）。原生 vtable/IAT 偏移仅对该构建验证过，已安全中止且未写入任何文件。",
+                "升级 AutoShop 后需按新 ElementEntity.dll 重新逆向并更新 VerifiedElementEntitySha256 与 vtable/IAT RVA 常量。");
+        }
+
+        long eeBase = eeMod.BaseAddress.ToInt64();
+        IntPtr fnHead = Marshal.ReadIntPtr((IntPtr)(eeBase + LadderIatHeadPosRva));
+        IntPtr fnNext = Marshal.ReadIntPtr((IntPtr)(eeBase + LadderIatNextRva));
+        if (fnHead == IntPtr.Zero || fnNext == IntPtr.Zero || !IsAddressInLoadedModule(fnHead) || !IsAddressInLoadedModule(fnNext))
+        {
+            throw new LadderInplaceException(
+                "E_NATIVE_IAT_MISMATCH",
+                "ElementEntity.dll 的 CList 导入槽（0x69098/0x690A0）为空或未指向已加载模块代码，原生遍历不可用，已安全中止。");
+        }
+
+        return new LadderNativeEnv
+        {
+            EeBase = eeBase,
+            ElementEntityPath = eeMod.FileName,
+            ElementEntitySha256 = sha,
+            AutoShopVersion = AutoShopVersion,
+            FnHeadPos = fnHead,
+            FnNext = fnNext,
+            FnHeadPosRva = LadderIatHeadPosRva,
+            FnNextRva = LadderIatNextRva
+        };
+    }
+
+    private static bool IsAddressInLoadedModule(IntPtr addr)
+    {
+        long a = addr.ToInt64();
+        foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
+        {
+            long b = m.BaseAddress.ToInt64();
+            if (a >= b && a < b + m.ModuleMemorySize) return true;
+        }
+        return false;
+    }
+
+    private static string Sha256Hex(string text)
+    {
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+    }
+
+    private static string Sha256FileHex(string path)
+    {
+        using var fs = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+    }
+
+    private static string NormalizeLineEndings(string s) => (s ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
+
+    // ---------------------------------------------------------------- element traversal
+
+    private List<LadderElementRef> EnumerateLadderElements(IntPtr pLd, LadderNativeEnv env, out int connectorCount)
+    {
+        var fnGetHeadPos = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)env.FnHeadPos;
+        var fnGetNext = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr*, IntPtr>)env.FnNext;
+        var result = new List<LadderElementRef>();
+        IntPtr connList = pLd + LadderConnListOffset;
+        IntPtr connPos = fnGetHeadPos(connList);
+        int connIdx = 0;
+        int connGuard = 0;
+        while (connPos != IntPtr.Zero && connGuard++ < 4000)
+        {
+            IntPtr connSlot = fnGetNext(connList, &connPos);
+            if (connSlot == IntPtr.Zero) break;
+            IntPtr connHandle = Marshal.ReadIntPtr(connSlot);
+            IntPtr conn = connHandle == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(connHandle, 4);
+            if (conn == IntPtr.Zero) continue;
+
+            IntPtr elemList = ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)GetVSlot(conn, 5))(conn);
+            if (elemList != IntPtr.Zero)
+            {
+                IntPtr elemPos = fnGetHeadPos(elemList);
+                int elemIdx = 0;
+                int elemGuard = 0;
+                while (elemPos != IntPtr.Zero && elemGuard++ < 4000)
+                {
+                    IntPtr elemSlot = fnGetNext(elemList, &elemPos);
+                    if (elemSlot == IntPtr.Zero) break;
+                    IntPtr elemHandle = Marshal.ReadIntPtr(elemSlot);
+                    IntPtr elem = elemHandle == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(elemHandle, 4);
+                    if (elem == IntPtr.Zero) continue;
+                    long vtRva = Marshal.ReadIntPtr(elem).ToInt64() - env.EeBase;
+                    int type = Marshal.ReadInt32(elem, LadderElementTypeOffset);
+                    result.Add(new LadderElementRef { Ptr = elem, Conn = connIdx, Elem = elemIdx, VtRva = vtRva, Type = type });
+                    elemIdx++;
+                }
+            }
+            connIdx++;
+        }
+        connectorCount = connIdx;
+        return result;
+    }
+
+    private static string ReadLadderElementText(IntPtr elem)
+    {
+        try
+        {
+            IntPtr tp = Marshal.ReadIntPtr(elem, LadderTextOffset);
+            return tp == IntPtr.Zero ? "" : (Marshal.PtrToStringUni(tp) ?? "");
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string ShortPreview(string code, int max = 60)
+    {
+        string flat = NormalizeLineEndings(code).Replace("\n", "\\n");
+        return flat.Length <= max ? flat : flat.Substring(0, max) + "...";
+    }
+
+    // ---------------------------------------------------------------- snapshot
+
+    private LadderSnapshot BuildLadderSnapshot(IntPtr pLd, LadderNativeEnv env, string il, bool includeElements = false)
+    {
+        var snap = new LadderSnapshot
+        {
+            IlLength = (il ?? "").Length.ToString(CultureInfo.InvariantCulture),
+            IlSha256 = Sha256Hex(il ?? "")
+        };
+        if (includeElements) snap.Elements = new List<object>();
+        List<LadderElementRef> elems = EnumerateLadderElements(pLd, env, out int connCount);
+        snap.ConnectorCount = connCount;
+        snap.ElementCount = elems.Count;
+
+        var fnFindStb = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr>)GetVSlot(pLd, 92);
+        var rects = new List<(int conn, int elem, string label, int x, int y, int w, int h)>();
+
+        foreach (var e in elems)
+        {
+            string vtKey = "0x" + e.VtRva.ToString("X");
+            snap.VtCounts[vtKey] = snap.VtCounts.TryGetValue(vtKey, out int c) ? c + 1 : 1;
+            if (e.VtRva == LadderBlock2dVtableRva) snap.TwoDBlocks++;
+            if (e.VtRva == LadderCompareContactVtableRva) snap.CompareContacts++;
+
+            int f4 = Marshal.ReadInt32(e.Ptr, 0x04);
+            int f8 = Marshal.ReadInt32(e.Ptr, 0x08);
+            int f1c = Marshal.ReadInt16(e.Ptr, 0x1C);
+            int f1e = Marshal.ReadInt16(e.Ptr, 0x1E);
+            string text = ReadLadderElementText(e.Ptr);
+
+            if (includeElements)
+            {
+                snap.Elements!.Add(new
+                {
+                    conn = e.Conn, elem = e.Elem, vtRva = vtKey, type = e.Type,
+                    x = f4, y = f8, width = f1c, height = f1e,
+                    caption = e.Type == LadderStbElementType ? CallCStringGetter(e.Ptr, 70) : "", text
+                });
+            }
+
+            if (e.Type != 0 && e.Type != 255 && f1c > 0 && f1e > 0 && f4 > 0)
+                rects.Add((e.Conn, e.Elem, e.Type == LadderStbElementType ? (CallCStringGetter(e.Ptr, 70)) : text, f4, f8, f1c, f1e));
+
+            if (e.Type == LadderStbElementType)
+            {
+                string caption = CallCStringGetter(e.Ptr, 70);
+                IntPtr pStb = fnFindStb(pLd, MakeByValCStringW(caption));
+                string code = "";
+                bool found = pStb != IntPtr.Zero;
+                if (found)
+                {
+                    try { code = CallCStringGetter(pStb, 71); } catch { code = ""; }
+                }
+                int wBits = Marshal.ReadInt32(e.Ptr, LadderStbWidthFloatOffset);
+                int hBits = Marshal.ReadInt32(e.Ptr, LadderStbHeightFloatOffset);
+                float wf = BitConverter.Int32BitsToSingle(wBits);
+                float hf = BitConverter.Int32BitsToSingle(hBits);
+                string codeSha = Sha256Hex(code);
+                snap.Stbs.Add(new LadderStbSnap
+                {
+                    Caption = caption,
+                    Found = found,
+                    Conn = e.Conn,
+                    Elem = e.Elem,
+                    VtRva = vtKey,
+                    Type = e.Type,
+                    PosX = f4,
+                    PosY = f8,
+                    Width = f1c,
+                    Height = f1e,
+                    WidthFloatBits = wBits,
+                    HeightFloatBits = hBits,
+                    WidthFloat = wf,
+                    HeightFloat = hf,
+                    CodeLen = code.Length,
+                    CodeSha256 = codeSha,
+                    CodeHead = ShortPreview(code),
+                    Signature = string.Join("|", new object[]
+                    {
+                        caption, vtKey, e.Type, f4, f8, f1c, f1e,
+                        wBits.ToString("X8"), hBits.ToString("X8"), code.Length, codeSha
+                    })
+                });
+            }
+        }
+
+        for (int i = 0; i < rects.Count; i++)
+        {
+            for (int j = i + 1; j < rects.Count; j++)
+            {
+                var a = rects[i];
+                var b = rects[j];
+                if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h)
+                {
+                    snap.Overlaps.Add(new LadderOverlapPair
+                    {
+                        A = $"c{a.conn}e{a.elem}:{a.label}",
+                        B = $"c{b.conn}e{b.elem}:{b.label}"
+                    });
+                }
+            }
+        }
+        snap.OverlapCount = snap.Overlaps.Count;
+        return snap;
+    }
+
+    private static object SnapshotToDto(LadderSnapshot s, bool includeElements)
+    {
+        return new
+        {
+            elementCount = s.ElementCount,
+            connectorCount = s.ConnectorCount,
+            ilLength = long.TryParse(s.IlLength, out long ilLen) ? ilLen : 0,
+            ilSha256 = s.IlSha256,
+            vtCounts = s.VtCounts,
+            twoDBlocks = s.TwoDBlocks,
+            compareContacts = s.CompareContacts,
+            stbCount = s.Stbs.Count,
+            stbs = s.Stbs.Select(x => new
+            {
+                caption = x.Caption,
+                found = x.Found,
+                conn = x.Conn,
+                elem = x.Elem,
+                vtRva = x.VtRva,
+                type = x.Type,
+                x = x.PosX,
+                y = x.PosY,
+                width = x.Width,
+                height = x.Height,
+                widthFloat = x.WidthFloat,
+                heightFloat = x.HeightFloat,
+                widthFloatBits = "0x" + x.WidthFloatBits.ToString("X8"),
+                heightFloatBits = "0x" + x.HeightFloatBits.ToString("X8"),
+                codeLen = x.CodeLen,
+                codeSha256 = x.CodeSha256,
+                codeHead = x.CodeHead
+            }).ToList(),
+            rectOverlapPairs = s.OverlapCount,
+            rectOverlapSample = s.Overlaps.Take(10).Select(o => new { a = o.A, b = o.B }).ToList(),
+            rectOverlapNote = "元素矩形相交对（heuristic，仅作转化前后回归对比；健康工程本身也非 0，不作为健康门槛）",
+            elements = s.Elements
+        };
+    }
+
+    // Baseline health focuses on the EXECUTE/STB objects themselves: an empty ST code body or a
+    // reset/degenerate geometry means the POU was already damaged by a previous IL->LD rebuild, and
+    // converting such a baseline would only launder the damage. Raw element-rectangle overlap is NOT
+    // used as a gate: AutoShop's own healthy auto-layout already lets an EXECUTE box rectangle touch
+    // the feeding instruction of its rung and neighbouring columns, so that heuristic is only
+    // reported as a before/after regression indicator.
+    private static List<string> EvaluateBaselineHealth(LadderSnapshot snap)
+    {
+        var reasons = new List<string>();
+        foreach (var s in snap.Stbs)
+        {
+            if (!s.Found) reasons.Add($"STB {s.Caption} 对象未找到");
+            else if (s.CodeLen == 0) reasons.Add($"STB {s.Caption} 代码为空（长度 0）");
+            if (s.Width <= 0 || s.Height <= 0) reasons.Add($"STB {s.Caption} 几何非法（width={s.Width}, height={s.Height}）");
+            if (!(s.WidthFloat > 0f) || float.IsNaN(s.WidthFloat) || !(s.HeightFloat > 0f) || float.IsNaN(s.HeightFloat))
+                reasons.Add($"STB {s.Caption} 显示尺寸浮点非法（{s.WidthFloat}, {s.HeightFloat}）");
+        }
+        return reasons;
+    }
+
+    // ---------------------------------------------------------------- conversion plan / apply
+
+    private LadderConvertPlan BuildConvertPlan(List<LadderElementRef> elems, LadderNativeEnv env)
+    {
+        var plan = new LadderConvertPlan();
+        foreach (var e in elems)
+        {
+            if (e.VtRva != LadderBlock2dVtableRva) continue;
+            string text = ReadLadderElementText(e.Ptr);
+            if (e.Type == LadderCompareContactElementType)
+            {
+                plan.Items.Add(new LadderConvertItem
+                {
+                    Conn = e.Conn, Elem = e.Elem, Kind = "compareContact",
+                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr
+                });
+            }
+            else if (IsInlineConvertibleInstructionBlock(e.Ptr))
+            {
+                plan.Items.Add(new LadderConvertItem
+                {
+                    Conn = e.Conn, Elem = e.Elem, Kind = "instructionBlock",
+                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr
+                });
+            }
+        }
+        return plan;
+    }
+
+    // Applies the native template rewrite. Both templates are resolved and their vtables validated
+    // BEFORE any element memory is modified, so a mismatching build leaves the LD object untouched.
+    private void ApplyConvertPlan(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut)
+    {
+        int instCount = plan.InstructionBlockCount;
+        int cmpCount = plan.CompareContactCount;
+        IntPtr instTemplate = IntPtr.Zero;
+        IntPtr compareTemplate = IntPtr.Zero;
+
+        if (instCount > 0)
+        {
+            instTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, LadderInstElementType, 0);
+            long vt = instTemplate == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(instTemplate).ToInt64() - env.EeBase;
+            if (instTemplate == IntPtr.Zero || vt != LadderInst1dVtableRva)
+            {
+                throw new LadderInplaceException(
+                    "E_NATIVE_TEMPLATE_MISMATCH",
+                    $"一维指令模板类型校验失败（期望 vtable RVA 0x{LadderInst1dVtableRva:X}，实际 0x{vt:X}），已中止且未修改任何元素。");
+            }
+        }
+        if (cmpCount > 0)
+        {
+            compareTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, LadderCompareContactElementType, 0);
+            long vt = compareTemplate == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(compareTemplate).ToInt64() - env.EeBase;
+            if (compareTemplate == IntPtr.Zero || vt != LadderCompareContactVtableRva)
+            {
+                throw new LadderInplaceException(
+                    "E_NATIVE_TEMPLATE_MISMATCH",
+                    $"比较触点模板类型校验失败（期望 vtable RVA 0x{LadderCompareContactVtableRva:X}，实际 0x{vt:X}），已中止且未修改任何元素。");
+            }
+        }
+
+        // +0x04 is the element ID, +0x1C packs position/height, +0x4C the instruction text pointer, etc.
+        int[] preservedOffsets = { 0x04, 0x1C, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, LadderTextOffset };
+
+        void Rewrite(IntPtr block, byte[] templateBytes, bool isCompare)
+        {
+            byte[] blockBytes = new byte[LadderElementSize];
+            Marshal.Copy(block, blockBytes, 0, LadderElementSize);
+            Marshal.Copy(templateBytes, 0, block, LadderElementSize);
+            foreach (int off in preservedOffsets)
+                Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
+            // Preserve the source scalar/topology flags. In multi-contact or branched rungs these are
+            // not always 1/1 or 0; forcing constants breaks following elements and ConvLdToIl.
+            Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
+            Marshal.WriteInt32(block, 0x28, BitConverter.ToInt32(blockBytes, 0x28));
+        }
+
+        if (instCount > 0)
+        {
+            byte[] templateBytes = new byte[LadderElementSize];
+            Marshal.Copy(instTemplate, templateBytes, 0, LadderElementSize);
+            foreach (var item in plan.Items)
+            {
+                if (item.Kind != "instructionBlock") continue;
+                Rewrite(item.Ptr, templateBytes, false);
+                convertedOut.Add(new
+                {
+                    conn = item.Conn, elem = item.Elem, kind = item.Kind,
+                    oldVtRva = item.OldVtRva, newVtRva = "0x" + LadderInst1dVtableRva.ToString("X"),
+                    newType = LadderInstElementType, text = item.Text
+                });
+            }
+        }
+        if (cmpCount > 0)
+        {
+            byte[] templateBytes = new byte[LadderElementSize];
+            Marshal.Copy(compareTemplate, templateBytes, 0, LadderElementSize);
+            foreach (var item in plan.Items)
+            {
+                if (item.Kind != "compareContact") continue;
+                Rewrite(item.Ptr, templateBytes, true);
+                convertedOut.Add(new
+                {
+                    conn = item.Conn, elem = item.Elem, kind = item.Kind,
+                    oldVtRva = item.OldVtRva, newVtRva = "0x" + LadderCompareContactVtableRva.ToString("X"),
+                    newType = LadderCompareContactElementType, text = item.Text
+                });
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- backup / rollback helpers
+
+    private static bool IsFileExclusivelyLocked(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private static string ResolveBackupRoot(string? backupDirArg, string projectName)
+    {
+        if (!string.IsNullOrWhiteSpace(backupDirArg)) return Path.GetFullPath(backupDirArg!);
+        return Path.Combine(Path.GetTempPath(), "InovanceAutoshopMcp", "backups", projectName);
+    }
+
+    private static (string Dir, string BackupFile, string Sha256) CreateTimestampedBackup(
+        string ldPath, string backupRoot, string stamp, string pouName, string autoShopVersion, string eeSha)
+    {
+        string dir = Path.Combine(backupRoot, "inplace_" + stamp);
+        int suffix = 2;
+        while (Directory.Exists(dir))
+            dir = Path.Combine(backupRoot, "inplace_" + stamp + "_" + (suffix++));
+        Directory.CreateDirectory(dir);
+        string backupFile = Path.Combine(dir, Path.GetFileName(ldPath));
+        File.Copy(ldPath, backupFile, overwrite: false);
+        string sha = Sha256FileHex(backupFile);
+        string manifest = JsonSerializer.Serialize(new
+        {
+            action = LadderInplaceAction,
+            timestamp = stamp,
+            pouName,
+            sourceFile = ldPath,
+            backupFile,
+            sha256 = sha,
+            autoShopVersion,
+            elementEntitySha256 = eeSha
+        }, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        File.WriteAllText(Path.Combine(dir, Path.GetFileName(ldPath) + ".manifest.json"), manifest, new UTF8Encoding(false));
+        return (dir, backupFile, sha);
+    }
+
+    private static void AppendAuditLine(string backupRoot, object entry)
+    {
+        try
+        {
+            Directory.CreateDirectory(backupRoot);
+            string line = JsonSerializer.Serialize(entry, new JsonSerializerOptions
+            {
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+            });
+            File.AppendAllText(Path.Combine(backupRoot, "audit.jsonl"), line + Environment.NewLine, new UTF8Encoding(false));
+        }
+        catch { /* audit log failure must never break the conversion result */ }
+    }
+
+
+    // ---------------------------------------------------------------- project write guard
+
+    /// <summary>
+    /// Snapshots every top-level file of the project directory into a temp folder before a native session
+    /// runs, and restores anything that changed afterwards (except explicitly kept outputs). This exists
+    /// because AutoShop's native load/save silently rewrites auxiliary index files (FCInstTbl.fci,
+    /// varid.vid, varsinfo.foid) even for a read-only session.
+    /// </summary>
+    private sealed class ProjectWriteGuard : IDisposable
+    {
+        private const long MaxSnapshotBytes = 64L * 1024 * 1024;
+        private readonly string _dir;
+        private readonly string _backupDir;
+        private readonly Dictionary<string, string> _files = new(StringComparer.OrdinalIgnoreCase);
+
+        private ProjectWriteGuard(string dir)
+        {
+            _dir = dir;
+            _backupDir = Path.Combine(Path.GetTempPath(), "InovanceProjectGuard_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_backupDir);
+        }
+
+        public static ProjectWriteGuard Capture(string projectDir)
+        {
+            var g = new ProjectWriteGuard(Path.GetFullPath(projectDir));
+            if (!Directory.Exists(g._dir)) return g;
+            foreach (string f in Directory.GetFiles(g._dir, "*", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    if (new FileInfo(f).Length > MaxSnapshotBytes) continue;
+                    string copy = Path.Combine(g._backupDir, Path.GetFileName(f));
+                    File.Copy(f, copy, overwrite: true);
+                    g._files[Path.GetFileName(f)] = copy;
+                }
+                catch { /* unreadable/locked file: skip snapshot rather than fail the run */ }
+            }
+            return g;
+        }
+
+        /// <summary>Restore changed snapshot files, skipping full paths in keepFullPaths.</summary>
+        public List<string> Restore(IEnumerable<string> keepFullPaths)
+        {
+            var keep = new HashSet<string>(keepFullPaths, StringComparer.OrdinalIgnoreCase);
+            var restored = new List<string>();
+            foreach (var kv in _files)
+            {
+                string cur = Path.Combine(_dir, kv.Key);
+                if (keep.Contains(cur)) continue;
+                try
+                {
+                    if (!File.Exists(cur) || !Sha256FileHex(cur).Equals(Sha256FileHex(kv.Value), StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.Copy(kv.Value, cur, overwrite: true);
+                        restored.Add(kv.Key);
+                    }
+                }
+                catch { /* best effort */ }
+            }
+            return restored;
+        }
+
+        /// <summary>dryRun mode: restore every changed file and delete top-level files that did not exist before.</summary>
+        public List<string> RestoreExact()
+        {
+            var restored = Restore(Array.Empty<string>());
+            foreach (string f in Directory.GetFiles(_dir, "*", SearchOption.TopDirectoryOnly))
+            {
+                if (_files.ContainsKey(Path.GetFileName(f))) continue;
+                try { File.Delete(f); restored.Add("removed:" + Path.GetFileName(f)); } catch { }
+            }
+            return restored;
+        }
+
+        public void Dispose()
+        {
+            try { if (Directory.Exists(_backupDir)) Directory.Delete(_backupDir, recursive: true); } catch { }
+        }
+    }
+
+    // ---------------------------------------------------------------- handler
+
+    private object HandleConvertLadderInplace(JsonElement args)
+    {
+        string projectPath = RequireStr(args, "projectPath");
+        bool dryRun = GetBool(args, "dryRun", false);
+        bool allowUnhealthyBaseline = GetBool(args, "allowUnhealthyBaseline", false);
+        bool includeElements = GetBool(args, "includeElements", false);
+        string? backupDirArg = GetStr(args, "backupDir");
+        bool? packOverride = GetNullableBool(args, "packHcpp");
+
+        var pouNames = new List<string>();
+        string? single = GetStr(args, "pouName");
+        if (!string.IsNullOrWhiteSpace(single)) pouNames.Add(single!.Trim());
+        if (args.TryGetProperty("pouNames", out JsonElement pn) && pn.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement p in pn.EnumerateArray())
+            {
+                string? n = p.GetString();
+                if (!string.IsNullOrWhiteSpace(n) && !pouNames.Contains(n!.Trim(), StringComparer.OrdinalIgnoreCase))
+                    pouNames.Add(n!.Trim());
+            }
+        }
+        if (pouNames.Count == 0)
+            throw new LadderInplaceException("E_ARGS", "必须提供 pouName 或非空的 pouNames 数组。", "示例：{\"projectPath\":\"...\",\"pouName\":\"SBR_060_自动D\",\"dryRun\":true}");
+
+        LadderNativeEnv env;
+        try
+        {
+            env = RequireLadderNativeEnv();
+        }
+        catch (LadderInplaceException ex)
+        {
+            return new
+            {
+                ok = false, action = LadderInplaceAction, errorCode = ex.Code, error = ex.Message, hint = ex.Hint
+            };
+        }
+
+        ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: packOverride);
+        XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
+        bool isH530 = HcpProjectXml.IsH530Document(doc);
+        string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+        string backupRoot = ResolveBackupRoot(backupDirArg, ws.ProjectName);
+
+        var results = new List<object>();
+        // Native project load/save rewrites auxiliary index files (FCInstTbl.fci, varid.vid, varsinfo.foid)
+        // as a side effect. Snapshot the top-level project files so we can keep the promise: dryRun leaves
+        // the project directory byte-identical, and a real run only changes the .LD files it converted.
+        using var guard = ProjectWriteGuard.Capture(ws.ProjectDir);
+        var session = OpenProjectSession(ws, doc, isH530);
+        try
+        {
+            foreach (string pouName in pouNames)
+            {
+                results.Add(ProcessInplacePou(ws, doc, isH530, session, env, pouName, dryRun,
+                    allowUnhealthyBaseline, includeElements, backupRoot, stamp));
+            }
+        }
+        finally
+        {
+            session.Dispose();
+            try
+            {
+                if (dryRun)
+                {
+                    guard.RestoreExact();
+                }
+                else
+                {
+                    var keep = new List<string>();
+                    foreach (var r in results)
+                    {
+                        var rt = r.GetType();
+                        bool rok = (bool)(rt.GetProperty("ok")?.GetValue(r) ?? false);
+                        string st = (string)(rt.GetProperty("status")?.GetValue(r) ?? "");
+                        string? lp = (string?)rt.GetProperty("ldPath")?.GetValue(r);
+                        if (rok && st == "converted" && !string.IsNullOrEmpty(lp)) keep.Add(lp!);
+                    }
+                    guard.Restore(keep);
+                }
+            }
+            catch { /* guard restore must never mask the conversion result */ }
+        }
+
+        // aggregate
+        int okCount = 0, convertedCount = 0, noopCount = 0, failedCount = 0, rolledBackCount = 0, wouldConvertCount = 0;
+        string? firstErrorCode = null;
+        var errors = new List<string>();
+        foreach (var r in results)
+        {
+            var t = r.GetType();
+            bool ok = (bool)(t.GetProperty("ok")?.GetValue(r) ?? false);
+            string status = (string)(t.GetProperty("status")?.GetValue(r) ?? "");
+            bool rolledBack = (bool)(t.GetProperty("rolledBack")?.GetValue(r) ?? false);
+            if (ok) okCount++; else
+            {
+                failedCount++;
+                if (firstErrorCode == null) firstErrorCode = (string?)t.GetProperty("errorCode")?.GetValue(r);
+                string? msg = (string?)t.GetProperty("error")?.GetValue(r);
+                if (!string.IsNullOrEmpty(msg)) errors.Add($"{pouNameFromResult(t, r)}: {msg}");
+            }
+            if (rolledBack) rolledBackCount++;
+            if (status == "converted") convertedCount++;
+            else if (status == "noop") noopCount++;
+            else if (status == "would_convert") wouldConvertCount++;
+        }
+
+        object? packed = null;
+        if (!dryRun && convertedCount > 0)
+        {
+            HcppPackSummary? summary = ws.CommitIfNeeded();
+            if (summary != null)
+                packed = new { path = summary.HcppPath, sizeBytes = summary.FileSize, entryCount = summary.EntryCount, crc32 = "0x" + summary.Crc32.ToString("X8") };
+        }
+
+        // dryRun is strictly read-only: no backup directory, no audit file, no file writes at all.
+        if (!dryRun) AppendAuditLine(backupRoot, new
+        {
+            ts = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+            action = LadderInplaceAction, dryRun, projectPath, hcpPath = ws.HcpPath, pouNames,
+            summary = new { total = pouNames.Count, ok = okCount, converted = convertedCount, noop = noopCount, wouldConvert = wouldConvertCount, failed = failedCount, rolledBack = rolledBackCount },
+            errorCode = firstErrorCode
+        });
+
+        bool allOk = failedCount == 0;
+        return new
+        {
+            ok = allOk,
+            action = LadderInplaceAction,
+            dryRun,
+            projectPath,
+            hcpPath = ws.HcpPath,
+            hcppPath = packed,
+            environment = new
+            {
+                autoShopVersion = env.AutoShopVersion,
+                elementEntityPath = env.ElementEntityPath,
+                elementEntitySha256 = env.ElementEntitySha256,
+                elementEntityMatchesVerified = true,
+                clistIatRvas = new[] { "0x" + env.FnHeadPosRva.ToString("X"), "0x" + env.FnNextRva.ToString("X") },
+                verifiedVtableRvas = new Dictionary<string, string>
+                {
+                    ["2dBlock"] = "0x" + LadderBlock2dVtableRva.ToString("X"),
+                    ["1dInstruction"] = "0x" + LadderInst1dVtableRva.ToString("X"),
+                    ["compareContact"] = "0x" + LadderCompareContactVtableRva.ToString("X")
+                }
+            },
+            summary = new
+            {
+                total = pouNames.Count, ok = okCount, converted = convertedCount, noop = noopCount,
+                wouldConvert = wouldConvertCount, failed = failedCount, rolledBack = rolledBackCount
+            },
+            results,
+            errorCode = allOk ? null : firstErrorCode,
+            error = allOk ? null : string.Join("; ", errors),
+            hint = allOk ? null : LadderHintFor(firstErrorCode)
+        };
+    }
+
+    private static string pouNameFromResult(Type t, object r)
+    {
+        return (string)(t.GetProperty("pouName")?.GetValue(r) ?? "?");
+    }
+
+    private static string? LadderHintFor(string? code) => code switch
+    {
+        "E_BASELINE_UNHEALTHY" => "输入工程该 POU 的 EXECUTE/STB 已不健康（代码为空/几何被重置），拒绝在损坏基线上转换。请先换用健康备份；确认坚持转换可传 allowUnhealthyBaseline=true（不推荐）。",
+        "E_VERIFY_FAILED" => "保存后回读校验失败，已自动用备份回滚原文件；请把本次返回的 verification 明细与备份目录一并保留用于分析。",
+        "E_NATIVE_VERSION_MISMATCH" => "当前 AutoShop/ElementEntity.dll 版本未被验证，禁写。",
+        _ => null
+    };
+
+    private object ProcessInplacePou(
+        ProjectWorkspaceContext ws, XDocument doc, bool isH530, NativeProjectSession session,
+        LadderNativeEnv env, string pouName, bool dryRun, bool allowUnhealthyBaseline,
+        bool includeElements, string backupRoot, string stamp)
+    {
+        object Fail(string code, string message, object? baseline = null, object? plan = null, object? verification = null,
+            object? before = null, object? after = null, bool rolledBack = false, object? backup = null, string? hint = null)
+        {
+            return new
+            {
+                ok = false, pouName, status = "failed", dryRun, errorCode = code, error = message,
+                hint = hint ?? LadderHintFor(code),
+                baseline, plan, verification, before, after, rolledBack, backup
+            };
+        }
+
+        var rec = HcpProjectXml.GetFileRecords(doc).FirstOrDefault(r =>
+            string.Equals(r.Caption, pouName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(r.FileName, pouName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(Path.GetFileNameWithoutExtension(r.FileName), pouName, StringComparison.OrdinalIgnoreCase));
+        if (rec == null)
+            return Fail("E_POU_NOT_FOUND", $"POU '{pouName}' 不存在于工程 '{ws.HcpPath}' 中。");
+        if (!rec.FileName.EndsWith(".LD", StringComparison.OrdinalIgnoreCase))
+            return Fail("E_NOT_LADDER", $"POU '{rec.FileName}' 不是梯形图 (.LD) 文件，in-place 转换只适用于 .LD。");
+
+        string fullPath = Path.Combine(ws.ProjectDir, rec.FileName);
+        if (!File.Exists(fullPath))
+            return Fail("E_FILE_NOT_FOUND", $"LD 文件不存在：{fullPath}");
+
+        if (IsFileExclusivelyLocked(fullPath))
+            return Fail("E_FILE_LOCKED", $"LD 文件当前被其他进程独占占用（可能正被 AutoShop GUI 打开）：{fullPath}",
+                hint: "请先关闭占用该工程的 AutoShop 窗口并稍候重试。");
+
+        string beforeFileSha;
+        string beforeIl;
+        LadderSnapshot beforeSnap;
+        LadderConvertPlan plan;
+        try
+        {
+            beforeFileSha = Sha256FileHex(fullPath);
+            beforeIl = DecompileLdToIl(session, fullPath);
+            if (string.IsNullOrEmpty(beforeIl))
+                return Fail("E_IL_READ_FAILED", $"无法从 '{rec.FileName}' 反编译出现有 IL，已中止（不写任何文件）。");
+
+            IntPtr pLd = CreateLDData();
+            if (!BaseDataOpen(pLd, fullPath))
+                return Fail("E_OPEN_FAILED", $"BaseDataOpen 打开失败：{fullPath}");
+            beforeSnap = BuildLadderSnapshot(pLd, env, beforeIl, includeElements);
+            List<LadderElementRef> elems = EnumerateLadderElements(pLd, env, out _);
+            plan = BuildConvertPlan(elems, env);
+        }
+        catch (LadderInplaceException ex)
+        {
+            return Fail(ex.Code, ex.Message, hint: ex.Hint);
+        }
+
+        var healthReasons = EvaluateBaselineHealth(beforeSnap);
+        bool baselineHealthy = healthReasons.Count == 0;
+        object baselineDto = new
+        {
+            healthy = baselineHealthy,
+            reasons = healthReasons,
+            elementCount = beforeSnap.ElementCount,
+            connectorCount = beforeSnap.ConnectorCount,
+            stbCount = beforeSnap.Stbs.Count,
+            emptyStbCaptions = beforeSnap.Stbs.Where(s => s.Found && s.CodeLen == 0).Select(s => s.Caption).ToList(),
+            missingStbCaptions = beforeSnap.Stbs.Where(s => !s.Found).Select(s => s.Caption).ToList(),
+            twoDBlocks = beforeSnap.TwoDBlocks,
+            compareContacts = beforeSnap.CompareContacts,
+            vtCounts = beforeSnap.VtCounts
+        };
+        object planDto = new
+        {
+            convertibleTotal = plan.Items.Count,
+            instructionBlocks = plan.InstructionBlockCount,
+            compareContacts = plan.CompareContactCount,
+            items = plan.Items.Select(i => new { conn = i.Conn, elem = i.Elem, kind = i.Kind, oldVtRva = i.OldVtRva, text = i.Text }).ToList()
+        };
+        object beforeDto = SnapshotToDto(beforeSnap, includeElements);
+
+        if (!baselineHealthy && !allowUnhealthyBaseline)
+        {
+            return Fail("E_BASELINE_UNHEALTHY",
+                $"基线不健康，拒绝转换：{string.Join("；", healthReasons)}。未写入任何文件。",
+                baseline: baselineDto, plan: planDto, before: beforeDto);
+        }
+
+        if (plan.Items.Count == 0)
+        {
+            return new
+            {
+                ok = true, pouName = rec.Caption, fileName = rec.FileName, ldPath = fullPath, status = "noop", dryRun,
+                baseline = baselineDto, plan = planDto, before = beforeDto,
+                changed = false, saved = false, reopened = false, rolledBack = false
+            };
+        }
+
+        if (dryRun)
+        {
+            return new
+            {
+                ok = true, pouName = rec.Caption, fileName = rec.FileName, ldPath = fullPath, status = "would_convert", dryRun,
+                baseline = baselineDto, plan = planDto, before = beforeDto,
+                changed = false, saved = false, reopened = false, rolledBack = false
+            };
+        }
+
+        // ---- backup before any write
+        string backupDir, backupFile, backupSha;
+        try
+        {
+            (backupDir, backupFile, backupSha) = CreateTimestampedBackup(fullPath, backupRoot, stamp, rec.Caption, env.AutoShopVersion, env.ElementEntitySha256);
+            if (!backupSha.Equals(beforeFileSha, StringComparison.OrdinalIgnoreCase))
+                return Fail("E_BACKUP_FAILED", "备份文件哈希与原始文件不一致，已中止，未写入工程文件。");
+        }
+        catch (Exception ex)
+        {
+            return Fail("E_BACKUP_FAILED", $"创建时间戳备份失败，未写入工程文件：{ex.Message}");
+        }
+        object backupDto = new { dir = backupDir, file = backupFile, sha256 = backupSha };
+
+        // ---- apply native in-place conversion on the already opened LD object
+        IntPtr pMut = CreateLDData();
+        if (!BaseDataOpen(pMut, fullPath))
+            return Fail("E_OPEN_FAILED", $"BaseDataOpen 打开失败：{fullPath}", baseline: baselineDto, plan: planDto, before: beforeDto, backup: backupDto);
+
+        List<LadderElementRef> mutElems = EnumerateLadderElements(pMut, env, out _);
+        LadderConvertPlan mutPlan = BuildConvertPlan(mutElems, env);
+        var convertedDetails = new List<object>();
+        try
+        {
+            ApplyConvertPlan(pMut, env, mutPlan, convertedDetails);
+        }
+        catch (LadderInplaceException ex)
+        {
+            return Fail(ex.Code, ex.Message, baseline: baselineDto, plan: planDto, before: beforeDto, backup: backupDto, hint: ex.Hint);
+        }
+
+        bool saved = BaseDataSave(pMut, fullPath);
+        if (!saved)
+        {
+            bool restored = TryRollback(fullPath, backupFile, backupDir, beforeFileSha, out string rbDetail);
+            return Fail("E_SAVE_FAILED", $"BaseDataSave 保存失败：{fullPath}；回滚{(restored ? "成功" : "失败：" + rbDetail)}",
+                baseline: baselineDto, plan: planDto, before: beforeDto, backup: backupDto, rolledBack: restored);
+        }
+
+        // ---- reopen + verify
+        LadderSnapshot afterSnap;
+        string afterIl;
+        try
+        {
+            afterIl = DecompileLdToIl(session, fullPath);
+            IntPtr pAfter = CreateLDData();
+            if (!BaseDataOpen(pAfter, fullPath) || string.IsNullOrEmpty(afterIl))
+            {
+                bool restored = TryRollback(fullPath, backupFile, backupDir, beforeFileSha, out string rbDetail);
+                return Fail("E_REOPEN_FAILED", $"保存后重开/反编译失败：{fullPath}；回滚{(restored ? "成功" : "失败：" + rbDetail)}",
+                    baseline: baselineDto, plan: planDto, before: beforeDto, backup: backupDto, rolledBack: restored);
+            }
+            afterSnap = BuildLadderSnapshot(pAfter, env, afterIl, includeElements);
+        }
+        catch (Exception ex)
+        {
+            bool restored = TryRollback(fullPath, backupFile, backupDir, beforeFileSha, out string rbDetail);
+            return Fail("E_REOPEN_FAILED", $"保存后重开校验异常：{ex.Message}；回滚{(restored ? "成功" : "失败：" + rbDetail)}",
+                baseline: baselineDto, plan: planDto, before: beforeDto, backup: backupDto, rolledBack: restored);
+        }
+
+        // ---- verification matrix
+        var checks = new List<(string name, bool pass, string detail)>();
+        string normBefore = NormalizeLineEndings(beforeIl);
+        string normAfter = NormalizeLineEndings(afterIl);
+        checks.Add(("ilEqual", normBefore == normAfter, $"len {normBefore.Length} -> {normAfter.Length}"));
+        checks.Add(("connectorCountEqual", beforeSnap.ConnectorCount == afterSnap.ConnectorCount, $"{beforeSnap.ConnectorCount} -> {afterSnap.ConnectorCount}"));
+        checks.Add(("elementCountEqual", beforeSnap.ElementCount == afterSnap.ElementCount, $"{beforeSnap.ElementCount} -> {afterSnap.ElementCount}"));
+
+        // STB signature equality (caption, vtable/type, x/y/width/height, display floats, code sha256)
+        bool stbsEqual = beforeSnap.Stbs.Count == afterSnap.Stbs.Count;
+        var stbDiff = new List<string>();
+        if (stbsEqual)
+        {
+            for (int i = 0; i < beforeSnap.Stbs.Count; i++)
+            {
+                var b = beforeSnap.Stbs[i];
+                var a = afterSnap.Stbs.FirstOrDefault(x => x.Caption == b.Caption);
+                if (a == null) { stbsEqual = false; stbDiff.Add($"{b.Caption}: missing after"); continue; }
+                if (b.Signature != a.Signature) { stbsEqual = false; stbDiff.Add($"{b.Caption}: before[{b.Signature}] != after[{a.Signature}]"); }
+            }
+        }
+        else
+        {
+            stbDiff.Add($"stb count {beforeSnap.Stbs.Count} -> {afterSnap.Stbs.Count}");
+        }
+        checks.Add(("stbsEqual", stbsEqual, stbDiff.Count == 0 ? $"{beforeSnap.Stbs.Count} STB identical" : string.Join("; ", stbDiff)));
+
+        bool stbsNonEmptyAfter = afterSnap.Stbs.All(s => s.Found && s.CodeLen > 0) || afterSnap.Stbs.Count == 0;
+        checks.Add(("stbsNonEmpty", stbsNonEmptyAfter, $"{afterSnap.Stbs.Count(s => s.CodeLen == 0)} empty"));
+        checks.Add(("twoDResidualZero", afterSnap.TwoDBlocks == 0, $"{beforeSnap.TwoDBlocks} -> {afterSnap.TwoDBlocks}"));
+        bool noOverlapRegression = afterSnap.OverlapCount <= beforeSnap.OverlapCount;
+        checks.Add(("rectOverlapNotWorse", noOverlapRegression, $"{beforeSnap.OverlapCount} -> {afterSnap.OverlapCount}"));
+
+        // expected converted counts: each planned item must now live in its target template
+        int expectInstAfter = beforeSnap.VtCounts.TryGetValue("0x" + LadderInst1dVtableRva.ToString("X"), out int instBefore) ? instBefore + plan.InstructionBlockCount : plan.InstructionBlockCount;
+        int expectCmpAfter = beforeSnap.VtCounts.TryGetValue("0x" + LadderCompareContactVtableRva.ToString("X"), out int cmpBefore) ? cmpBefore + plan.CompareContactCount : plan.CompareContactCount;
+        int actualInstAfter = afterSnap.VtCounts.TryGetValue("0x" + LadderInst1dVtableRva.ToString("X"), out int ia) ? ia : 0;
+        int actualCmpAfter = afterSnap.VtCounts.TryGetValue("0x" + LadderCompareContactVtableRva.ToString("X"), out int ca) ? ca : 0;
+        checks.Add(("instructionTemplateCount", actualInstAfter == expectInstAfter, $"{actualInstAfter} (expected {expectInstAfter})"));
+        checks.Add(("compareTemplateCount", actualCmpAfter == expectCmpAfter, $"{actualCmpAfter} (expected {expectCmpAfter})"));
+
+        bool verifyOk = checks.All(c => c.pass);
+        // Test-only fault injection: proves the post-save verification rollback path end to end.
+        if (Environment.GetEnvironmentVariable("INOVANCE_MCP_FAULT") == "verify_fail")
+        {
+            checks.Add(("faultInjectedVerifyFail", false, "INOVANCE_MCP_FAULT=verify_fail"));
+            verifyOk = false;
+        }
+        string afterFileSha = Sha256FileHex(fullPath);
+        object verificationDto = new
+        {
+            passed = verifyOk,
+            ilEqual = checks[0].pass,
+            stbsEqual,
+            stbsNonEmptyAfter,
+            twoDResidualAfter = afterSnap.TwoDBlocks,
+            compareContactCountAfter = actualCmpAfter,
+            instructionCountAfter = actualInstAfter,
+            rectOverlapPairsBefore = beforeSnap.OverlapCount,
+            rectOverlapPairsAfter = afterSnap.OverlapCount,
+            checks = checks.Select(c => new { name = c.name, pass = c.pass, detail = c.detail }).ToList()
+        };
+        object afterDto = SnapshotToDto(afterSnap, includeElements);
+
+        if (!verifyOk)
+        {
+            bool restored = TryRollback(fullPath, backupFile, backupDir, beforeFileSha, out string rbDetail);
+            return Fail("E_VERIFY_FAILED",
+                $"保存后回读校验未通过（{string.Join(", ", checks.Where(c => !c.pass).Select(c => c.name))}）；已回滚备份文件：{rbDetail}",
+                baseline: baselineDto, plan: planDto, before: beforeDto, after: afterDto,
+                verification: verificationDto, rolledBack: restored, backup: backupDto);
+        }
+
+        return new
+        {
+            ok = true,
+            pouName = rec.Caption,
+            fileName = rec.FileName,
+            ldPath = fullPath,
+            status = "converted",
+            dryRun = false,
+            baseline = baselineDto,
+            plan = planDto,
+            applied = new
+            {
+                instructionBlocks = plan.InstructionBlockCount,
+                compareContacts = plan.CompareContactCount,
+                elements = convertedDetails
+            },
+            before = beforeDto,
+            after = afterDto,
+            verification = verificationDto,
+            changed = !afterFileSha.Equals(beforeFileSha, StringComparison.OrdinalIgnoreCase),
+            fileSha256Before = beforeFileSha,
+            fileSha256After = afterFileSha,
+            saved = true,
+            reopened = true,
+            rolledBack = false,
+            backup = backupDto
+        };
+    }
+
+    private static bool TryRollback(string ldPath, string backupFile, string backupDir, string expectedBeforeSha, out string detail)
+    {
+        try
+        {
+            // keep the failed output for diagnosis, then restore the byte-identical backup
+            try
+            {
+                string failedDir = Path.Combine(backupDir, "failed_attempt");
+                Directory.CreateDirectory(failedDir);
+                File.Copy(ldPath, Path.Combine(failedDir, Path.GetFileName(ldPath)), overwrite: true);
+            }
+            catch { }
+            File.Copy(backupFile, ldPath, overwrite: true);
+            string restoredSha = Sha256FileHex(ldPath);
+            bool ok = restoredSha.Equals(expectedBeforeSha, StringComparison.OrdinalIgnoreCase);
+            detail = ok ? $"restored {ldPath} sha256={restoredSha}" : $"hash mismatch after restore: {restoredSha}";
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            detail = ex.Message;
+            return false;
+        }
+    }
+}
