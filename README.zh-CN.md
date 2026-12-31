@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#双架构全系列-plc-覆盖50-机型)
 [![Architecture](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#架构设计)
-[![MCP Tools](https://img.shields.io/badge/MCP-23%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-工具全览22-个工具)
+[![MCP Tools](https://img.shields.io/badge/MCP-29%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-工具全览29-个工具)
 
 </div>
 
@@ -19,7 +19,7 @@
 ## 🎯 为什么选择 `inovance-autoshop-mcp`？
 
 - **100% 零窗口、零弹窗无头运行**：严格采用 **BYOI（自带本机安装）** 合法开源架构，仓库**零捆绑任何厂商闭源二进制文件**。运行时由轻量 `.NET 8 x86` 无头工作进程动态加载你本机正版 AutoShop 编译引擎（`InterfaceMgr.dll`、`STCompiler.dll`、`H530Converter.dll`、`Converter.dll` 与 LLVM `StLang.exe`/`ld.lld.exe`），全程无界面闪烁、无低版本备份弹窗阻塞。
-- **23 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程。
+- **29 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程；并可用只读工具做差异对比、交付验证与静态审查。
 - **完整 H530 运动控制与硬件组态**：
   - 支持脉冲轴 / 虚拟轴 / EtherCAT 伺服轴（`EtherCat.dat` + `MaxMCID`）与实时 `AxisMgrCallBack`，`MC_Power`、`MC_Home`、`MC_MoveAbsolute`、`MC_MoveRelative`、`MC_MoveVelocity`、`MC_Stop`、`MC_Reset` 原生 **0 错误编译**；
   - 支持以太网 IP/子网/网关/Modbus-TCP、COM0/COM1 RS485 Modbus-RTU 及 `GL20-*` 本地扩展模块（自动八进制 `X`/`Y` 编址）。
@@ -48,7 +48,7 @@
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - 无头 MFC90U CWinApp 宿主            |
-|  - 23 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
+|  - 29 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + 终端 CLI           |                              |  - H530 & H123U 原厂编译器 + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -96,7 +96,7 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 
 ---
 
-## 🔧 MCP 工具全览（23 个工具）
+## 🔧 MCP 工具全览（29 个工具）
 
 - **环境与指令反查**：`autoshop_doctor`、`autoshop_list_models`、`autoshop_search_instructions`
 - **工程与归档**：`autoshop_create_project`、`autoshop_inspect_project`、`autoshop_unpack_hcpp`、`autoshop_pack_hcpp`、`autoshop_import_library`
@@ -105,6 +105,11 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 - **POU 读写与管理**：`autoshop_write_ladder_il`、`autoshop_upsert_st_pou`、`autoshop_read_pou`、`autoshop_rename_pou`、`autoshop_delete_pou`
 - **真编译与 HMI 点表**：`autoshop_compile_project`、`autoshop_build_project`、`autoshop_export_hmi_tags`、`autoshop_export_hmi_variables`
   - `autoshop_export_hmi_variables`：无头、只读导出 AutoShop 原生“导出为HMI变量”/EasyMonitor CSV（GBK 无 BOM、CRLF、13 列 + 原生头部），按 `folder.txt` 解析目标 `folderName`（或显式 `tables`）并仅导出该文件夹表中全部叶子变量；数组/结构体逐元素/成员展开，地址保持原生 `UB`/`UW` 十六进制位地址与原生注释；`addressSync` = `auto`（默认，按内容指纹判断，指纹未变且上次编译成功时跳过编译，缓存在 `%LOCALAPPDATA%\InovanceAutoshopMcp\hmi-addr-cache`）/`always`/`never`；编译失败返回 `COMPILE_FAILED` 不导出；地址不可信时返回 `ADDR_UNALLOCATED`（变量不在 `VarNameAndAddr.csv`）或 `ADDR_CONFLICT`（位地址重叠）并拒绝导出。同目录临时文件原子替换，目标已存在且 `overwrite=false` 返回 `OUTPUT_EXISTS`；`warnings` 始终包含一条 `FIXED_DEFAULTS:` 说明导出器固定常量（GUID 每次随机、变量组Id=1、采集周期=100ms、采集模式=1）。
+- **只读验证（v1.3.0 新增）**：
+  - `autoshop_diff_project`：只读对比工程与基线（目录 / `.hcp` / `.hcpp`），同时输出原始文件层（全部文件的大小 / SHA-256 / mtime，含新增/删除/修改）与语义层（POU、变量、结构体、枚举、硬件、运动轴、文件夹映射）；可选 JSON/HTML 报告，报告路径不得位于源工程或基线内（`OUTPUT_EXISTS` / `OUTPUT_INSIDE_SOURCE`）。
+  - `autoshop_verify_project`：只读交付验证。在隔离临时副本上分别做回读（模型/文件/POU/变量/结构体/枚举/轴/文件夹）与独立原生编译，并在前后对源目录做指纹校验；必需检查失败或被跳过时绝不通过（`VERIFICATION_FAILED` / `VERIFICATION_INCOMPLETE`）；可选基线差异与 JSON/HTML 报告。
+  - `autoshop_review_project`：只读静态审查，13 类可定位规则（多写、未定义变量/FB/成员、调用参数、轴不匹配/越界、地址重复/重叠、文件夹映射、HMI 表命名、结构体展开重复/冲突）；仅给出建议，不自动修复、不修改工程。
+  - 三个工具统一返回 `{ ok, code, projectPath, warnings, summary, evidence, reportPath }`，`evidence.toolVersion = "1.3.0"`；原生会话只在本机 `%TEMP%` 私有副本上运行并在结束时清理，源目录（大小、SHA-256、mtime）前后指纹一致，若运行期间被改动则返回 `SOURCE_MODIFIED`。静态审查/差异对比不能替代原生编译与现场验证。
 
 完整参数文档、MCP Resources 与 Prompts 说明见 [英文原版 README](./README.md)。
 
