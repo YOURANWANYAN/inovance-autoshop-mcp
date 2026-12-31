@@ -168,13 +168,14 @@ public class HmiVariableExportUnitTests
         }
     }
 
-    [Fact]
+    [SkippableFact]
     public void CsvText_WhenComparedWithOptionalOldNativeSample_HasSameStructuralSignature()
     {
         string? oldPath = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_OLD_SAMPLE");
         string? newPath = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_NEW_EXPORT");
         if (string.IsNullOrWhiteSpace(oldPath) || string.IsNullOrWhiteSpace(newPath) ||
-            !File.Exists(oldPath) || !File.Exists(newPath)) return;
+            !File.Exists(oldPath) || !File.Exists(newPath))
+            Skip.If(true, "Set AUTOSHOP_HMI_OLD_SAMPLE and AUTOSHOP_HMI_NEW_EXPORT to exported CSV files to run this comparison.");
 
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         Encoding gbk = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
@@ -215,6 +216,34 @@ public class HmiVariableExportUnitTests
                 Assert.Matches(@"^(Bool|Int16|UInt16|Int32|UInt32|Float|Double|String|WString|DateTime)$", cols[2]);
             }
         }
+    }
+
+    [Fact]
+    public void EscapeCsvQuoted_FoldsCrLfAndDoublesQuotes_SoRecordLayoutStaysOneRowPerElement()
+    {
+        Assert.Equal("a b", HmiVariableExportRules.EscapeCsvQuoted("a\r\nb"));
+        Assert.Equal("a b", HmiVariableExportRules.EscapeCsvQuoted("a\nb"));
+        Assert.Equal("a b", HmiVariableExportRules.EscapeCsvQuoted("a\rb"));
+        Assert.Equal("say \"\"hi\"\"", HmiVariableExportRules.EscapeCsvQuoted("say \"hi\""));
+        Assert.Equal("", HmiVariableExportRules.EscapeCsvQuoted(null));
+    }
+
+    [Fact]
+    public void BuildCsvText_WithCommentContainingCrLf_DoesNotAddLinesOrColumns()
+    {
+        var rows = new[]
+        {
+            new HmiCsvRow("V[0]", "Int16", "2", "UW 0000010", "line1\r\nline2"),
+            new HmiCsvRow("V[1]", "Int16", "2", "UW 0000020", "ok")
+        };
+        string csv = HmiVariableExportRules.BuildCsvText(rows, new DateTime(2026, 1, 2, 3, 4, 5), Guid.Parse("11111111-2222-3333-4444-555555555555"));
+        Assert.DoesNotContain("\n", csv.Replace("\r\n", ""));
+        string[] lines = csv.Split("\r\n");
+        Assert.Equal(18 + 2 + 1, lines.Length); // header block + 2 rows + trailing empty after final CRLF
+        Assert.Contains("line1 line2", lines[18]);
+        List<string> cols = ParseCsvLine(lines[18]);
+        Assert.Equal(13, cols.Count);
+        Assert.Equal("line1 line2", cols[11]);
     }
 
     internal static List<string> ParseCsvLine(string line)
@@ -306,13 +335,13 @@ public class HmiVariableExportLiveTests
         }
     }
 
-    [Fact]
+    [SkippableFact]
     public void ExportHmiVariables_OptionalLiveProject_IsScopedFormattedReadOnlyAndRegressesOldTool()
     {
         string? projectPath = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_E2E_PROJECT");
         string? folderName = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_E2E_FOLDER");
         if (string.IsNullOrWhiteSpace(projectPath) || string.IsNullOrWhiteSpace(folderName) || !File.Exists(projectPath) && !Directory.Exists(projectPath))
-            return; // optional local verification, skipped in environments without AutoShop project
+            Skip.If(true, "Set AUTOSHOP_HMI_E2E_PROJECT and AUTOSHOP_HMI_E2E_FOLDER to a local AutoShop H530 project to run the live export test.");
 
         Assert.True(File.Exists(McpExePath), $"Build solution first so '{McpExePath}' exists.");
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
@@ -330,7 +359,13 @@ public class HmiVariableExportLiveTests
             Assert.Equal("easymonitor_csv", root.GetProperty("format").GetString());
             Assert.Equal("GBK", root.GetProperty("encoding").GetString());
             Assert.True(root.GetProperty("rowCount").GetInt32() > 0);
-            Assert.Equal(0, root.GetProperty("warnings").GetArrayLength());
+            string[] warnings = root.GetProperty("warnings").EnumerateArray().Select(e => e.GetString()!).ToArray();
+            // Only the documented constant-defaults note may be emitted; any address/type/struct warning is a failure here.
+            Assert.All(warnings, w => Assert.StartsWith("FIXED_DEFAULTS:", w));
+            JsonElement addrSync = root.GetProperty("addressSync");
+            Assert.Equal("auto", addrSync.GetProperty("mode").GetString());
+            Assert.True(addrSync.GetProperty("compileOk").GetBoolean());
+            Assert.False(string.IsNullOrWhiteSpace(addrSync.GetProperty("fingerprint").GetString()));
             string[] tablesUsed = root.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray();
             Assert.NotEmpty(tablesUsed);
             Assert.Equal(tablesUsed.Length, tablesUsed.Distinct(StringComparer.OrdinalIgnoreCase).Count());
@@ -404,10 +439,23 @@ public class HmiVariableExportLiveTests
             Assert.True(code2 != 0 || doc2.RootElement.TryGetProperty("code", out _));
 
             // Regression: existing autoshop_export_hmi_tags still works and returns ok.
-            var (code3, stdout3, stderr3) = RunCli("autoshop_export_hmi_tags", new { projectPath, format = "json" });
-            Assert.True(code3 == 0, $"export_hmi_tags failed ({code3}): {stdout3}\n{stderr3}");
-            using var doc3 = JsonDocument.Parse(stdout3);
-            Assert.True(doc3.RootElement.GetProperty("ok").GetBoolean());
+            // The legacy tool rewrites the project directory it opens, so it runs against a throwaway copy only.
+            string regCopy = Path.Combine(Path.GetTempPath(), "inovance_hmi_reg_" + Guid.NewGuid().ToString("N"));
+            CopyDirectory(projectDir, regCopy);
+            try
+            {
+                string regProj = Directory.Exists(regCopy)
+                    ? (Directory.GetFiles(regCopy, "*.hcp", SearchOption.TopDirectoryOnly).FirstOrDefault() ?? regCopy)
+                    : regCopy;
+                var (code3, stdout3, stderr3) = RunCli("autoshop_export_hmi_tags", new { projectPath = regProj, format = "json" });
+                Assert.True(code3 == 0, $"export_hmi_tags failed ({code3}): {stdout3}\n{stderr3}");
+                using var doc3 = JsonDocument.Parse(stdout3);
+                Assert.True(doc3.RootElement.GetProperty("ok").GetBoolean());
+            }
+            finally
+            {
+                try { if (Directory.Exists(regCopy)) Directory.Delete(regCopy, true); } catch { }
+            }
         }
         finally
         {
@@ -415,21 +463,30 @@ public class HmiVariableExportLiveTests
         }
     }
 
+    // Full-directory snapshot: every file (no extension filter), content hash + mtime + size.
     private static Dictionary<string, string> SnapshotProject(string projectDir)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (string file in Directory.EnumerateFiles(projectDir, "*", SearchOption.AllDirectories))
         {
             string rel = Path.GetRelativePath(projectDir, file);
-            if (!rel.EndsWith(".hcp", StringComparison.OrdinalIgnoreCase) &&
-                !rel.EndsWith(".gvt", StringComparison.OrdinalIgnoreCase) &&
-                !rel.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) &&
-                !rel.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) &&
-                !rel.EndsWith(".stru", StringComparison.OrdinalIgnoreCase)) continue;
             using FileStream fs = File.OpenRead(file);
             string hash = Convert.ToHexString(SHA256.HashData(fs));
-            map[rel] = hash + "@" + File.GetLastWriteTimeUtc(file).Ticks;
+            map[rel] = hash + "@" + File.GetLastWriteTimeUtc(file).Ticks + "@" + fs.Length;
         }
         return map;
+    }
+
+    private static void CopyDirectory(string srcDir, string dstDir)
+    {
+        Directory.CreateDirectory(dstDir);
+        foreach (string file in Directory.EnumerateFiles(srcDir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(srcDir, file);
+            string target = Path.Combine(dstDir, rel);
+            string? parent = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            File.Copy(file, target, overwrite: true);
+        }
     }
 }

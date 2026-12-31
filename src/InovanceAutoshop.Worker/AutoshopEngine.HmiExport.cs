@@ -58,6 +58,13 @@ public sealed unsafe partial class AutoshopEngine
         public IntPtr FnGetAddrByName;
         public IntPtr FnGetTypeBitLen;
         public HashSet<string> WarnedOnce = new(StringComparer.OrdinalIgnoreCase);
+        // Address provenance / validation bookkeeping
+        public HashSet<string> CsvVarNames = new(StringComparer.OrdinalIgnoreCase);
+        public bool CsvLoaded;
+        public string LastAddrSource = "none";
+        public HashSet<string> NativeOnlyVars = new(StringComparer.OrdinalIgnoreCase);
+        public List<(string Table, string Name, uint Addr, int Bits)> AllocRanges = new();
+        public List<(string Code, string Message)> FatalIssues = new();
     }
 
     private object HandleExportHmiVariables(JsonElement args)
@@ -65,6 +72,9 @@ public sealed unsafe partial class AutoshopEngine
         string projectPath = RequireStr(args, "projectPath");
         string outputPath = RequireStr(args, "outputPath");
         bool overwrite = GetBool(args, "overwrite", defaultValue: false);
+        string addressSync = (GetStr(args, "addressSync") ?? "auto").Trim().ToLowerInvariant();
+        if (addressSync is not ("auto" or "always" or "never"))
+            throw new ArgumentException($"Invalid 'addressSync' value '{addressSync}'. Allowed: auto (default), always, never.");
         string? folderName = GetStr(args, "folderName");
         var requestedTables = new List<string>();
         if (args.TryGetProperty("tables", out JsonElement tablesEl))
@@ -169,6 +179,87 @@ public sealed unsafe partial class AutoshopEngine
         }
         tablesUsed = tablesUsed.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
+        // ---- address sync: compile in the private clone only when the project content changed ----
+        // A headless session keeps saved addresses only after a successful compile; without it newly added
+        // variables can receive unallocated first-fit addresses. The compile is cached by a content
+        // fingerprint of the clone (hcp + folder.txt + *.gvt + *.stru) in %LOCALAPPDATA%, never in the project.
+        string fingerprint = ComputeHmiFingerprint(workWs.ProjectDir, Path.GetFileName(workWs.HcpPath));
+        string cacheFile = HmiAddressCacheFile(projectFull);
+        HmiCompileCacheEntry? cached = ReadHmiCompileCache(cacheFile);
+        bool cacheFresh = cached != null && string.Equals(cached.Fingerprint, fingerprint, StringComparison.Ordinal);
+        bool compileSkipped = true;
+        string? skipReason = null;
+        long compileMs = 0;
+        if (addressSync == "never")
+        {
+            skipReason = "addressSync=never";
+        }
+        else if (addressSync == "auto" && cacheFresh)
+        {
+            if (!cached!.Ok)
+            {
+                return new
+                {
+                    ok = false,
+                    code = "COMPILE_FAILED",
+                    error = $"COMPILE_FAILED: the last headless compile of this exact project content failed ({cached.ErrorCount} error(s) at {cached.CompiledUtc:O}); export aborted because addresses cannot be trusted. {cached.Summary}",
+                    projectPath = Path.GetFullPath(projectPath),
+                    folderName,
+                    tablesUsed,
+                    compile = new { ok = false, errorCount = cached.ErrorCount, elapsedMs = cached.ElapsedMs, summary = cached.Summary, cached = true },
+                    addressSync = new { mode = addressSync, executed = false, skipped = true, skipReason = "cached-compile-failure", fingerprint, compileOk = false, elapsedMs = 0L, cacheFile }
+                };
+            }
+            skipReason = "fingerprint-unchanged";
+        }
+        else
+        {
+            compileSkipped = false;
+        }
+
+        if (!compileSkipped)
+        {
+            object compileRaw = RunNativeCompileCore(workWs);
+            var cnode = JsonSerializer.SerializeToNode(compileRaw, Program.WireJson) as System.Text.Json.Nodes.JsonObject;
+            bool cok = cnode?["ok"]?.GetValue<bool>() ?? false;
+            int cErr = cnode?["errorCount"]?.GetValue<int>() ?? -1;
+            long cMs = cnode?["elapsedMs"]?.GetValue<long>() ?? 0;
+            string cSummary = cnode?["summary"]?.GetValue<string>() ?? (cok ? "Compile succeeded." : "Compile failed.");
+            compileMs = cMs;
+            WriteHmiCompileCache(cacheFile, new HmiCompileCacheEntry(fingerprint, cok, cErr, cSummary, DateTime.UtcNow, cMs));
+            if (!cok)
+            {
+                var diags = new List<string>();
+                if (cnode?["diagnostics"] is System.Text.Json.Nodes.JsonArray arr)
+                {
+                    foreach (var d in arr.Take(8))
+                        diags.Add(d?.ToString() ?? "");
+                }
+                return new
+                {
+                    ok = false,
+                    code = "COMPILE_FAILED",
+                    error = $"COMPILE_FAILED: headless compile of the temporary project copy failed ({cErr} error(s)); export aborted because addresses cannot be trusted. {cSummary}",
+                    projectPath = Path.GetFullPath(projectPath),
+                    folderName,
+                    tablesUsed,
+                    compile = new { ok = cok, errorCount = cErr, elapsedMs = cMs, summary = cSummary, diagnostics = diags },
+                    addressSync = new { mode = addressSync, executed = true, skipped = false, skipReason = (string?)null, fingerprint, compileOk = false, elapsedMs = cMs }
+                };
+            }
+        }
+        object addressSyncInfo = new
+        {
+            mode = addressSync,
+            executed = !compileSkipped,
+            skipped = compileSkipped,
+            skipReason,
+            fingerprint,
+            compileOk = true,
+            elapsedMs = compileMs,
+            cacheFile
+        };
+
         using var session = OpenProjectSession(workWs, doc, isH530: true);
 
         var state = new HmiExportState
@@ -184,6 +275,8 @@ public sealed unsafe partial class AutoshopEngine
             state.Warnings.Add("Native GetVarAddrByName export not found; falling back to VarNameAndAddr.csv for addresses.");
         if (state.FnGetTypeBitLen == IntPtr.Zero)
             state.Warnings.Add("Native GetDataTypeBitLen export not found; using built-in primitive sizes only.");
+        state.Warnings.Add(
+            "FIXED_DEFAULTS: the EasyMonitor header GUID is generated per export; 变量组Id=\"1\", 采集周期=\"100ms\", 采集模式=\"1\", 数组计数=\"1\" and empty 连接/上限/下限/初始值 are fixed constants of this exporter, not values derived from the project.");
 
         var rows = new List<HmiCsvRow>();
         var tableStats = new List<object>();
@@ -192,6 +285,24 @@ public sealed unsafe partial class AutoshopEngine
             int before = rows.Count;
             ExpandHmiVarTable(state, table, rows);
             tableStats.Add(new { tableName = table, rowCount = rows.Count - before });
+        }
+
+        // ---- post-expansion validation: refuse to emit rows whose addresses cannot be trusted ----
+        ValidateHmiState(state);
+        if (state.FatalIssues.Count > 0)
+        {
+            return new
+            {
+                ok = false,
+                code = state.FatalIssues[0].Code,
+                error = $"{state.FatalIssues[0].Code}: {state.FatalIssues[0].Message}",
+                projectPath = Path.GetFullPath(projectPath),
+                folderName,
+                tablesUsed,
+                issues = state.FatalIssues.Take(20).Select(f => new { code = f.Code, message = f.Message }).ToList(),
+                warnings = state.Warnings,
+                addressSync = addressSyncInfo
+            };
         }
 
         // Build CSV text (GBK, CRLF).
@@ -241,6 +352,7 @@ public sealed unsafe partial class AutoshopEngine
             snapshotPath = ws.SnapshotPath,
             snapshotUtc = ws.SnapshotUtc,
             warning = ws.SnapshotWarning,
+            addressSync = addressSyncInfo,
             warnings = state.Warnings
         };
         }
@@ -330,10 +442,12 @@ public sealed unsafe partial class AutoshopEngine
             if (!spec.IsArray)
             {
                 rows.Add(HmiVariableExportRules.MakeRow(name, mapped.Value.EasyType, mapped.Value.Length, baseAddr, spec.BaseType, varComment));
+                RecordAllocRange(st, table, name, baseAddr, elemBits);
                 return;
             }
             List<string> elemComments = HmiVariableExportRules.ParseArrayInitComments(initVal);
             int total = spec.ArrayLen;
+            RecordAllocRange(st, table, name, baseAddr, elemBits * total);
             for (int i = 0; i < total; i++)
             {
                 string c = i < elemComments.Count ? elemComments[i] : "";
@@ -357,6 +471,7 @@ public sealed unsafe partial class AutoshopEngine
             return;
         }
         int elements = spec.IsArray ? spec.ArrayLen : 1;
+        RecordAllocRange(st, table, name, baseAddr, structBits * elements);
         for (int i = 0; i < elements; i++)
         {
             uint elemAddr = baseAddr + (uint)(i * structBits);
@@ -378,8 +493,9 @@ public sealed unsafe partial class AutoshopEngine
             HmiTypeSpec ms = HmiVariableExportRules.ParseTypeSpec(m.Type);
             if (!ms.Valid)
             {
-                WarnOnce(st, $"MEMBER_TYPE:{m.Type}", $"Unsupported member type '{m.Type}' ({def.Name}.{m.Name}); skipped.");
-                continue;
+                // Size of a skipped member is unknown, so every following member offset would be wrong.
+                st.FatalIssues.Add(("STRUCT_LAYOUT_UNKNOWN", $"Struct {def.Name} member '{m.Name}' has unsupported type '{m.Type}'; member offsets after it in '{prefix}' cannot be computed."));
+                return;
             }
             bool scalarBool = !ms.IsArray && ms.BaseType.Equals("BOOL", StringComparison.OrdinalIgnoreCase);
             if (!scalarBool) offset = AlignUp(offset, 16);
@@ -387,8 +503,8 @@ public sealed unsafe partial class AutoshopEngine
             int memberBits = GetTypeBitLen(st, m.Type, ms);
             if (memberBits <= 0)
             {
-                WarnOnce(st, $"MEMBER_SIZE:{m.Type}", $"Size of member type '{m.Type}' ({def.Name}.{m.Name}) is unknown; skipped.");
-                continue;
+                st.FatalIssues.Add(("STRUCT_LAYOUT_UNKNOWN", $"Struct {def.Name} member '{m.Name}' type '{m.Type}' has no resolvable size; member offsets after it in '{prefix}' cannot be computed."));
+                return;
             }
 
             if (HmiVariableExportRules.IsEasyMonitorPrimitive(ms.BaseType))
@@ -443,6 +559,7 @@ public sealed unsafe partial class AutoshopEngine
                 string mapPath = Path.Combine(st.ProjectDir, "VarNameAndAddr.csv");
                 if (File.Exists(mapPath))
                 {
+                    st.CsvLoaded = true;
                     string text = File.ReadAllText(mapPath, Encoding.Unicode);
                     foreach (string line in text.Replace("\r\n", "\n").Split('\n'))
                     {
@@ -452,18 +569,31 @@ public sealed unsafe partial class AutoshopEngine
                             uint.TryParse(p[1].AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint a))
                         {
                             st.AddrMapFallback[p[0]] = a;
+                            st.CsvVarNames.Add(p[0]);
                         }
                     }
                 }
             }
             catch { /* best-effort fallback */ }
         }
-        if (st.AddrMapFallback.TryGetValue(name, out uint mapped)) return mapped;
+        st.LastAddrSource = "none";
+        if (st.AddrMapFallback.TryGetValue(name, out uint mapped))
+        {
+            st.LastAddrSource = "csv";
+            return mapped;
+        }
         if (st.FnGetAddrByName != IntPtr.Zero)
         {
             uint addr = 0;
             int rc = ((delegate* unmanaged[Cdecl]<uint*, IntPtr, int>)st.FnGetAddrByName)(&addr, MakeByValCStringW(name));
-            if (rc != 0) return addr;
+            if (rc != 0)
+            {
+                st.LastAddrSource = "native";
+                // A variable without an entry in the GUI address map was allocated inside this headless session
+                // (first-fit over unregistered system-variable holes), so its address is not trustworthy.
+                if (st.CsvLoaded && !st.CsvVarNames.Contains(name)) st.NativeOnlyVars.Add(name);
+                return addr;
+            }
         }
         return uint.MaxValue;
     }
@@ -616,6 +746,129 @@ public sealed unsafe partial class AutoshopEngine
     private static void WarnOnce(HmiExportState st, string key, string message)
     {
         if (st.WarnedOnce.Add(key)) st.Warnings.Add(message);
+    }
+
+    // ---- address-sync helpers (fingerprint + compile cache + validation) ----
+
+    private sealed record HmiCompileCacheEntry(string Fingerprint, bool Ok, int ErrorCount, string Summary, DateTime CompiledUtc, long ElapsedMs);
+
+    private static void RecordAllocRange(HmiExportState st, string table, string name, uint baseAddr, long bits)
+    {
+        if (bits <= 0 || bits > int.MaxValue) return;
+        st.AllocRanges.Add((table, name, baseAddr, (int)bits));
+    }
+
+    private static void ValidateHmiState(HmiExportState st)
+    {
+        // 1) Variables allocated only inside the headless session (absent from the GUI address map).
+        if (st.NativeOnlyVars.Count > 0)
+        {
+            var names = st.NativeOnlyVars.OrderBy(n => n, StringComparer.Ordinal).Take(10).ToList();
+            st.FatalIssues.Add(("ADDR_UNALLOCATED",
+                $"{st.NativeOnlyVars.Count} variable(s) are missing from VarNameAndAddr.csv and were allocated inside the headless session (first-fit, can collide with system variables): {string.Join(", ", names)}. Open and compile/save the project in AutoShop so the address map contains them."));
+        }
+        else if (!st.CsvLoaded)
+        {
+            st.Warnings.Add("ADDR_MAP_MISSING: VarNameAndAddr.csv was not found in the project; every address comes from the headless session and cannot be cross-checked against the GUI map.");
+        }
+
+        // 2) Overlapping bit ranges among the exported base variables.
+        if (st.AllocRanges.Count > 1)
+        {
+            var sorted = st.AllocRanges.OrderBy(r => r.Addr).ToList();
+            for (int i = 1; i < sorted.Count && st.FatalIssues.Count < 20; i++)
+            {
+                var prev = sorted[i - 1];
+                var cur = sorted[i];
+                long prevEnd = (long)prev.Addr + prev.Bits;
+                if (cur.Addr < prevEnd)
+                {
+                    st.FatalIssues.Add(("ADDR_CONFLICT",
+                        $"Bit address overlap: {prev.Table}.{prev.Name} [0x{prev.Addr:X}..0x{prevEnd:X}) overlaps {cur.Table}.{cur.Name} [0x{cur.Addr:X}..0x{(long)cur.Addr + cur.Bits:X})."));
+                }
+            }
+        }
+    }
+
+    // SHA256 over the clone's exported material: project .hcp/.hcpp, folder.txt, every *.gvt and every *.stru.
+    // Content-based (not mtime) so copies/restores do not defeat the cache.
+    private static string ComputeHmiFingerprint(string projectDir, string hcpFileName)
+    {
+        var files = new List<string>();
+        if (!string.IsNullOrEmpty(hcpFileName))
+        {
+            string hcp = Path.Combine(projectDir, hcpFileName);
+            if (File.Exists(hcp)) files.Add(hcp);
+        }
+        string folderTxt = Path.Combine(projectDir, "folder.txt");
+        if (File.Exists(folderTxt)) files.Add(folderTxt);
+        files.AddRange(Directory.EnumerateFiles(projectDir, "*.gvt", SearchOption.TopDirectoryOnly));
+        files.AddRange(Directory.EnumerateFiles(projectDir, "*.stru", SearchOption.AllDirectories));
+        var rels = files
+            .Select(f => (Full: f, Rel: Path.GetRelativePath(projectDir, f).Replace('\\', '/')))
+            .OrderBy(x => x.Rel, StringComparer.Ordinal)
+            .ToList();
+        using var ih = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> lenBuf = stackalloc byte[8];
+        foreach (var (full, rel) in rels)
+        {
+            ih.AppendData(Encoding.UTF8.GetBytes(rel));
+            ih.AppendData(new byte[] { 0 });
+            byte[] content = File.ReadAllBytes(full);
+            BinaryPrimitives.WriteInt64LittleEndian(lenBuf, content.Length);
+            ih.AppendData(lenBuf);
+            ih.AppendData(content);
+        }
+        return Convert.ToHexString(ih.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    private static string HmiAddressCacheFile(string projectDir)
+    {
+        string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        byte[] keyBytes = SHA1.HashData(Encoding.UTF8.GetBytes(projectDir.TrimEnd('\\', '/').ToLowerInvariant()));
+        string key = Convert.ToHexString(keyBytes).ToLowerInvariant();
+        return Path.Combine(root, "InovanceAutoshopMcp", "hmi-addr-cache", key + ".json");
+    }
+
+    private static HmiCompileCacheEntry? ReadHmiCompileCache(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            using JsonDocument d = JsonDocument.Parse(File.ReadAllText(path, Encoding.UTF8));
+            JsonElement r = d.RootElement;
+            string? fp = r.TryGetProperty("fingerprint", out JsonElement p1) ? p1.GetString() : null;
+            if (string.IsNullOrEmpty(fp)) return null;
+            bool ok = r.TryGetProperty("ok", out JsonElement p2) && p2.ValueKind == JsonValueKind.True;
+            int ec = r.TryGetProperty("errorCount", out JsonElement p3) && p3.TryGetInt32(out int e) ? e : 0;
+            string sum = r.TryGetProperty("summary", out JsonElement p4) ? p4.GetString() ?? "" : "";
+            DateTime utc = r.TryGetProperty("compiledUtc", out JsonElement p5) && p5.TryGetDateTime(out DateTime dt) ? dt : DateTime.MinValue;
+            long ms = r.TryGetProperty("elapsedMs", out JsonElement p6) && p6.TryGetInt64(out long m) ? m : 0;
+            return new HmiCompileCacheEntry(fp!, ok, ec, sum, utc, ms);
+        }
+        catch { return null; }
+    }
+
+    private static void WriteHmiCompileCache(string path, HmiCompileCacheEntry e)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string json = JsonSerializer.Serialize(new
+            {
+                fingerprint = e.Fingerprint,
+                ok = e.Ok,
+                errorCount = e.ErrorCount,
+                summary = e.Summary,
+                compiledUtc = e.CompiledUtc.ToString("O", CultureInfo.InvariantCulture),
+                elapsedMs = e.ElapsedMs
+            }, Program.WireJson);
+            string tmp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+            File.WriteAllText(tmp, json, Encoding.UTF8);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch { /* cache is best-effort; never fails the export */ }
     }
 
     private static string RawVarInfoStr(IntPtr pVi, int slot)

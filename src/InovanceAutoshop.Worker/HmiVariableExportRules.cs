@@ -175,7 +175,10 @@ public static class HmiVariableExportRules
         return list;
     }
 
-    public static string EscapeCsvQuoted(string? s) => (s ?? "").Replace("\"", "\"\"");
+    // Quotes are doubled per RFC 4180; CR/LF inside a field would break the one-record-per-line layout
+    // of EasyMonitor's CSV reader, so they are folded to a single space.
+    public static string EscapeCsvQuoted(string? s) =>
+        (s ?? "").Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ').Replace("\"", "\"\"");
 
     // Parses folder.txt VAR section:
     //   VAR

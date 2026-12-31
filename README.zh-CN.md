@@ -104,7 +104,7 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 - **IEC 数据类型与变量**：`autoshop_upsert_enums`、`autoshop_upsert_structs`、`autoshop_upsert_variables`、`autoshop_delete_variables`
 - **POU 读写与管理**：`autoshop_write_ladder_il`、`autoshop_upsert_st_pou`、`autoshop_read_pou`、`autoshop_rename_pou`、`autoshop_delete_pou`
 - **真编译与 HMI 点表**：`autoshop_compile_project`、`autoshop_build_project`、`autoshop_export_hmi_tags`、`autoshop_export_hmi_variables`
-  - `autoshop_export_hmi_variables`：无头、只读导出 AutoShop 原生“导出为HMI变量”/EasyMonitor CSV（GBK 无 BOM、CRLF、13 列 + 原生头部），按 `folder.txt` 解析目标 `folderName`（或显式 `tables`）并仅导出该文件夹表中全部叶子变量；数组/结构体逐元素/成员展开，地址保持原生 `UB`/`UW` 十六进制位地址与原生注释；同目录临时文件原子替换，目标已存在且 `overwrite=false` 返回 `OUTPUT_EXISTS`。
+  - `autoshop_export_hmi_variables`：无头、只读导出 AutoShop 原生“导出为HMI变量”/EasyMonitor CSV（GBK 无 BOM、CRLF、13 列 + 原生头部），按 `folder.txt` 解析目标 `folderName`（或显式 `tables`）并仅导出该文件夹表中全部叶子变量；数组/结构体逐元素/成员展开，地址保持原生 `UB`/`UW` 十六进制位地址与原生注释；`addressSync` = `auto`（默认，按内容指纹判断，指纹未变且上次编译成功时跳过编译，缓存在 `%LOCALAPPDATA%\InovanceAutoshopMcp\hmi-addr-cache`）/`always`/`never`；编译失败返回 `COMPILE_FAILED` 不导出；地址不可信时返回 `ADDR_UNALLOCATED`（变量不在 `VarNameAndAddr.csv`）或 `ADDR_CONFLICT`（位地址重叠）并拒绝导出。同目录临时文件原子替换，目标已存在且 `overwrite=false` 返回 `OUTPUT_EXISTS`；`warnings` 始终包含一条 `FIXED_DEFAULTS:` 说明导出器固定常量（GUID 每次随机、变量组Id=1、采集周期=100ms、采集模式=1）。
 
 完整参数文档、MCP Resources 与 Prompts 说明见 [英文原版 README](./README.md)。
 

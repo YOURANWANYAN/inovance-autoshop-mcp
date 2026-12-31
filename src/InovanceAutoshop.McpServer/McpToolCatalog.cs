@@ -579,14 +579,15 @@ public static class McpToolCatalog
             new(
                 "autoshop_export_hmi_variables",
                 "export_hmi_variables",
-                "Headless, read-only export of InoTouch / AutoShop native 'Export as HMI variable' CSV (GBK, CRLF, 13 columns, EasyMonitor header) for all H_* variable tables of a project folder (default folder resolved from folder.txt). Arrays and structs expand to one row per leaf element/member with native UB/UW hex addresses, matching AutoShop's native export.",
+                "Headless, read-only export of InoTouch / AutoShop native 'Export as HMI variable' CSV (GBK, CRLF, 13 columns, EasyMonitor header) for all H_* variable tables of a project folder (default folder resolved from folder.txt). Arrays and structs expand to one row per leaf element/member with native UB/UW hex addresses, matching AutoShop's native export. Runs the native headless compile inside a private temporary copy when the project content changed since the last successful compile (content fingerprint cache under %LOCALAPPDATA%\\InovanceAutoshopMcp\\hmi-addr-cache); a failed compile aborts the export with COMPILE_FAILED and untrustworthy addresses abort with ADDR_UNALLOCATED / ADDR_CONFLICT. Source project files are never modified.",
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Absolute path to the .hcp/.hcpp project or project directory."),
                     ["folderName"] = Prop("string", "Variable folder name from folder.txt (e.g. 'FU002触摸屏变量'). Exports all H_* tables in that folder. Takes precedence over 'tables'."),
                     ["tables"] = Prop("string", "Optional comma-separated list of table names (e.g. 'H_IO,H_手动') instead of folderName."),
-                    ["outputPath"] = Prop("string", "Absolute path of the CSV file to write (atomic temp file + replace)."),
-                    ["overwrite"] = Prop("boolean", "If true overwrite an existing output file (default: false; existing file returns code OUTPUT_EXISTS).")
+                    ["outputPath"] = Prop("string", "Absolute path of the CSV file to write (atomic temp file + replace). Must be outside the source project directory."),
+                    ["overwrite"] = Prop("boolean", "If true overwrite an existing output file (default: false; existing file returns code OUTPUT_EXISTS)."),
+                    ["addressSync"] = Prop("string", "auto (default): compile in the temporary copy only when the content fingerprint has no successful cached compile; always: always compile; never: skip compile and use the saved address map / session addresses as-is.")
                 }, ["projectPath", "outputPath"])
             ),
             new(
