@@ -122,7 +122,6 @@ public sealed unsafe partial class AutoshopEngine
             };
         }
         string fullOutput = outputCheck.FullPath;
-        bool overwritesExisting = outputCheck.OverwritesExisting;
 
         ProjectWorkspaceContext ws = HcppContainer.ResolveReadOnly(projectPath);
         // Native project init/address allocation can rewrite table files with identical content (touching mtimes).
@@ -307,41 +306,22 @@ public sealed unsafe partial class AutoshopEngine
             state.Warnings.Add("Some characters were not representable in GBK and were replaced with '?'.");
         }
 
-        // Overwriting an existing target is only allowed after backing it up; record before/after hashes.
-        string? targetBackupPath = null;
-        string? sha256Before = null;
-        if (overwritesExisting && File.Exists(fullOutput))
+        // Overwriting an existing target is only allowed after backing it up (artifact manifest: before/after hashes).
+        var artifactStore = new TransactionStore();
+        ArtifactWriteResult artWrite = ArtifactOutputs.WriteBytes(artifactStore, fullOutput, bytes, overwrite);
+        if (!artWrite.Ok)
         {
-            byte[] previousBytes = File.ReadAllBytes(fullOutput);
-            sha256Before = Convert.ToHexString(SHA256.HashData(previousBytes)).ToLowerInvariant();
-            targetBackupPath = BackupArtifactTarget(fullOutput, previousBytes);
-            if (targetBackupPath == null)
+            return new
             {
-                return new
-                {
-                    ok = false,
-                    code = "OVERWRITE_BACKUP_FAILED",
-                    error = $"OVERWRITE_BACKUP_FAILED: could not back up the existing target '{fullOutput}' before overwriting it; nothing was written.",
-                    outputPath = fullOutput
-                };
-            }
+                ok = false,
+                code = artWrite.Code,
+                error = artWrite.Error,
+                outputPath = fullOutput
+            };
         }
-
-        // Atomic write: temp file in the same directory, then move over target.
-        string? parent = Path.GetDirectoryName(fullOutput);
-        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-        string tmp = fullOutput + ".tmp-" + Guid.NewGuid().ToString("N");
-        try
-        {
-            File.WriteAllBytes(tmp, bytes);
-            File.Move(tmp, fullOutput, overwrite: true);
-        }
-        finally
-        {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-        }
-
-        string sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        ArtifactWriteRecord art = artWrite.Record;
+        string artifactLogPath = ArtifactOutputs.WriteLedger(artifactStore, "export_hmi_variables", art, allowInsideProject);
+        string sha256 = art.Sha256;
         return new
         {
             ok = true,
@@ -356,10 +336,12 @@ public sealed unsafe partial class AutoshopEngine
             byteLength = bytes.Length,
             format = "easymonitor_csv",
             encoding = "GBK",
-            overwritten = overwritesExisting,
-            targetBackupPath,
-            sha256Before,
+            overwritten = art.Overwritten,
+            targetBackupPath = art.BackupPath,
+            sha256Before = art.Sha256Before,
             allowInsideProject,
+            artifactManifest = ArtifactOutputs.BuildManifest(art, allowInsideProject),
+            artifactLogPath,
             snapshotPath = ws.SnapshotPath,
             snapshotUtc = ws.SnapshotUtc,
             warning = ws.SnapshotWarning,
@@ -752,20 +734,6 @@ public sealed unsafe partial class AutoshopEngine
         }
         if (st.SysDataTypeMap == null) return null;
         return st.SysDataTypeMap.TryGetValue(typeName, out XElement? el) ? el : null;
-    }
-
-    private static string? BackupArtifactTarget(string fullOutput, byte[] previousBytes)
-    {
-        try
-        {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "InovanceAutoshopMcp", "artifact-backups");
-            Directory.CreateDirectory(dir);
-            string name = Path.GetFileName(fullOutput) + "." + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "." + Guid.NewGuid().ToString("N")[..8];
-            string path = Path.Combine(dir, name);
-            File.WriteAllBytes(path, previousBytes);
-            return path;
-        }
-        catch { return null; }
     }
 
     private static void WarnOnce(HmiExportState st, string key, string message)

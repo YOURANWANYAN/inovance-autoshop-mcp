@@ -296,6 +296,58 @@ public class ProjectTransactionUnitTests
     }
 
     [Fact]
+    public void ArtifactOutputs_CreateBackupBeforeOverwriteAndManifest()
+    {
+        string root = TempRoot("artifact");
+        try
+        {
+            var store = new TransactionStore(Path.Combine(root, "tx"));
+            string outFile = Path.Combine(root, "report.json");
+            byte[] first = Encoding.UTF8.GetBytes("{\"v\":1}");
+            byte[] second = Encoding.UTF8.GetBytes("{\"v\":2}");
+
+            var w1 = ArtifactOutputs.WriteBytes(store, outFile, first, overwrite: false);
+            Assert.True(w1.Ok);
+            Assert.False(w1.Record.Overwritten);
+            Assert.Equal("created", w1.Record.ChangeType);
+            Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(first)).ToLowerInvariant(), w1.Record.Sha256);
+            Assert.Equal(first, File.ReadAllBytes(outFile));
+            var m1 = ArtifactOutputs.BuildManifest(w1.Record, true);
+            Assert.Equal("artifactOutput", m1["writeMode"]!.GetValue<string>());
+            Assert.Single(m1["artifactsCreated"]!.AsArray());
+            Assert.Empty(m1["artifactsOverwritten"]!.AsArray());
+
+            // Existing file without overwrite -> OUTPUT_EXISTS, file untouched.
+            var w2 = ArtifactOutputs.WriteBytes(store, outFile, second, overwrite: false);
+            Assert.False(w2.Ok);
+            Assert.Equal(TransactionCodes.OutputExists, w2.Code);
+            Assert.Equal(first, File.ReadAllBytes(outFile));
+
+            // Overwrite -> old bytes backed up, before/after hashes recorded.
+            var w3 = ArtifactOutputs.WriteBytes(store, outFile, second, overwrite: true);
+            Assert.True(w3.Ok);
+            Assert.True(w3.Record.Overwritten);
+            Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(first)).ToLowerInvariant(), w3.Record.Sha256Before);
+            Assert.Equal(w1.Record.Sha256, w3.Record.Sha256Before);
+            Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(second)).ToLowerInvariant(), w3.Record.Sha256);
+            Assert.True(File.Exists(w3.Record.BackupPath));
+            Assert.Equal(first, File.ReadAllBytes(w3.Record.BackupPath!));
+            Assert.StartsWith(ArtifactOutputs.BackupRoot(store), w3.Record.BackupPath!);
+            var m3 = ArtifactOutputs.BuildManifest(w3.Record, false);
+            Assert.Empty(m3["artifactsCreated"]!.AsArray());
+            Assert.Single(m3["artifactsOverwritten"]!.AsArray());
+            Assert.Equal(w3.Record.BackupPath, m3["artifactsOverwritten"]![0]!["backupPath"]!.GetValue<string>());
+            Assert.Equal(second, File.ReadAllBytes(outFile));
+            Assert.Empty(Directory.EnumerateFiles(root, "*.tmp-*", SearchOption.AllDirectories));
+
+            string ledger = ArtifactOutputs.WriteLedger(store, "diff_project", w3.Record, false);
+            Assert.True(File.Exists(ledger));
+            Assert.Contains("artifact-write", File.ReadAllText(ledger));
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
+
+    [Fact]
     public void Store_SavesLoadsDeletesPlans_AndRejectsInvalidInputs()
     {
         string root = TempRoot("store");

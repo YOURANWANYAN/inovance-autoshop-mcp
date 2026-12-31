@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using System.Text.RegularExpressions;
 
@@ -38,6 +39,9 @@ public static class TransactionCodes
     public const string BackupNotFound = "BACKUP_NOT_FOUND";
     public const string BackupMismatch = "BACKUP_MISMATCH";
     public const string BackupInsideSource = "BACKUP_INSIDE_SOURCE";
+    public const string OutputExists = "OUTPUT_EXISTS";
+    public const string OverwriteBackupFailed = "OVERWRITE_BACKUP_FAILED";
+    public const string ArtifactWriteFailed = "ARTIFACT_WRITE_FAILED";
     public const string InternalError = "INTERNAL_ERROR";
 }
 
@@ -961,5 +965,172 @@ public static class TransactionCommitter
             res.RollbackFailed = true;
             res.Error = (res.Error ?? "") + " | rollback failed: " + ex.Message;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Artifact output helper (artifactOutput tools: export_hmi_variables / reports)
+// - existing target requires overwrite=true (OUTPUT_EXISTS otherwise)
+// - overwriting backs up the old artifact first (OVERWRITE_BACKUP_FAILED if that fails)
+// - atomic temp+replace, before/after sha256 + size recorded in an artifact manifest
+// ---------------------------------------------------------------------------
+
+public sealed class ArtifactWriteRecord
+{
+    public string Path { get; set; } = "";
+    public string ChangeType { get; set; } = "created"; // created | overwritten
+    public bool Overwritten { get; set; }
+    public long SizeBytes { get; set; }
+    public string Sha256 { get; set; } = "";
+    public string? Sha256Before { get; set; }
+    public long? SizeBeforeBytes { get; set; }
+    public string? BackupId { get; set; }
+    public string? BackupPath { get; set; }
+}
+
+public sealed class ArtifactWriteResult
+{
+    public bool Ok { get; set; }
+    public string Code { get; set; } = TransactionCodes.Ok;
+    public string? Error { get; set; }
+    public ArtifactWriteRecord Record { get; set; } = new();
+}
+
+public static class ArtifactOutputs
+{
+    public static string BackupRoot(TransactionStore store) => System.IO.Path.Combine(store.RootDir, "artifact-backups");
+
+    public static string? BackupExisting(TransactionStore store, string fullPath, out long sizeBefore, out string? backupId, out string? backupPath)
+    {
+        sizeBefore = 0; backupId = null; backupPath = null;
+        if (!File.Exists(fullPath)) return null;
+        try
+        {
+            byte[] prev = File.ReadAllBytes(fullPath);
+            sizeBefore = prev.LongLength;
+            string shaBefore = Convert.ToHexString(SHA256.HashData(prev)).ToLowerInvariant();
+            string dir = BackupRoot(store);
+            Directory.CreateDirectory(dir);
+            backupId = "art-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..8];
+            string safeName = System.IO.Path.GetFileName(fullPath);
+            backupPath = System.IO.Path.Combine(dir, backupId + "_" + safeName);
+            File.WriteAllBytes(backupPath, prev);
+            return shaBefore;
+        }
+        catch
+        {
+            backupId = null; backupPath = null;
+            return null;
+        }
+    }
+
+    public static ArtifactWriteResult WriteBytes(TransactionStore store, string fullPath, byte[] bytes, bool overwrite)
+    {
+        string full = TransactionPathUtil.Normalize(fullPath);
+        var res = new ArtifactWriteResult();
+        ArtifactWriteRecord rec = res.Record;
+        rec.Path = full;
+        rec.SizeBytes = bytes.LongLength;
+        rec.Sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        bool existed = File.Exists(full);
+        if (existed && !overwrite)
+        {
+            res.Ok = false;
+            res.Code = TransactionCodes.OutputExists;
+            res.Error = $"OUTPUT_EXISTS: output file already exists: {full}. Pass overwrite=true to replace it.";
+            return res;
+        }
+        if (existed)
+        {
+            string? shaBefore = BackupExisting(store, full, out long sizeBefore, out string? bid, out string? bpath);
+            if (shaBefore == null || bpath == null)
+            {
+                res.Ok = false;
+                res.Code = TransactionCodes.OverwriteBackupFailed;
+                res.Error = $"OVERWRITE_BACKUP_FAILED: could not back up the existing target '{full}' before overwriting it; nothing was written.";
+                return res;
+            }
+            rec.Overwritten = true;
+            rec.ChangeType = "overwritten";
+            rec.Sha256Before = shaBefore;
+            rec.SizeBeforeBytes = sizeBefore;
+            rec.BackupId = bid;
+            rec.BackupPath = bpath;
+        }
+        try
+        {
+            string? parent = System.IO.Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            string tmp = full + ".tmp-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllBytes(tmp, bytes);
+                File.Move(tmp, full, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            res.Ok = false;
+            res.Code = TransactionCodes.ArtifactWriteFailed;
+            res.Error = $"ARTIFACT_WRITE_FAILED: could not write artifact '{full}': {ex.Message}";
+            return res;
+        }
+        res.Ok = true;
+        return res;
+    }
+
+    public static JsonObject BuildManifest(ArtifactWriteRecord rec, bool allowInsideProject)
+    {
+        var created = new JsonArray();
+        var overwritten = new JsonArray();
+        if (rec.Overwritten)
+        {
+            overwritten.Add(new JsonObject
+            {
+                ["path"] = rec.Path,
+                ["sha256Before"] = rec.Sha256Before,
+                ["sha256After"] = rec.Sha256,
+                ["sizeBeforeBytes"] = rec.SizeBeforeBytes,
+                ["sizeBytes"] = rec.SizeBytes,
+                ["backupId"] = rec.BackupId,
+                ["backupPath"] = rec.BackupPath
+            });
+        }
+        else
+        {
+            created.Add(new JsonObject
+            {
+                ["path"] = rec.Path,
+                ["sha256"] = rec.Sha256,
+                ["sizeBytes"] = rec.SizeBytes
+            });
+        }
+        return new JsonObject
+        {
+            ["writeMode"] = "artifactOutput",
+            ["allowedInsideProject"] = allowInsideProject,
+            ["artifactsCreated"] = created,
+            ["artifactsOverwritten"] = overwritten,
+            ["artifactsDeleted"] = new JsonArray(),
+            ["rolledBack"] = false,
+            ["rollbackAvailable"] = false
+        };
+    }
+
+    public static string WriteLedger(TransactionStore store, string tool, ArtifactWriteRecord rec, bool allowInsideProject)
+    {
+        return store.WriteCommitLog("artifact", new
+        {
+            kind = "artifact-write",
+            tool,
+            writeMode = "artifactOutput",
+            allowInsideProject,
+            record = rec,
+            writtenUtc = DateTime.UtcNow.ToString("o")
+        });
     }
 }

@@ -76,24 +76,30 @@ public sealed unsafe partial class AutoshopEngine
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
     }
 
-    private static string WriteReportFile(string fullPath, string format, string title, JsonObject result)
+    // Artifact-output report writer: existing report requires overwrite=true; overwriting backs the old
+    // report up first and records before/after hashes in the artifact manifest + ledger.
+    private static bool TryWriteReportFile(string tool, string fullPath, string format, string title, JsonObject result, bool overwrite, out ArtifactWriteRecord? record, out ArtifactWriteResult? failure)
     {
         string text = format == "html"
             ? ProjectReportHtml.Render(title, result)
             : result.ToJsonString(ReportJsonOptions);
-        string? parent = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-        string tmp = fullPath + ".tmp-" + Guid.NewGuid().ToString("N");
-        try
+        byte[] bytes = new UTF8Encoding(false).GetBytes(text);
+        ArtifactWriteResult w = ArtifactOutputs.WriteBytes(new TransactionStore(), fullPath, bytes, overwrite);
+        if (!w.Ok)
         {
-            File.WriteAllText(tmp, text, new UTF8Encoding(false));
-            File.Move(tmp, fullPath, overwrite: true);
+            record = null;
+            failure = w;
+            return false;
         }
-        finally
-        {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-        }
-        return fullPath;
+        record = w.Record;
+        failure = null;
+        return true;
+    }
+
+    private static void AttachArtifactManifest(JsonObject result, string tool, ArtifactWriteRecord rec, bool allowInsideProject)
+    {
+        result["artifactManifest"] = ArtifactOutputs.BuildManifest(rec, allowInsideProject);
+        result["artifactLogPath"] = ArtifactOutputs.WriteLedger(new TransactionStore(), tool, rec, allowInsideProject);
     }
 
     // Opens the native engine on a private temp copy of a validated project path
@@ -563,7 +569,11 @@ public sealed unsafe partial class AutoshopEngine
 
         JsonObject result = ProjectDiffRules.BuildResult(outcome);
         if (outcome.ReportPath != null)
-            WriteReportFile(outcome.ReportPath, format, "autoshop_diff_project report", result);
+        {
+            if (!TryWriteReportFile("diff_project", outcome.ReportPath, format, "autoshop_diff_project report", result, overwrite, out ArtifactWriteRecord? artRec, out ArtifactWriteResult? artFail))
+                return ProjectDiffRules.ErrorResult(artFail!.Code, pv.FullPath, artFail.Error!);
+            AttachArtifactManifest(result, "diff_project", artRec!, allowInsideProject: false);
+        }
         return result;
     }
 
@@ -595,7 +605,8 @@ public sealed unsafe partial class AutoshopEngine
             return ProjectDiffRules.ErrorResult(ProjectToolCodes.InvalidArgument, pv.FullPath,
                 $"INVALID_ARGUMENT: 'reportFormat' must be 'json' or 'html' (got '{reportFormat}').");
 
-        var reportCheck = ProjectPaths.CheckOutputPath(rawReport, pv.ProjectDir, bv?.ProjectDir, overwrite: false);
+        bool reportOverwrite = GetBool(args, "overwrite", defaultValue: false);
+        var reportCheck = ProjectPaths.CheckOutputPath(rawReport, pv.ProjectDir, bv?.ProjectDir, reportOverwrite);
         if (!reportCheck.Ok)
             return ProjectDiffRules.ErrorResult(reportCheck.Code, pv.FullPath, reportCheck.Error!);
 
@@ -1095,7 +1106,11 @@ public sealed unsafe partial class AutoshopEngine
 
         JsonObject result = ProjectVerifyRules.BuildResult(outcome);
         if (outcome.ReportPath != null)
-            WriteReportFile(outcome.ReportPath, reportFormat, "autoshop_verify_project report", result);
+        {
+            if (!TryWriteReportFile("verify_project", outcome.ReportPath, reportFormat, "autoshop_verify_project report", result, reportOverwrite, out ArtifactWriteRecord? artRec, out ArtifactWriteResult? artFail))
+                return ProjectDiffRules.ErrorResult(artFail!.Code, pv.FullPath, artFail.Error!);
+            AttachArtifactManifest(result, "verify_project", artRec!, allowInsideProject: false);
+        }
         return result;
     }
 
@@ -1117,7 +1132,8 @@ public sealed unsafe partial class AutoshopEngine
             return ProjectDiffRules.ErrorResult(ProjectToolCodes.InvalidArgument, pv.FullPath,
                 $"INVALID_ARGUMENT: 'reportFormat' must be 'json' or 'html' (got '{reportFormat}').");
 
-        var reportCheck = ProjectPaths.CheckOutputPath(rawReport, pv.ProjectDir, null, overwrite: false);
+        bool reviewOverwrite = GetBool(args, "overwrite", defaultValue: false);
+        var reportCheck = ProjectPaths.CheckOutputPath(rawReport, pv.ProjectDir, null, reviewOverwrite);
         if (!reportCheck.Ok)
             return ProjectDiffRules.ErrorResult(reportCheck.Code, pv.FullPath, reportCheck.Error!);
 
@@ -1179,7 +1195,11 @@ public sealed unsafe partial class AutoshopEngine
 
         JsonObject result = ProjectReviewReport.BuildResult(outcome);
         if (outcome.ReportPath != null)
-            WriteReportFile(outcome.ReportPath, reportFormat, "autoshop_review_project report", result);
+        {
+            if (!TryWriteReportFile("review_project", outcome.ReportPath, reportFormat, "autoshop_review_project report", result, reviewOverwrite, out ArtifactWriteRecord? artRec, out ArtifactWriteResult? artFail))
+                return ProjectDiffRules.ErrorResult(artFail!.Code, pv.FullPath, artFail.Error!);
+            AttachArtifactManifest(result, "review_project", artRec!, allowInsideProject: false);
+        }
         return result;
     }
 }

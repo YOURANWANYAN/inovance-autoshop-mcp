@@ -588,7 +588,7 @@ public static class McpToolCatalog
                     ["folderName"] = Prop("string", "Variable folder name from folder.txt (e.g. 'FU002触摸屏变量'). Exports all H_* tables in that folder. Takes precedence over 'tables'."),
                     ["tables"] = Prop("string", "Optional comma-separated list of table names (e.g. 'H_IO,H_手动') instead of folderName."),
                     ["outputPath"] = Prop("string", "Absolute path of the CSV file to write (atomic temp file + replace). Default: must be outside the source project directory (otherwise OUTPUT_INSIDE_SOURCE); UNC/device paths are rejected (UNSUPPORTED_PATH)."),
-                    ["overwrite"] = Prop("boolean", "If true overwrite an existing output file after backing it up under %LOCALAPPDATA%\\InovanceAutoshopMcp\\artifact-backups (returns overwritten, targetBackupPath, sha256Before; OVERWRITE_BACKUP_FAILED if the backup cannot be written). Default false: existing file returns OUTPUT_EXISTS."),
+                    ["overwrite"] = Prop("boolean", "If true overwrite an existing output file after backing it up under %LOCALAPPDATA%\\InovanceAutoshopMcp\\artifact-backups (returns overwritten, targetBackupPath, sha256Before, artifactManifest, artifactLogPath; OVERWRITE_BACKUP_FAILED if the backup cannot be written). Default false: existing file returns OUTPUT_EXISTS."),
                     ["allowInsideProject"] = Prop("boolean", "Opt-in (default false) allowing the output inside the project directory only when its relative path matches a declared artifact pattern (exports/*.csv, exports/**/*.csv, hmi_exports/*.csv, hmi_exports/**/*.csv, reports/*.csv, reports/**/*.csv). Existing non-artifact project files (folder.txt, .hcp, .hcpp, .gvt, .stru, POUs) can never be overwritten (SOURCE_FILE_OVERWRITE_FORBIDDEN); junctions/symlinks inside the project are rejected (OUTPUT_INSIDE_SOURCE)."),
                     ["addressSync"] = Prop("string", "auto (default): compile in the temporary copy only when the content fingerprint has no successful cached compile; always: always compile; never: skip compile and use the saved address map / session addresses as-is.")
                 }, ["projectPath", "outputPath"])
@@ -623,8 +623,9 @@ public static class McpToolCatalog
                     ["compile"] = Prop("boolean", "Run AutoShop's native headless compiler on a fresh temp copy (default: true). When false, compile.status='skipped' and verification.passed=false."),
                     ["readback"] = Prop("boolean", "Perform independent readback on a temp copy (default: true). When false, readback checks are 'skipped' and verification.passed=false."),
                     ["strict"] = Prop("boolean", "When true (default) static warnings also fail verification; when false only severity=error findings fail."),
-                    ["reportPath"] = Prop("string", "Optional report file path (outside the source project; existing file returns OUTPUT_EXISTS)."),
-                    ["reportFormat"] = Prop("string", "'json' (default) or 'html'.")
+                    ["reportPath"] = Prop("string", "Optional report file path outside the source project (OUTPUT_INSIDE_SOURCE otherwise). Existing report returns OUTPUT_EXISTS unless overwrite=true; overwriting backs the old report up first (artifact manifest with before/after hashes + backupPath)."),
+                    ["reportFormat"] = Prop("string", "'json' (default) or 'html'."),
+                    ["overwrite"] = Prop("boolean", "If true, overwrite an existing report after backing it up to %LOCALAPPDATA%\\InovanceAutoshopMcp\\artifact-backups (default false). Result includes artifactManifest and artifactLogPath.")
                 }, ["projectPath"])
             ),
             new(
@@ -640,8 +641,9 @@ public static class McpToolCatalog
                         ["description"] = "Optional subset of ruleIds to run (default: all rules).",
                         ["items"] = new JsonObject { ["type"] = "string" }
                     },
-                    ["reportPath"] = Prop("string", "Optional report file path (outside the source project; existing file returns OUTPUT_EXISTS)."),
-                    ["reportFormat"] = Prop("string", "'json' (default) or 'html'.")
+                    ["reportPath"] = Prop("string", "Optional report file path outside the source project (OUTPUT_INSIDE_SOURCE otherwise). Existing report returns OUTPUT_EXISTS unless overwrite=true; overwriting backs the old report up first (artifact manifest with before/after hashes + backupPath)."),
+                    ["reportFormat"] = Prop("string", "'json' (default) or 'html'."),
+                    ["overwrite"] = Prop("boolean", "If true, overwrite an existing report after backing it up to %LOCALAPPDATA%\\InovanceAutoshopMcp\\artifact-backups (default false). Result includes artifactManifest and artifactLogPath.")
                 }, ["projectPath"])
             ),
             new(
