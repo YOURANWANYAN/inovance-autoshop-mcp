@@ -337,7 +337,12 @@ public static class HmiOutputPolicy
             if (src.Length > root.Length)
                 src = src.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
+        string? realFull = PathEscapeRules.TryRealPath(full);
+        if (realFull == null)
+            return new HmiOutputCheck(false, CodeInvalidArgument, $"INVALID_ARGUMENT: outputPath could not be resolved safely (link/junction loop or unreadable path): {full}", full, false, false);
         bool inside = src.Length > 0 && IsInside(full, src);
+        if (!inside && src.Length > 0 && PathEscapeRules.ResolvesInside(full, src))
+            return new HmiOutputCheck(false, CodeOutputInsideSource, $"OUTPUT_INSIDE_SOURCE: outputPath resolves inside the source project directory via a link/junction ({realFull}): {full}", full, true, false);
         if (inside)
         {
             string rel = Path.GetRelativePath(src, full).Replace('\\', '/');

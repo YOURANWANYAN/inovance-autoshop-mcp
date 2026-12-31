@@ -72,7 +72,9 @@ public static class WriteToolCatalog
         "*.hcp", "*.hcpp", "*.gvt", "*.gdt", "*.fbi", "*.fci", "*.stru", "*.enum",
         "*.ld", "*.st", "*.fb", "*.fc", "*.flib", "*.libtemp",
         "*.xml", "*.sdt", "*.ini", "*.csv", "*.am", "*.ab", "*.bin", "*.dat", "*.txt",
-        "*.vi", "*.foid", "*.vid", "*.ecgvt"
+        "*.vi", "*.foid", "*.vid", "*.ecgvt",
+        // Native cross-reference data the engine rewrites when variables/addresses change.
+        "*.gdtx", "*.esi"
     };
 
     public static readonly string[] ArtifactGlobs = HmiOutputPolicy.AllowedArtifactGlobs;
@@ -313,7 +315,43 @@ public static class StagingWorkspace
     public static void DeleteRoot(string? root)
     {
         if (string.IsNullOrEmpty(root)) return;
-        try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); } catch { }
+        string full;
+        try { full = Path.GetFullPath(root); }
+        catch { return; }
+        // Windows cannot delete a directory tree that contains the process current directory.
+        // Native project sessions switch cwd into the staging clone, so step out before deleting;
+        // otherwise files are removed but empty "project"/root shells stay behind (leftover temp dirs).
+        try
+        {
+            string cur = Directory.GetCurrentDirectory();
+            if (ProjectPaths.IsInside(cur, full))
+                Directory.SetCurrentDirectory(Path.GetTempPath());
+        }
+        catch { }
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                if (!Directory.Exists(full)) return;
+                Directory.Delete(full, recursive: true);
+                return;
+            }
+            catch
+            {
+                if (attempt < 2) Thread.Sleep(60);
+            }
+        }
+        // Last resort: remove empty shells bottom-up so no empty "<temp>/inovance-tx-*" dirs linger.
+        try
+        {
+            if (!Directory.Exists(full)) return;
+            foreach (string dir in Directory.GetDirectories(full, "*", SearchOption.AllDirectories).OrderByDescending(d => d.Length))
+            {
+                try { Directory.Delete(dir, recursive: false); } catch { }
+            }
+            Directory.Delete(full, recursive: false);
+        }
+        catch { }
     }
 
     // Enumerates files without descending into junctions / symlinked directories.
@@ -806,7 +844,7 @@ public sealed class TransactionStore
                 throw new TransactionException(TransactionCodes.InvalidArgument, $"INVALID_ARGUMENT: backupRoot is not a valid path ({ex.Message}): {raw}");
             }
         }
-        if (ProjectPaths.IsInside(root, projectRootDir))
+        if (ProjectPaths.IsInside(root, projectRootDir) || PathEscapeRules.ResolvesInside(root, projectRootDir))
             throw new TransactionException(TransactionCodes.BackupInsideSource, $"BACKUP_INSIDE_SOURCE: backupRoot must be outside the source project directory ({projectRootDir}): {root}");
         Directory.CreateDirectory(root);
         return root;

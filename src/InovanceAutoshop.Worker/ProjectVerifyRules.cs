@@ -39,6 +39,86 @@ public sealed record PathCheckResult(
     string ProjectDir,
     string HcpPath);
 
+// Resolves reparse points (junctions / symlinks) component by component so output/backup policy
+// checks compare real filesystem locations, not only lexical paths. Lexically-outside paths that
+// resolve inside the source project must not bypass the output rules (task book §3.4/§4.17).
+public static class PathEscapeRules
+{
+    public static string? TryRealPath(string? path) => TryRealPathCore(path, 0);
+
+    private static string? TryRealPathCore(string? path, int depth)
+    {
+        if (depth > 16 || string.IsNullOrWhiteSpace(path)) return null;
+        string full;
+        try { full = Path.GetFullPath(path!.Trim()); }
+        catch { return null; }
+        try
+        {
+            string root = Path.GetPathRoot(full) ?? "";
+            if (root.Length == 0) return full;
+            string remainder = full[root.Length..];
+            string[] parts = remainder.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            string cur = root;
+            foreach (string part in parts)
+            {
+                string next = Path.Combine(cur, part);
+                bool exists = Directory.Exists(next) || File.Exists(next);
+                if (exists)
+                {
+                    FileAttributes attrs;
+                    try { attrs = File.GetAttributes(next); }
+                    catch { return null; }
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        FileSystemInfo? target = Directory.Exists(next)
+                            ? new DirectoryInfo(next).ResolveLinkTarget(returnFinalTarget: true)
+                            : new FileInfo(next).ResolveLinkTarget(returnFinalTarget: true);
+                        if (target == null) return null;
+                        string? resolved = TryRealPathCore(target.FullName, depth + 1);
+                        if (resolved == null) return null;
+                        cur = resolved;
+                        continue;
+                    }
+                }
+                cur = next;
+            }
+            return cur;
+        }
+        catch { return null; }
+    }
+
+    // True when both paths resolve and the real candidate lies inside the real directory.
+    public static bool ResolvesInside(string candidatePath, string directoryPath)
+    {
+        string? c = TryRealPath(candidatePath);
+        string? d = TryRealPath(directoryPath);
+        if (c == null || d == null) return false;
+        return ProjectPaths.IsInside(c, d);
+    }
+
+    public static bool TraversesReparsePoint(string projectDir, string fullPath)
+    {
+        try
+        {
+            string root = ProjectPaths.Normalize(projectDir);
+            string full = Path.GetFullPath(fullPath);
+            if (!ProjectPaths.IsInside(full, root)) return false;
+            string? rel = Path.GetRelativePath(root, full);
+            if (string.IsNullOrEmpty(rel) || rel == ".") return false;
+            string cur = root;
+            foreach (string part in rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part == "..") return true;
+                cur = Path.Combine(cur, part);
+                if (!Directory.Exists(cur) && !File.Exists(cur)) break;
+                if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0) return true;
+            }
+            return false;
+        }
+        catch { return true; }
+    }
+}
+
 public static class ProjectPaths
 {
     public static string Normalize(string path)
@@ -162,12 +242,24 @@ public static class ProjectPaths
             return (false, ProjectToolCodes.InvalidArgument, $"INVALID_ARGUMENT: outputPath is not a valid path ({ex.Message}): {trimmed}", trimmed);
         }
 
+        // Resolve junctions/symlinks: a path that is lexically outside but really resolves inside the
+        // source (or baseline) must not bypass the output policy.
+        string? realFull = PathEscapeRules.TryRealPath(full);
+        if (realFull == null)
+            return (false, ProjectToolCodes.InvalidArgument, $"INVALID_ARGUMENT: outputPath could not be resolved safely (link/junction loop or unreadable path): {full}", full);
+
         if (!string.IsNullOrWhiteSpace(sourceDir) && IsInside(full, sourceDir!))
             return (false, ProjectToolCodes.OutputInsideSource,
                 $"OUTPUT_INSIDE_SOURCE: outputPath must be outside the source project directory ({sourceDir}): {full}", full);
+        if (!string.IsNullOrWhiteSpace(sourceDir) && PathEscapeRules.ResolvesInside(full, sourceDir!))
+            return (false, ProjectToolCodes.OutputInsideSource,
+                $"OUTPUT_INSIDE_SOURCE: outputPath resolves inside the source project directory via a link/junction ({realFull}): {full}", full);
         if (!string.IsNullOrWhiteSpace(baselineDir) && IsInside(full, baselineDir!))
             return (false, ProjectToolCodes.OutputInsideSource,
                 $"OUTPUT_INSIDE_SOURCE: outputPath must be outside the baseline project directory ({baselineDir}): {full}", full);
+        if (!string.IsNullOrWhiteSpace(baselineDir) && PathEscapeRules.ResolvesInside(full, baselineDir!))
+            return (false, ProjectToolCodes.OutputInsideSource,
+                $"OUTPUT_INSIDE_SOURCE: outputPath resolves inside the baseline project directory via a link/junction ({realFull}): {full}", full);
 
         if (Directory.Exists(full))
             return (false, ProjectToolCodes.OutputExists, $"OUTPUT_EXISTS: outputPath is an existing directory: {full}", full);

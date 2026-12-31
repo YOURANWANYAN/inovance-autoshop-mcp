@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using InovanceAutoshop.Worker;
 using Xunit;
 
@@ -102,6 +103,52 @@ public class ProjectTransactionLiveTests
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             File.Copy(file, target, overwrite: true);
         }
+    }
+
+    private static Dictionary<string, string> SnapshotWithMeta(string dir)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(dir, file).Replace('\\', '/');
+            var fi = new FileInfo(file);
+            string sha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))).ToLowerInvariant();
+            map[rel] = $"{fi.Length}|{fi.LastWriteTimeUtc.Ticks}|{sha}";
+        }
+        return map;
+    }
+
+    private static void AssertSameMeta(Dictionary<string, string> a, Dictionary<string, string> b, string context)
+    {
+        Assert.True(a.Count == b.Count, $"{context}: file count {a.Count} != {b.Count}");
+        foreach (var kv in a)
+        {
+            Assert.True(b.TryGetValue(kv.Key, out string? v), $"{context}: missing file {kv.Key}");
+            Assert.Equal(kv.Value, v);
+        }
+    }
+
+    private static (Process Proc, string ArgFile) StartCliRaw(string tool, string jsonArgs, string txHome)
+    {
+        string argFile = Path.Combine(Path.GetTempPath(), "mcp_tx_arg_" + Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(argFile, jsonArgs, new UTF8Encoding(false));
+        var psi = new ProcessStartInfo
+        {
+            FileName = McpExePath,
+            WorkingDirectory = RepoRoot,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add("cli");
+        psi.ArgumentList.Add(tool);
+        psi.ArgumentList.Add("@" + argFile);
+        psi.Environment["AUTOSHOP_TX_HOME"] = txHome;
+        Process p = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start inovance-autoshop-mcp.exe");
+        return (p, argFile);
     }
 
     [SkippableFact]
@@ -325,6 +372,203 @@ public class ProjectTransactionLiveTests
                 Assert.True(d.RootElement.GetProperty("restored").GetBoolean());
             }
             AssertSameSnapshot(before, Snapshot(projDir), "after restore_backup (compile test)");
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); } catch { }
+        }
+    }
+
+    // Optional live acceptance coverage for task book §4 items 1/2/3/6/7/8/9/11/13/14:
+    // mtime invariance, PROJECT_LOCKED, concurrent apply+write conflict, PLAN_STALE / PLAN_EXPIRED /
+    // PLAN_NOT_FOUND, delete CONFIRM_REQUIRED, no temp leftovers, Chinese+space project path,
+    // report output guard + artifact overwrite lifecycle.
+    [SkippableFact]
+    public void TransactionLayer_OptionalLiveProject_GuardsLocksFailuresAndLeftovers()
+    {
+        string? envProject = Environment.GetEnvironmentVariable("AUTOSHOP_P0B_E2E_PROJECT");
+        if (string.IsNullOrWhiteSpace(envProject) || (!File.Exists(envProject) && !Directory.Exists(envProject)))
+            Skip.If(true, "Set AUTOSHOP_P0B_E2E_PROJECT to a disposable copy of an AutoShop project (.hcp or directory) to run this live acceptance test.");
+        Assert.True(File.Exists(McpExePath), $"Build solution first so '{McpExePath}' exists.");
+
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "inovance_p0b_guard_" + Guid.NewGuid().ToString("N")[..8]);
+        string txHome = Path.Combine(tmpRoot, "txhome");
+        string srcDir = Directory.Exists(envProject!) ? envProject! : Path.GetDirectoryName(envProject!)!;
+        // Chinese + space path exercises §4.9 on every call below.
+        string projDir = Path.Combine(tmpRoot, "验收 副本", "proj");
+        try
+        {
+            CopyDir(srcDir, projDir);
+            string hcpName = Path.GetFileName(envProject!);
+            if (Directory.Exists(envProject!))
+                hcpName = Directory.GetFiles(projDir, "*.hcp", SearchOption.TopDirectoryOnly).Select(Path.GetFileName).First()!;
+            string hcp = Path.Combine(projDir, hcpName);
+            var beforeMeta = SnapshotWithMeta(projDir);
+            var beforeHash = Snapshot(projDir);
+            var tempBefore = new HashSet<string>(
+                Directory.GetDirectories(Path.GetTempPath(), "inovance-tx-*").Select(Path.GetFileName)!,
+                StringComparer.OrdinalIgnoreCase);
+
+            // 1) dryRun: file list, sizes, hashes AND mtimes stay identical (§4.1).
+            var (_, outDry) = RunCli("autoshop_upsert_st_pou", new { projectPath = hcp, pouName = "SBR_TX_DRY", pouKind = "SBR", code = "g_dry := 1;", dryRun = true }, txHome);
+            using (var d = JsonDocument.Parse(outDry))
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outDry);
+            AssertSameMeta(beforeMeta, SnapshotWithMeta(projDir), "after dryRun");
+
+            // 2) externally held exclusive lock -> PROJECT_LOCKED, source untouched (§4.2).
+            string locksDir = Path.Combine(txHome, "locks");
+            Directory.CreateDirectory(locksDir);
+            string lockPath = Path.Combine(locksDir, ProjectWriteLock.LockKey(projDir) + ".lock");
+            using (var fs = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                var (_, outLocked) = RunCli("autoshop_upsert_st_pou", new { projectPath = hcp, pouName = "SBR_TX_LK", pouKind = "SBR", code = "g_lk := 1;" }, txHome);
+                using var d = JsonDocument.Parse(outLocked);
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outLocked);
+                Assert.Equal("PROJECT_LOCKED", d.RootElement.GetProperty("code").GetString());
+            }
+            AssertSameMeta(beforeMeta, SnapshotWithMeta(projDir), "after PROJECT_LOCKED");
+
+            // 3) delete_variables without confirm -> CONFIRM_REQUIRED, source untouched (§4.7).
+            var (_, outDel) = RunCli("autoshop_delete_variables", new { projectPath = hcp, names = new[] { "NoSuchVar_Tx" } }, txHome);
+            using (var d = JsonDocument.Parse(outDel))
+            {
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outDel);
+                Assert.Equal("CONFIRM_REQUIRED", d.RootElement.GetProperty("code").GetString());
+            }
+            AssertSameMeta(beforeMeta, SnapshotWithMeta(projDir), "after delete_variables CONFIRM_REQUIRED");
+
+            // 4) PLAN_STALE: source modified after prepare -> apply refuses.
+            var (_, outPrep) = RunCli("autoshop_prepare_edit", new
+            {
+                projectPath = hcp,
+                operations = new object[] { new { tool = "upsert_st_pou", args = new { pouName = "SBR_TX_GUARD", pouKind = "SBR", code = "g_guard := 1;" } } }
+            }, txHome);
+            string stalePlan;
+            using (var d = JsonDocument.Parse(outPrep))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outPrep);
+                stalePlan = d.RootElement.GetProperty("planId").GetString()!;
+            }
+            AssertSameMeta(beforeMeta, SnapshotWithMeta(projDir), "after prepare_edit (guards test)");
+            string marker = Path.Combine(projDir, "tx_guard_marker.txt");
+            File.WriteAllText(marker, "marker", new UTF8Encoding(false));
+            var (_, outStale) = RunCli("autoshop_apply_edit", new { planId = stalePlan, confirm = true }, txHome);
+            using (var d = JsonDocument.Parse(outStale))
+            {
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outStale);
+                Assert.Equal("PLAN_STALE", d.RootElement.GetProperty("code").GetString());
+            }
+            File.Delete(marker);
+            AssertSameMeta(beforeMeta, SnapshotWithMeta(projDir), "after PLAN_STALE");
+
+            // 5) PLAN_EXPIRED (tampered expiry) then cancel -> PLAN_NOT_FOUND.
+            string planFile = Path.Combine(txHome, "plans", stalePlan + ".json");
+            JsonObject planNode = JsonNode.Parse(File.ReadAllText(planFile))!.AsObject();
+            string expiryKey = planNode.Select(kv => kv.Key).FirstOrDefault(k => k.Equals("expiresAtUtc", StringComparison.OrdinalIgnoreCase)) ?? "expiresAtUtc";
+            planNode[expiryKey] = DateTime.UtcNow.AddMinutes(-5).ToString("o");
+            File.WriteAllText(planFile, planNode.ToJsonString(), new UTF8Encoding(false));
+            var (_, outExp) = RunCli("autoshop_apply_edit", new { planId = stalePlan, confirm = true }, txHome);
+            using (var d = JsonDocument.Parse(outExp))
+            {
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outExp);
+                Assert.Equal("PLAN_EXPIRED", d.RootElement.GetProperty("code").GetString());
+            }
+            AssertSameMeta(beforeMeta, SnapshotWithMeta(projDir), "after PLAN_EXPIRED");
+            var (_, outCancel) = RunCli("autoshop_cancel_edit", new { planId = stalePlan }, txHome);
+            using (var d = JsonDocument.Parse(outCancel))
+                Assert.True(d.RootElement.GetProperty("cancelled").GetBoolean(), outCancel);
+            var (_, outGone) = RunCli("autoshop_apply_edit", new { planId = stalePlan, confirm = true }, txHome);
+            using (var d = JsonDocument.Parse(outGone))
+                Assert.Equal("PLAN_NOT_FOUND", d.RootElement.GetProperty("code").GetString());
+
+            // 6) concurrent write while apply holds the project lock -> PROJECT_LOCKED (§4.3).
+            var (_, outPrep2) = RunCli("autoshop_prepare_edit", new
+            {
+                projectPath = hcp,
+                operations = new object[] { new { tool = "upsert_st_pou", args = new { pouName = "SBR_TX_RACE", pouKind = "SBR", code = "g_race := 1;" } } }
+            }, txHome);
+            string racePlan, raceBackup;
+            using (var d = JsonDocument.Parse(outPrep2))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outPrep2);
+                racePlan = d.RootElement.GetProperty("planId").GetString()!;
+                raceBackup = d.RootElement.GetProperty("backupId").GetString()!;
+            }
+            var (applyProc, applyArgFile) = StartCliRaw("autoshop_apply_edit", JsonSerializer.Serialize(new { planId = racePlan, confirm = true }), txHome);
+            string raceOut;
+            try
+            {
+                Thread.Sleep(900);
+                var (_, outBusy) = RunCli("autoshop_upsert_st_pou", new { projectPath = hcp, pouName = "SBR_TX_BUSY", pouKind = "SBR", code = "g_busy := 1;", dryRun = true }, txHome);
+                using (var d = JsonDocument.Parse(outBusy))
+                {
+                    Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outBusy);
+                    Assert.Equal("PROJECT_LOCKED", d.RootElement.GetProperty("code").GetString());
+                }
+                raceOut = applyProc.StandardOutput.ReadToEnd();
+                _ = applyProc.StandardError.ReadToEnd();
+                applyProc.WaitForExit(240_000);
+            }
+            finally
+            {
+                try { if (!applyProc.HasExited) applyProc.Kill(true); } catch { }
+                try { if (File.Exists(applyArgFile)) File.Delete(applyArgFile); } catch { }
+            }
+            using (var d = JsonDocument.Parse(raceOut))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), raceOut);
+                Assert.True(d.RootElement.GetProperty("applied").GetBoolean(), raceOut);
+            }
+            var (_, outRestore) = RunCli("autoshop_restore_backup", new { backupId = raceBackup, projectPath = hcp, confirm = true }, txHome);
+            using (var d = JsonDocument.Parse(outRestore))
+                Assert.True(d.RootElement.GetProperty("restored").GetBoolean(), outRestore);
+            AssertSameSnapshot(beforeHash, Snapshot(projDir), "after race restore (content)");
+
+            // 7) report outputs: inside-source rejected (§4.11/13); outside artifact overwrite lifecycle (§4.14).
+            var (_, outRepIn) = RunCli("autoshop_review_project", new { projectPath = hcp, reportPath = Path.Combine(projDir, "reports", "review.json") }, txHome);
+            using (var d = JsonDocument.Parse(outRepIn))
+            {
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outRepIn);
+                Assert.Equal("OUTPUT_INSIDE_SOURCE", d.RootElement.GetProperty("code").GetString());
+            }
+            Assert.False(Directory.Exists(Path.Combine(projDir, "reports")));
+            AssertSameMeta(beforeMeta, SnapshotWithMeta(projDir), "after report OUTPUT_INSIDE_SOURCE");
+
+            string outReport = Path.Combine(tmpRoot, "out", "review.json");
+            var (_, outRep1) = RunCli("autoshop_review_project", new { projectPath = hcp, reportPath = outReport }, txHome);
+            using (var d = JsonDocument.Parse(outRep1))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outRep1);
+                JsonElement man = d.RootElement.GetProperty("artifactManifest");
+                Assert.Equal(1, man.GetProperty("artifactsCreated").GetArrayLength());
+                Assert.Equal(0, man.GetProperty("artifactsOverwritten").GetArrayLength());
+            }
+            Assert.True(File.Exists(outReport));
+            var (_, outRep2) = RunCli("autoshop_review_project", new { projectPath = hcp, reportPath = outReport }, txHome);
+            using (var d = JsonDocument.Parse(outRep2))
+            {
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outRep2);
+                Assert.Equal("OUTPUT_EXISTS", d.RootElement.GetProperty("code").GetString());
+            }
+            var (_, outRep3) = RunCli("autoshop_review_project", new { projectPath = hcp, reportPath = outReport, overwrite = true }, txHome);
+            using (var d = JsonDocument.Parse(outRep3))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outRep3);
+                JsonElement man = d.RootElement.GetProperty("artifactManifest");
+                Assert.Equal(1, man.GetProperty("artifactsOverwritten").GetArrayLength());
+                JsonElement ow = man.GetProperty("artifactsOverwritten")[0];
+                Assert.False(string.IsNullOrWhiteSpace(ow.GetProperty("sha256Before").GetString()));
+                Assert.True(File.Exists(ow.GetProperty("backupPath").GetString()!));
+            }
+
+            // 8) no leftovers after failures/commits (§4.8): staging temp roots, commit temp files, plan temp files.
+            var tempAfter = Directory.GetDirectories(Path.GetTempPath(), "inovance-tx-*").Select(Path.GetFileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            tempAfter.ExceptWith(tempBefore);
+            Assert.Empty(tempAfter);
+            Assert.Empty(Directory.EnumerateFiles(projDir, "*.tx-tmp-*", SearchOption.AllDirectories));
+            Assert.Empty(Directory.EnumerateFiles(projDir, "*.tmp-*", SearchOption.AllDirectories));
+            if (Directory.Exists(Path.Combine(txHome, "plans")))
+                Assert.Empty(Directory.EnumerateFiles(Path.Combine(txHome, "plans"), "*.tmp*", SearchOption.AllDirectories));
         }
         finally
         {
