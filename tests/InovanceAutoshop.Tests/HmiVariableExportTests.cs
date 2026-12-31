@@ -246,6 +246,95 @@ public class HmiVariableExportUnitTests
         Assert.Equal("line1 line2", cols[11]);
     }
 
+    [Fact]
+    public void OutputPolicy_EnforcesOutsideDefaultAllowedArtifactGlobsAndSourceOverwriteBan()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "hmi_policy_" + Guid.NewGuid().ToString("N"));
+        string src = Path.Combine(root, "proj");
+        Directory.CreateDirectory(src);
+        try
+        {
+            File.WriteAllText(Path.Combine(src, "folder.txt"), "x");
+            File.WriteAllText(Path.Combine(src, "main.hcp"), "x");
+            string outsideNew = Path.Combine(root, "out.csv");
+            string outsideExisting = Path.Combine(root, "exists.csv");
+            File.WriteAllText(outsideExisting, "old");
+
+            // Invalid / unsupported inputs.
+            Assert.Equal(HmiOutputPolicy.CodeInvalidArgument, HmiOutputPolicy.Check("", src, false, false).Code);
+            Assert.Equal(HmiOutputPolicy.CodeInvalidArgument, HmiOutputPolicy.Check("   ", src, false, false).Code);
+            Assert.Equal(HmiOutputPolicy.CodeInvalidArgument, HmiOutputPolicy.Check(Path.Combine(root, "a|b.csv"), src, false, false).Code);
+            Assert.Equal(HmiOutputPolicy.CodeInvalidArgument, HmiOutputPolicy.Check(Path.Combine(root, "a*.csv"), src, false, false).Code);
+            Assert.Equal(HmiOutputPolicy.CodeUnsupportedPath, HmiOutputPolicy.Check(@"\\server\share\out.csv", src, false, false).Code);
+
+            // Outside the project: allowed by default, existing target requires overwrite.
+            var okNew = HmiOutputPolicy.Check(outsideNew, src, false, false);
+            Assert.True(okNew.Ok);
+            Assert.False(okNew.InsideSource);
+            Assert.False(okNew.OverwritesExisting);
+            Assert.Equal(Path.GetFullPath(outsideNew), okNew.FullPath);
+            var exNo = HmiOutputPolicy.Check(outsideExisting, src, false, false);
+            Assert.Equal(HmiOutputPolicy.CodeOutputExists, exNo.Code);
+            var exYes = HmiOutputPolicy.Check(outsideExisting, src, true, false);
+            Assert.True(exYes.Ok);
+            Assert.False(exYes.InsideSource);
+            Assert.True(exYes.OverwritesExisting);
+            // ".." escaping the project is outside, not inside.
+            var dotdot = HmiOutputPolicy.Check(Path.Combine(src, "..", "out2.csv"), src, false, false);
+            Assert.True(dotdot.Ok);
+            Assert.False(dotdot.InsideSource);
+            // Existing directory target is rejected.
+            Assert.Equal(HmiOutputPolicy.CodeOutputExists, HmiOutputPolicy.Check(root, src, true, true).Code);
+
+            // Inside the project: denied by default; allowed only with opt-in + allowed artifact glob.
+            string inExports = Path.Combine(src, "exports", "hmi.csv");
+            var inDefault = HmiOutputPolicy.Check(inExports, src, false, false);
+            Assert.Equal(HmiOutputPolicy.CodeOutputInsideSource, inDefault.Code);
+            Assert.True(inDefault.InsideSource);
+            var inOptIn = HmiOutputPolicy.Check(inExports, src, false, true);
+            Assert.True(inOptIn.Ok);
+            Assert.True(inOptIn.InsideSource);
+            Assert.False(inOptIn.OverwritesExisting);
+            var inNested = HmiOutputPolicy.Check(Path.Combine(src, "hmi_exports", "a", "b.csv"), src, true, true);
+            Assert.True(inNested.Ok);
+            var inOther = HmiOutputPolicy.Check(Path.Combine(src, "notes", "hmi.csv"), src, true, true);
+            Assert.Equal(HmiOutputPolicy.CodeOutputInsideSource, inOther.Code);
+            var inRoot = HmiOutputPolicy.Check(Path.Combine(src, "hmi.csv"), src, true, true);
+            Assert.Equal(HmiOutputPolicy.CodeOutputInsideSource, inRoot.Code);
+
+            // Existing non-artifact project files are never overwritable (even with overwrite+opt-in).
+            var protectFolder = HmiOutputPolicy.Check(Path.Combine(src, "folder.txt"), src, true, true);
+            Assert.Equal(HmiOutputPolicy.CodeSourceOverwriteForbidden, protectFolder.Code);
+            var protectHcp = HmiOutputPolicy.Check(Path.Combine(src, "main.hcp"), src, true, true);
+            Assert.Equal(HmiOutputPolicy.CodeSourceOverwriteForbidden, protectHcp.Code);
+            var protectCsv = HmiOutputPolicy.Check(Path.Combine(src, "exports.csv"), src, true, true);
+            Assert.Equal(HmiOutputPolicy.CodeOutputInsideSource, protectCsv.Code);
+
+            // Existing artifact inside: OUTPUT_EXISTS without overwrite, opt-in overwrite allowed.
+            Directory.CreateDirectory(Path.Combine(src, "exports"));
+            File.WriteAllText(inExports, "old");
+            var artNo = HmiOutputPolicy.Check(inExports, src, false, true);
+            Assert.Equal(HmiOutputPolicy.CodeOutputExists, artNo.Code);
+            var artYes = HmiOutputPolicy.Check(inExports, src, true, true);
+            Assert.True(artYes.Ok);
+            Assert.True(artYes.InsideSource);
+            Assert.True(artYes.OverwritesExisting);
+            // Existing artifact inside without opt-in is still refused (opt-in is required even to overwrite it).
+            var artNoOptIn = HmiOutputPolicy.Check(inExports, src, true, false);
+            Assert.Equal(HmiOutputPolicy.CodeOutputInsideSource, artNoOptIn.Code);
+
+            // Glob matching basics.
+            Assert.True(HmiOutputPolicy.GlobMatch("exports/*.csv", @"exports\a.csv"));
+            Assert.False(HmiOutputPolicy.GlobMatch("exports/*.csv", "exports/sub/a.csv"));
+            Assert.True(HmiOutputPolicy.GlobMatch("exports/**/*.csv", "exports/sub/a.csv"));
+            Assert.False(HmiOutputPolicy.GlobMatch("exports/*.csv", "exports/a.txt"));
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+
     internal static List<string> ParseCsvLine(string line)
     {
         var cols = new List<string>();
@@ -459,6 +548,52 @@ public class HmiVariableExportLiveTests
                 Assert.Equal(regBefore.Count, regAfter.Count);
                 foreach (var kv in regBefore)
                     Assert.Equal(kv.Value, regAfter[kv.Key]);
+
+                // Output-path policy on the disposable copy (task book §3.4).
+                string insideOut = Path.Combine(regDir, "exports", "e2e.csv");
+                var insideDenied = RunCli("autoshop_export_hmi_variables", new { projectPath = regProj, folderName, outputPath = insideOut });
+                using (var dInside = JsonDocument.Parse(insideDenied.Stdout))
+                {
+                    Assert.False(dInside.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.Equal("OUTPUT_INSIDE_SOURCE", dInside.RootElement.GetProperty("code").GetString());
+                }
+                Assert.False(Directory.Exists(Path.Combine(regDir, "exports")));
+
+                var overwriteSource = RunCli("autoshop_export_hmi_variables", new { projectPath = regProj, folderName, outputPath = Path.Combine(regDir, "folder.txt"), overwrite = true, allowInsideProject = true });
+                using (var dForbid = JsonDocument.Parse(overwriteSource.Stdout))
+                {
+                    Assert.False(dForbid.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.Equal("SOURCE_FILE_OVERWRITE_FORBIDDEN", dForbid.RootElement.GetProperty("code").GetString());
+                }
+                Assert.Equal(regBefore["folder.txt"], SnapshotProject(regDir)["folder.txt"]);
+
+                var allowed = RunCli("autoshop_export_hmi_variables", new { projectPath = regProj, folderName, outputPath = insideOut, allowInsideProject = true, addressSync = "never" });
+                Assert.True(allowed.ExitCode == 0, $"allowed export failed: {allowed.Stdout}\n{allowed.Stderr}");
+                using (var dAllowed = JsonDocument.Parse(allowed.Stdout))
+                {
+                    Assert.True(dAllowed.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.True(dAllowed.RootElement.GetProperty("allowInsideProject").GetBoolean());
+                    Assert.False(dAllowed.RootElement.GetProperty("overwritten").GetBoolean());
+                }
+                Assert.True(File.Exists(insideOut));
+                byte[] firstInsideBytes = File.ReadAllBytes(insideOut);
+                string firstInsideSha = Convert.ToHexString(SHA256.HashData(firstInsideBytes)).ToLowerInvariant();
+
+                // Existing artifact inside + overwrite=true (opt-in still required) -> backed up first, then replaced.
+                var overwriteArtifact = RunCli("autoshop_export_hmi_variables", new { projectPath = regProj, folderName, outputPath = insideOut, overwrite = true, allowInsideProject = true, addressSync = "never" });
+                Assert.True(overwriteArtifact.ExitCode == 0, $"overwrite export failed: {overwriteArtifact.Stdout}\n{overwriteArtifact.Stderr}");
+                string? backupPath = null;
+                using (var dOver = JsonDocument.Parse(overwriteArtifact.Stdout))
+                {
+                    Assert.True(dOver.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.True(dOver.RootElement.GetProperty("overwritten").GetBoolean());
+                    Assert.Equal(firstInsideSha, dOver.RootElement.GetProperty("sha256Before").GetString());
+                    backupPath = dOver.RootElement.GetProperty("targetBackupPath").GetString();
+                    Assert.False(string.IsNullOrWhiteSpace(backupPath));
+                    Assert.True(File.Exists(backupPath));
+                    Assert.Equal(firstInsideBytes, File.ReadAllBytes(backupPath!));
+                }
+                try { if (!string.IsNullOrEmpty(backupPath) && File.Exists(backupPath)) File.Delete(backupPath); } catch { }
             }
             finally
             {

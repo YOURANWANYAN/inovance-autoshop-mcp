@@ -104,38 +104,25 @@ public sealed unsafe partial class AutoshopEngine
             requestedTables.Clear();
         }
 
-        string fullOutput = Path.GetFullPath(outputPath.Trim());
-        // Never write inside the source project directory (read-only guarantee / protects project files).
+        bool allowInsideProject = GetBool(args, "allowInsideProject", defaultValue: false);
         string projectFull = Path.GetFullPath(projectPath.Trim());
         string sourceDir = Directory.Exists(projectFull) ? projectFull : Path.GetDirectoryName(projectFull) ?? "";
-        if (sourceDir.Length > 0)
-        {
-            string srcNorm = sourceDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            string outNorm = fullOutput.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            bool inside = outNorm.Equals(srcNorm, StringComparison.OrdinalIgnoreCase) ||
-                          outNorm.StartsWith(srcNorm + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                          outNorm.StartsWith(srcNorm + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-            if (inside)
-            {
-                return new
-                {
-                    ok = false,
-                    code = "OUTPUT_INSIDE_PROJECT",
-                    error = $"OUTPUT_INSIDE_PROJECT: outputPath must be outside the source project directory: {fullOutput}",
-                    outputPath = fullOutput
-                };
-            }
-        }
-        if (File.Exists(fullOutput) && !overwrite)
+        // Output path policy (task book §3.4): outside the project by default -> OUTPUT_INSIDE_SOURCE;
+        // inside only with allowInsideProject=true and an allowed artifact glob; existing project files are
+        // never overwritten -> SOURCE_FILE_OVERWRITE_FORBIDDEN; existing artifact/target needs overwrite=true -> OUTPUT_EXISTS.
+        HmiOutputCheck outputCheck = HmiOutputPolicy.Check(outputPath, sourceDir, overwrite, allowInsideProject);
+        if (!outputCheck.Ok)
         {
             return new
             {
                 ok = false,
-                code = "OUTPUT_EXISTS",
-                error = $"OUTPUT_EXISTS: output file already exists: {fullOutput}. Pass overwrite=true to replace it.",
-                outputPath = fullOutput
+                code = outputCheck.Code,
+                error = outputCheck.Error,
+                outputPath = outputCheck.FullPath
             };
         }
+        string fullOutput = outputCheck.FullPath;
+        bool overwritesExisting = outputCheck.OverwritesExisting;
 
         ProjectWorkspaceContext ws = HcppContainer.ResolveReadOnly(projectPath);
         // Native project init/address allocation can rewrite table files with identical content (touching mtimes).
@@ -320,6 +307,26 @@ public sealed unsafe partial class AutoshopEngine
             state.Warnings.Add("Some characters were not representable in GBK and were replaced with '?'.");
         }
 
+        // Overwriting an existing target is only allowed after backing it up; record before/after hashes.
+        string? targetBackupPath = null;
+        string? sha256Before = null;
+        if (overwritesExisting && File.Exists(fullOutput))
+        {
+            byte[] previousBytes = File.ReadAllBytes(fullOutput);
+            sha256Before = Convert.ToHexString(SHA256.HashData(previousBytes)).ToLowerInvariant();
+            targetBackupPath = BackupArtifactTarget(fullOutput, previousBytes);
+            if (targetBackupPath == null)
+            {
+                return new
+                {
+                    ok = false,
+                    code = "OVERWRITE_BACKUP_FAILED",
+                    error = $"OVERWRITE_BACKUP_FAILED: could not back up the existing target '{fullOutput}' before overwriting it; nothing was written.",
+                    outputPath = fullOutput
+                };
+            }
+        }
+
         // Atomic write: temp file in the same directory, then move over target.
         string? parent = Path.GetDirectoryName(fullOutput);
         if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
@@ -349,6 +356,10 @@ public sealed unsafe partial class AutoshopEngine
             byteLength = bytes.Length,
             format = "easymonitor_csv",
             encoding = "GBK",
+            overwritten = overwritesExisting,
+            targetBackupPath,
+            sha256Before,
+            allowInsideProject,
             snapshotPath = ws.SnapshotPath,
             snapshotUtc = ws.SnapshotUtc,
             warning = ws.SnapshotWarning,
@@ -741,6 +752,20 @@ public sealed unsafe partial class AutoshopEngine
         }
         if (st.SysDataTypeMap == null) return null;
         return st.SysDataTypeMap.TryGetValue(typeName, out XElement? el) ? el : null;
+    }
+
+    private static string? BackupArtifactTarget(string fullOutput, byte[] previousBytes)
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "InovanceAutoshopMcp", "artifact-backups");
+            Directory.CreateDirectory(dir);
+            string name = Path.GetFileName(fullOutput) + "." + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "." + Guid.NewGuid().ToString("N")[..8];
+            string path = Path.Combine(dir, name);
+            File.WriteAllBytes(path, previousBytes);
+            return path;
+        }
+        catch { return null; }
     }
 
     private static void WarnOnce(HmiExportState st, string key, string message)

@@ -281,3 +281,140 @@ public static class HmiVariableExportRules
         return sb.ToString();
     }
 }
+
+public sealed record HmiOutputCheck(bool Ok, string Code, string? Error, string FullPath, bool InsideSource, bool OverwritesExisting);
+
+// Output-path policy for artifact-output tools (P0 task book §3.4).
+//  - Outputs default to OUTSIDE the source project directory (OUTPUT_INSIDE_SOURCE otherwise).
+//  - Inside-project output is only allowed with allowInsideProject=true AND a path matching AllowedArtifactGlobs,
+//    and never over an existing non-artifact project file (SOURCE_FILE_OVERWRITE_FORBIDDEN).
+//  - Existing target with overwrite=false returns OUTPUT_EXISTS; overwrite=true reports OverwritesExisting so the
+//    caller can back the target up first.
+public static class HmiOutputPolicy
+{
+    public const string CodeOk = "OK";
+    public const string CodeOutputInsideSource = "OUTPUT_INSIDE_SOURCE";
+    public const string CodeSourceOverwriteForbidden = "SOURCE_FILE_OVERWRITE_FORBIDDEN";
+    public const string CodeOutputExists = "OUTPUT_EXISTS";
+    public const string CodeUnsupportedPath = "UNSUPPORTED_PATH";
+    public const string CodeInvalidArgument = "INVALID_ARGUMENT";
+
+    public static readonly string[] AllowedArtifactGlobs =
+    {
+        "exports/*.csv", "exports/**/*.csv",
+        "hmi_exports/*.csv", "hmi_exports/**/*.csv",
+        "reports/*.csv", "reports/**/*.csv"
+    };
+
+    public static HmiOutputCheck Check(string? rawOutput, string? sourceDir, bool overwrite, bool allowInsideProject)
+    {
+        string trimmed = (rawOutput ?? "").Trim();
+        if (trimmed.Length == 0)
+            return new HmiOutputCheck(false, CodeInvalidArgument, "INVALID_ARGUMENT: outputPath is required.", "", false, false);
+        if (trimmed.StartsWith(@"\\?\") || trimmed.StartsWith(@"\\.\") || trimmed.StartsWith(@"\\") || trimmed.StartsWith("//"))
+            return new HmiOutputCheck(false, CodeUnsupportedPath, $"UNSUPPORTED_PATH: UNC/device output paths are not supported: {trimmed}", trimmed, false, false);
+        foreach (char c in trimmed)
+        {
+            if (c == '\0' || c is '<' or '>' or '"' or '|' or '?' or '*')
+                return new HmiOutputCheck(false, CodeInvalidArgument, $"INVALID_ARGUMENT: outputPath contains invalid path characters: {trimmed}", trimmed, false, false);
+        }
+        string full;
+        try { full = Path.GetFullPath(trimmed); }
+        catch (Exception ex)
+        {
+            return new HmiOutputCheck(false, CodeInvalidArgument, $"INVALID_ARGUMENT: outputPath is not a valid path ({ex.Message}): {trimmed}", trimmed, false, false);
+        }
+        string root = Path.GetPathRoot(full) ?? "";
+        if (full.Length > root.Length)
+            full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (Directory.Exists(full))
+            return new HmiOutputCheck(false, CodeOutputExists, $"OUTPUT_EXISTS: outputPath is an existing directory: {full}", full, false, false);
+
+        string src = "";
+        if (!string.IsNullOrWhiteSpace(sourceDir))
+        {
+            src = Path.GetFullPath(sourceDir!.Trim());
+            if (src.Length > root.Length)
+                src = src.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        bool inside = src.Length > 0 && IsInside(full, src);
+        if (inside)
+        {
+            string rel = Path.GetRelativePath(src, full).Replace('\\', '/');
+            if (TraversesLinkBelow(src, full))
+                return new HmiOutputCheck(false, CodeOutputInsideSource, $"OUTPUT_INSIDE_SOURCE: outputPath traverses a link/junction inside the project directory: {full}", full, true, false);
+            bool matchesGlob = false;
+            foreach (string g in AllowedArtifactGlobs)
+                if (GlobMatch(g, rel)) { matchesGlob = true; break; }
+            if (File.Exists(full))
+            {
+                if (!matchesGlob)
+                    return new HmiOutputCheck(false, CodeSourceOverwriteForbidden, $"SOURCE_FILE_OVERWRITE_FORBIDDEN: '{full}' is an existing project file and cannot be overwritten.", full, true, false);
+                if (!allowInsideProject)
+                    return new HmiOutputCheck(false, CodeOutputInsideSource, $"OUTPUT_INSIDE_SOURCE: outputPath must be outside the source project directory ({src}): {full}. Pass allowInsideProject=true only for declared artifact paths.", full, true, false);
+                if (!overwrite)
+                    return new HmiOutputCheck(false, CodeOutputExists, $"OUTPUT_EXISTS: output file already exists: {full}. Pass overwrite=true to replace it.", full, true, false);
+                return new HmiOutputCheck(true, CodeOk, null, full, true, true);
+            }
+            if (!allowInsideProject)
+                return new HmiOutputCheck(false, CodeOutputInsideSource, $"OUTPUT_INSIDE_SOURCE: outputPath must be outside the source project directory ({src}): {full}. Pass allowInsideProject=true only for declared artifact paths.", full, true, false);
+            if (!matchesGlob)
+                return new HmiOutputCheck(false, CodeOutputInsideSource, $"OUTPUT_INSIDE_SOURCE: '{rel}' is inside the project but does not match an allowed artifact pattern ({string.Join(", ", AllowedArtifactGlobs)}).", full, true, false);
+            return new HmiOutputCheck(true, CodeOk, null, full, true, false);
+        }
+        if (File.Exists(full))
+        {
+            if (!overwrite)
+                return new HmiOutputCheck(false, CodeOutputExists, $"OUTPUT_EXISTS: output file already exists: {full}. Pass overwrite=true to replace it.", full, false, false);
+            return new HmiOutputCheck(true, CodeOk, null, full, false, true);
+        }
+        return new HmiOutputCheck(true, CodeOk, null, full, false, false);
+    }
+
+    private static bool IsInside(string candidate, string directory)
+    {
+        if (candidate.Equals(directory, StringComparison.OrdinalIgnoreCase)) return true;
+        string prefix = directory.EndsWith(Path.DirectorySeparatorChar) ? directory : directory + Path.DirectorySeparatorChar;
+        return candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Reject targets whose path passes through a reparse point (junction / symlink) below the project root.
+    private static bool TraversesLinkBelow(string projectDir, string fullPath)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(fullPath) ?? projectDir;
+            string rel = Path.GetRelativePath(projectDir, dir);
+            if (string.IsNullOrEmpty(rel) || rel == ".") return false;
+            string cur = projectDir;
+            foreach (string part in rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part == "..") return true;
+                cur = Path.Combine(cur, part);
+                if (!Directory.Exists(cur)) break;
+                var di = new DirectoryInfo(cur);
+                if ((di.Attributes & FileAttributes.ReparsePoint) != 0) return true;
+            }
+            return false;
+        }
+        catch { return true; }
+    }
+
+    public static bool GlobMatch(string glob, string relPath)
+    {
+        var sb = new StringBuilder("^");
+        for (int i = 0; i < glob.Length; i++)
+        {
+            char c = glob[i];
+            if (c == '*')
+            {
+                if (i + 1 < glob.Length && glob[i + 1] == '*') { sb.Append(".*"); i++; }
+                else sb.Append("[^/]*");
+            }
+            else if (c == '?') sb.Append("[^/]");
+            else sb.Append(Regex.Escape(c.ToString()));
+        }
+        sb.Append('$');
+        return Regex.IsMatch(relPath.Replace('\\', '/'), sb.ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
+}
