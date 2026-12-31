@@ -575,4 +575,75 @@ public class ProjectTransactionLiveTests
             try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); } catch { }
         }
     }
+
+    // Live acceptance for the .hcpp build pre-backup / restore loop (§4.5/§4.14 follow-up):
+    // build_project over an existing .hcpp backs up the archive (+ "<stem>_project/" scope) with the
+    // scope root as manifest ProjectDir, so restore_backup with the same .hcpp path restores the old
+    // archive instead of failing with BACKUP_MISMATCH.
+    [SkippableFact]
+    public void TransactionLayer_OptionalLiveProject_HcppBuildConfirmBackupRestoresArchive()
+    {
+        string? envProject = Environment.GetEnvironmentVariable("AUTOSHOP_P0B_E2E_PROJECT");
+        if (string.IsNullOrWhiteSpace(envProject) || (!File.Exists(envProject) && !Directory.Exists(envProject)))
+            Skip.If(true, "Set AUTOSHOP_P0B_E2E_PROJECT to a disposable copy of an AutoShop project (.hcp or directory) to run this live acceptance test.");
+        Assert.True(File.Exists(McpExePath), $"Build solution first so '{McpExePath}' exists.");
+
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "inovance_p0b_hcpp_" + Guid.NewGuid().ToString("N")[..8]);
+        string txHome = Path.Combine(tmpRoot, "txhome");
+        string srcDir = Directory.Exists(envProject!) ? envProject! : Path.GetDirectoryName(envProject!)!;
+        string projDir = Path.Combine(tmpRoot, "构建 副本");
+        try
+        {
+            Directory.CreateDirectory(projDir);
+            string hcpp = Path.Combine(projDir, "TxBuildSample.hcpp");
+            HcppContainer.Pack(srcDir, hcpp);
+            string beforeSha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(hcpp))).ToLowerInvariant();
+            string backupRoot = Path.Combine(tmpRoot, "bk");
+
+            // confirm=false -> CONFIRM_REQUIRED, archive untouched.
+            var (_, outNo) = RunCli("autoshop_build_project", new { projectPath = hcpp, compile = false, backupRoot }, txHome);
+            using (var d = JsonDocument.Parse(outNo))
+            {
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outNo);
+                Assert.Equal("CONFIRM_REQUIRED", d.RootElement.GetProperty("code").GetString());
+            }
+            Assert.Equal(beforeSha, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(hcpp))).ToLowerInvariant());
+
+            // confirm=true -> backup first; result declares buildOutput and the overwritten archive.
+            var (_, outBuild) = RunCli("autoshop_build_project", new { projectPath = hcpp, confirm = true, compile = false, backupRoot }, txHome);
+            string backupId;
+            using (var d = JsonDocument.Parse(outBuild))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outBuild);
+                Assert.Equal("buildOutput", d.RootElement.GetProperty("writeMode").GetString());
+                backupId = d.RootElement.GetProperty("backupId").GetString()!;
+                JsonElement arc = d.RootElement.GetProperty("overwrittenExistingProject").GetProperty("hcppArchive");
+                Assert.Equal(beforeSha, arc.GetProperty("beforeSha256").GetString());
+                Assert.Equal("modified", arc.GetProperty("change").GetString());
+                Assert.NotEqual(beforeSha, arc.GetProperty("afterSha256").GetString());
+            }
+            Assert.NotEqual(beforeSha, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(hcpp))).ToLowerInvariant());
+
+            // restore_backup with the same .hcpp path succeeds and restores the old archive bytes.
+            var (_, outRestore) = RunCli("autoshop_restore_backup", new { backupId, projectPath = hcpp, backupRoot, confirm = true }, txHome);
+            using (var d = JsonDocument.Parse(outRestore))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outRestore);
+                Assert.True(d.RootElement.GetProperty("verifiedRestored").GetBoolean(), outRestore);
+            }
+            Assert.Equal(beforeSha, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(hcpp))).ToLowerInvariant());
+
+            // Restoring again is a no-op.
+            var (_, outAgain) = RunCli("autoshop_restore_backup", new { backupId, projectPath = hcpp, backupRoot, confirm = true }, txHome);
+            using (var d = JsonDocument.Parse(outAgain))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outAgain);
+                Assert.True(d.RootElement.GetProperty("noChanges").GetBoolean(), outAgain);
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); } catch { }
+        }
+    }
 }

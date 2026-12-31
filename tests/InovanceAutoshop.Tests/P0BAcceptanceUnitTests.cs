@@ -369,4 +369,61 @@ public class P0BAcceptanceUnitTests
         Assert.Equal(3, cls.Unexpected.Count);
         Assert.True(cls.HasUnexpected);
     }
+
+    // §4.5/§4.14 follow-up: a .hcpp build pre-backup must carry the archive + "<stem>_project/" scope
+    // and record the scope root as ProjectDir, so restore_backup resolves the same scope root from the
+    // same projectPath and the rebuilt archive / work dir can be restored through the normal path.
+    [Fact]
+    public void HcppScopeBackup_RoundTripsBuildPreBackup_AcrossArchiveAndWorkDir()
+    {
+        string root = TempRoot("hcpp_scope");
+        string backups = TempRoot("hcpp_scope_bk");
+        try
+        {
+            Write(root, "X.hcpp", "OLD-ARCHIVE");
+            Write(root, "X_project/MAIN.ST", "old main");
+            Write(root, "X_project/OLD.ST", "old only");
+            Write(root, "unrelated.txt", "keep");
+            Write(root, "Other/sub.txt", "skip");
+
+            var scope = TransactionScopeRules.Resolve(Path.Combine(root, "X.hcpp"));
+            Assert.Equal("hcpp", scope.Kind);
+            Assert.Equal(ProjectPaths.Normalize(root), ProjectPaths.Normalize(scope.RootDir));
+
+            BackupManifest manifest = ProjectBackupStore.CreateScope(backups, scope, "pre-build-overwrite", "build_project");
+            Assert.Equal(ProjectPaths.Normalize(root), manifest.ProjectDir);
+            Assert.Equal(
+                new[] { "X.hcpp", "X_project/MAIN.ST", "X_project/OLD.ST" },
+                manifest.Files.Select(f => f.RelativePath).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray());
+
+            // Rebuilt target: archive rewritten, work dir replaced.
+            Write(root, "X.hcpp", "NEW-ARCHIVE-BYTES");
+            Write(root, "X_project/MAIN.ST", "new main");
+            Write(root, "X_project/NEW.ST", "new only");
+            File.Delete(Path.Combine(root, "X_project/OLD.ST"));
+
+            BuildOverwriteDiff diff = BuildOverwriteRules.CompareWithManifest(manifest, Path.Combine(root, "X_project"), "X_project/");
+            Assert.Equal(new[] { "NEW.ST" }, diff.Created.ToArray());
+            Assert.Equal(new[] { "MAIN.ST" }, diff.Modified.ToArray());
+            Assert.Equal(new[] { "OLD.ST" }, diff.Removed.ToArray());
+
+            (string dir, BackupManifest verified) = ProjectBackupStore.FindAndVerify(backups, manifest.BackupId);
+            Assert.Equal(manifest.BackupId, verified.BackupId);
+            DirectorySnapshot before = TransactionRules.CaptureScope(scope, scope.RootDir);
+            ProjectBackupStore.RestoreInto(dir, verified, scope.RootDir, before);
+
+            Assert.Equal("OLD-ARCHIVE", File.ReadAllText(Path.Combine(root, "X.hcpp")));
+            Assert.Equal("old main", File.ReadAllText(Path.Combine(root, "X_project/MAIN.ST")));
+            Assert.True(File.Exists(Path.Combine(root, "X_project/OLD.ST")));
+            Assert.False(File.Exists(Path.Combine(root, "X_project/NEW.ST")));
+            Assert.Equal("keep", File.ReadAllText(Path.Combine(root, "unrelated.txt")));
+            Assert.Equal("skip", File.ReadAllText(Path.Combine(root, "Other/sub.txt")));
+            Assert.Equal(verified.ProjectFingerprint, TransactionRules.CaptureScope(scope, scope.RootDir).Fingerprint);
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+            try { Directory.Delete(backups, true); } catch { }
+        }
+    }
 }

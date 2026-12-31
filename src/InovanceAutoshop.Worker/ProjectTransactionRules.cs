@@ -534,6 +534,50 @@ public static class ProjectBackupStore
 
     public static BackupManifest Create(string backupsRoot, string sourceRootDir, Func<string, bool>? includeRel, string label, string tool, string? manifestProjectDir = null)
     {
+        string srcRoot = ProjectPaths.Normalize(sourceRootDir);
+        var files = new List<string>();
+        foreach (string file in StagingWorkspace.EnumerateFilesNoLinks(srcRoot))
+        {
+            string rel = Path.GetRelativePath(srcRoot, file).Replace('\\', '/');
+            if (includeRel != null && !includeRel(rel)) continue;
+            files.Add(file);
+        }
+        return CreateCore(backupsRoot, srcRoot, files, label, tool, manifestProjectDir ?? srcRoot);
+    }
+
+    // Backs up exactly the transaction scope of a project: for ".hcpp" that is the archive file at
+    // the scope root plus the sibling "<stem>_project/" work directory (if present); for .hcp /
+    // directory scopes it is the whole project directory. The manifest ProjectDir is scope.RootDir,
+    // i.e. the same value restore_backup resolves from the projectPath, so a build pre-backup can
+    // be restored through the normal restore path.
+    public static BackupManifest CreateScope(string backupsRoot, TransactionProjectScope scope, string label, string tool)
+    {
+        string root = ProjectPaths.Normalize(scope.RootDir);
+        var files = new List<string>();
+        if (scope.Kind == "hcpp")
+        {
+            string archive = Path.Combine(root, scope.HcppFileName);
+            if (File.Exists(archive)) files.Add(archive);
+            string prefix = scope.ScopePrefix.TrimEnd('/');
+            string workDir = Path.Combine(root, prefix.Replace('/', Path.DirectorySeparatorChar));
+            if (Directory.Exists(workDir))
+            {
+                foreach (string f in StagingWorkspace.EnumerateFilesNoLinks(workDir))
+                {
+                    string rel = Path.GetRelativePath(root, f).Replace('\\', '/');
+                    if (scope.MatchesScope(rel)) files.Add(f);
+                }
+            }
+        }
+        else
+        {
+            files.AddRange(StagingWorkspace.EnumerateFilesNoLinks(root));
+        }
+        return CreateCore(backupsRoot, root, files, label, tool, root);
+    }
+
+    private static BackupManifest CreateCore(string backupsRoot, string srcRoot, IEnumerable<string> files, string label, string tool, string manifestProjectDir)
+    {
         string root = Path.GetFullPath(backupsRoot);
         Directory.CreateDirectory(root);
         string id = "bk-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..8];
@@ -544,20 +588,18 @@ public static class ProjectBackupStore
         {
             BackupId = id,
             BackupPath = dir,
-            // manifestProjectDir lets callers back up an unpacked temp copy (e.g. a .hcpp archive) while
-            // recording the real target project directory in the manifest.
-            ProjectDir = ProjectPaths.Normalize(manifestProjectDir ?? sourceRootDir),
+            ProjectDir = ProjectPaths.Normalize(manifestProjectDir),
             Label = label,
             Tool = tool,
             ToolVersion = TransactionCodes.ToolVersion,
             CreatedUtc = DateTime.UtcNow.ToString("o")
         };
 
-        string srcRoot = ProjectPaths.Normalize(sourceRootDir);
-        foreach (string file in StagingWorkspace.EnumerateFilesNoLinks(srcRoot))
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string file in files)
         {
             string rel = Path.GetRelativePath(srcRoot, file).Replace('\\', '/');
-            if (includeRel != null && !includeRel(rel)) continue;
+            if (!seen.Add(rel)) continue;
             string target = Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar));
             string? parent = Path.GetDirectoryName(target);
             if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
@@ -1296,10 +1338,25 @@ public sealed class BuildOverwriteDiff
 public static class BuildOverwriteRules
 {
     // Compares the current directory content against a pre-build backup manifest.
-    public static BuildOverwriteDiff CompareWithManifest(BackupManifest manifest, string currentDir)
+    // manifestPrefix restricts the manifest to one subtree (e.g. "<stem>_project/" for a .hcpp scope,
+    // whose manifest also holds the archive file at the scope root); entries outside the prefix are
+    // ignored, and prefix-relative paths are compared with currentDir.
+    public static BuildOverwriteDiff CompareWithManifest(BackupManifest manifest, string currentDir, string? manifestPrefix = null)
     {
         var diff = new BuildOverwriteDiff();
-        var before = manifest.Files.ToDictionary(f => f.RelativePath, f => f.Sha256, StringComparer.OrdinalIgnoreCase);
+        string prefix = (manifestPrefix ?? "").Replace('\\', '/');
+        if (prefix.Length > 0 && !prefix.EndsWith('/')) prefix += "/";
+        var before = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (BackupFileInfo f in manifest.Files)
+        {
+            string rel = f.RelativePath.Replace('\\', '/');
+            if (prefix.Length > 0)
+            {
+                if (!rel.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                rel = rel[prefix.Length..];
+            }
+            before[rel] = f.Sha256;
+        }
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (Directory.Exists(currentDir))
         {

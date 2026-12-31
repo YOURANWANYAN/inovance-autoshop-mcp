@@ -1594,28 +1594,32 @@ public sealed unsafe partial class AutoshopEngine
             }
             try
             {
-                string backupRoot = txStore.ResolveBackupRoot(GetStr(args, "backupRoot"), buildTarget.TargetDir);
-                if (buildTarget.Kind == "hcpp" && !buildTarget.WorkDirExists && buildTarget.TargetFileExists)
+                // Back up exactly the transaction scope of the target: the manifest ProjectDir then equals
+                // the scope root restore_backup resolves from the same projectPath (.hcpp: parent dir that
+                // holds the archive plus "<stem>_project/"; .hcp/directory: the project dir). A directory
+                // target that is not a project yet falls back to a plain directory backup.
+                TransactionProjectScope? buildScope = null;
+                try { buildScope = TransactionScopeRules.Resolve(buildTarget.InputPath); }
+                catch (TransactionException)
                 {
-                    // Only the archive exists: unpack a temp copy and back that up, recording the real
-                    // target project directory on the manifest.
-                    string tmp = Path.Combine(Path.GetTempPath(), "inovance-build-pre-" + Guid.NewGuid().ToString("N"));
-                    try
+                    if (buildTarget.Kind == "hcpp")
                     {
-                        Directory.CreateDirectory(tmp);
-                        HcppContainer.Unpack(buildTarget.InputPath, tmp, out string? unpackedHcp, out _, out _);
-                        string unpackDir = !string.IsNullOrEmpty(unpackedHcp) ? (Path.GetDirectoryName(unpackedHcp) ?? tmp) : tmp;
-                        preBuildBackup = ProjectBackupStore.Create(backupRoot, unpackDir, null, "pre-build-overwrite", "build_project", manifestProjectDir: buildTarget.TargetDir);
-                    }
-                    finally
-                    {
-                        try { if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true); } catch { }
+                        buildScope = new TransactionProjectScope
+                        {
+                            InputPath = buildTarget.InputPath,
+                            RootDir = Path.GetDirectoryName(buildTarget.InputPath) ?? "",
+                            Kind = "hcpp",
+                            HcppFileName = Path.GetFileName(buildTarget.InputPath),
+                            ScopePrefix = Path.GetFileNameWithoutExtension(buildTarget.InputPath) + "_project/"
+                        };
                     }
                 }
-                else if (Directory.Exists(buildTarget.TargetDir) && !buildTarget.TargetDirEmpty)
-                {
+                string backupAnchor = buildScope?.RootDir ?? buildTarget.TargetDir;
+                string backupRoot = txStore.ResolveBackupRoot(GetStr(args, "backupRoot"), backupAnchor);
+                if (buildScope != null)
+                    preBuildBackup = ProjectBackupStore.CreateScope(backupRoot, buildScope, "pre-build-overwrite", "build_project");
+                else if (Directory.Exists(buildTarget.TargetDir))
                     preBuildBackup = ProjectBackupStore.Create(backupRoot, buildTarget.TargetDir, null, "pre-build-overwrite", "build_project");
-                }
             }
             catch (TransactionException tex)
             {
@@ -1844,10 +1848,15 @@ public sealed unsafe partial class AutoshopEngine
         node["rollbackAvailable"] = preBuildBackup != null;
         if (preBuildBackup != null)
         {
+            // For a .hcpp scope the backup also holds the archive file at the scope root; the rebuilt
+            // directory is the "<stem>_project/" subtree of the manifest.
+            string? hcppPrefix = target.Kind == "hcpp" && !string.IsNullOrEmpty(target.HcppPath)
+                ? Path.GetFileNameWithoutExtension(target.HcppPath) + "_project/"
+                : null;
             BuildOverwriteDiff diff = Directory.Exists(ws.ProjectDir)
-                ? BuildOverwriteRules.CompareWithManifest(preBuildBackup, ws.ProjectDir)
+                ? BuildOverwriteRules.CompareWithManifest(preBuildBackup, ws.ProjectDir, hcppPrefix)
                 : new BuildOverwriteDiff();
-            node["overwrittenExistingProject"] = new JsonObject
+            var overwritten = new JsonObject
             {
                 ["backupId"] = preBuildBackup.BackupId,
                 ["backupPath"] = preBuildBackup.BackupPath,
@@ -1859,6 +1868,23 @@ public sealed unsafe partial class AutoshopEngine
                 ["removedCount"] = diff.Removed.Count,
                 ["changedFileCount"] = diff.Created.Count + diff.Modified.Count + diff.Removed.Count
             };
+            if (target.Kind == "hcpp" && !string.IsNullOrEmpty(target.HcppPath))
+            {
+                string archiveRel = Path.GetFileName(target.HcppPath);
+                BackupFileInfo? before = preBuildBackup.Files.FirstOrDefault(f =>
+                    string.Equals(f.RelativePath.Replace('\\', '/'), archiveRel, StringComparison.OrdinalIgnoreCase));
+                string? afterSha = File.Exists(target.HcppPath) ? ProjectSnapshotRules.ComputeSha256(target.HcppPath) : null;
+                overwritten["hcppArchive"] = new JsonObject
+                {
+                    ["path"] = target.HcppPath,
+                    ["beforeSha256"] = before?.Sha256,
+                    ["afterSha256"] = afterSha,
+                    ["change"] = before == null
+                        ? (afterSha == null ? "absent" : "created")
+                        : (afterSha == null ? "removed" : (string.Equals(before.Sha256, afterSha, StringComparison.OrdinalIgnoreCase) ? "unchanged" : "modified"))
+                };
+            }
+            node["overwrittenExistingProject"] = overwritten;
         }
         return node;
     }

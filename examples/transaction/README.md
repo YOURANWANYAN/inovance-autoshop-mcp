@@ -32,3 +32,8 @@ Declaration rules for project creation:
 - `autoshop_build_project` (`writeMode=buildOutput`) rebuilding an existing target requires
   `confirm=true` (otherwise `CONFIRM_REQUIRED`); with `confirm=true` it backs up the existing
   project first and lists the replaced files under `overwrittenExistingProject`.
+  For a `.hcpp` target the backup covers the archive file plus its `<stem>_project/` work
+  directory, with the archive's directory recorded as the backup's `ProjectDir`, so
+  `autoshop_restore_backup` called with the same `.hcpp` path restores the previous archive
+  (the result also reports `overwrittenExistingProject.hcppArchive { path, beforeSha256,
+  afterSha256, change }`).
