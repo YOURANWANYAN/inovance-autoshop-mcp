@@ -1804,12 +1804,25 @@ public sealed unsafe partial class AutoshopEngine
 
         // 6. Native Compile + Pack .hcpp
         object rawResult;
+        bool compileFailed = false;
         if (compile)
         {
             object compResult = RunNativeCompileCore(ws);
+            JsonObject compNode = JsonSerializer.SerializeToNode(compResult, Program.WireJson) as JsonObject
+                ?? new JsonObject { ["ok"] = true, ["compile"] = JsonSerializer.SerializeToNode(compResult, Program.WireJson) };
+            bool compOk = true;
+            if (compNode.TryGetPropertyValue("ok", out JsonNode? okNode) &&
+                okNode is JsonValue okValue && okValue.TryGetValue<bool>(out bool okFlag))
+                compOk = okFlag;
+            compileFailed = !compOk;
             rawResult = hmiExportSummary != null
-                ? new { compile = compResult, hmiExport = hmiExportSummary, ok = true }
-                : compResult;
+                ? new JsonObject
+                {
+                    ["compile"] = compNode.DeepClone(),
+                    ["hmiExport"] = JsonSerializer.SerializeToNode(hmiExportSummary, Program.WireJson),
+                    ["ok"] = compOk
+                }
+                : compNode;
         }
         else
         {
@@ -1824,6 +1837,45 @@ public sealed unsafe partial class AutoshopEngine
                 hcppSize = packed?.FileSize,
                 hmiExport = hmiExportSummary
             };
+        }
+
+        // Native compile failure is reported as ok=false in a returned object (not by throwing), so it
+        // needs the same rollback as the exception path when an existing target was rebuilt.
+        if (compileFailed && preExistingProject && preBuildBackup != null)
+        {
+            bool rolledBack = TryRollbackBuild(buildScope, buildTarget.TargetDir, preBuildBackup, out string? rbError);
+            string rollbackCode = rolledBack ? TransactionCodes.ApplyFailedRolledBack : TransactionCodes.ApplyFailedRollbackFailed;
+            string rollbackMessage = rolledBack
+                ? $"{rollbackCode}: native compile failed; the existing target was restored from pre-build backup '{preBuildBackup.BackupId}'."
+                : $"{rollbackCode}: native compile failed and automatic rollback also failed ({rbError}). Restore backup '{preBuildBackup.BackupId}' at '{preBuildBackup.BackupPath}' manually.";
+            var failure = new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = rollbackCode,
+                ["error"] = rollbackMessage,
+                ["tool"] = "build_project",
+                ["writeMode"] = "buildOutput",
+                ["target"] = new JsonObject
+                {
+                    ["projectPath"] = buildTarget.InputPath,
+                    ["targetDir"] = buildTarget.TargetDir
+                },
+                ["backupId"] = preBuildBackup.BackupId,
+                ["backupPath"] = preBuildBackup.BackupPath,
+                ["rolledBack"] = rolledBack,
+                ["rollbackAvailable"] = true,
+                ["preExistingProject"] = true
+            };
+            if (rawResult is JsonObject rawObj)
+            {
+                if (rawObj.TryGetPropertyValue("compile", out JsonNode? compileNode) && compileNode != null)
+                    failure["compile"] = compileNode.DeepClone();
+                else
+                    failure["compile"] = rawObj.DeepClone();
+                if (rawObj.TryGetPropertyValue("hmiExport", out JsonNode? hmiNode) && hmiNode != null)
+                    failure["hmiExport"] = hmiNode.DeepClone();
+            }
+            return failure;
         }
         return AttachBuildOutputDeclaration(rawResult, ws, buildTarget, preExistingProject, preBuildBackup);
         }

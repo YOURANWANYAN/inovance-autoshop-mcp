@@ -118,6 +118,10 @@ public sealed unsafe partial class AutoshopEngine
         node["projectPath"] = stagedProjectPath;
         foreach (string k in new[] { "dryRun", "backupRoot", "confirm", "verify", "ttlMinutes", "planId" })
             node.Remove(k);
+        // A staged .hcpp transaction must always repack the archive: with packHcpp=false the unpacked
+        // "<stem>_project/" work dir would survive the staging run and could be committed as source files.
+        if (stagedProjectPath.EndsWith(".hcpp", StringComparison.OrdinalIgnoreCase))
+            node["packHcpp"] = true;
         using JsonDocument doc = JsonDocument.Parse(node.ToJsonString());
         return doc.RootElement.Clone();
     }
@@ -737,6 +741,10 @@ public sealed unsafe partial class AutoshopEngine
             opArgs["projectPath"] = stagedProjectPath;
             foreach (string k in new[] { "dryRun", "backupRoot", "confirm", "verify", "ttlMinutes", "planId" })
                 opArgs.Remove(k);
+            // Staged .hcpp operations must always repack the archive (same rule as TxRewriteArgsForStaging):
+            // packHcpp=false would leave the unpacked "<stem>_project/" work dir behind for commit.
+            if (stagedProjectPath.EndsWith(".hcpp", StringComparison.OrdinalIgnoreCase))
+                opArgs["packHcpp"] = true;
             using JsonDocument doc = JsonDocument.Parse(opArgs.ToJsonString());
             try
             {

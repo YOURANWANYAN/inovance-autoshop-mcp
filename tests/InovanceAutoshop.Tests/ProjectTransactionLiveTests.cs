@@ -725,8 +725,13 @@ public class ProjectTransactionLiveTests
             var (_, outPrep) = RunCli("autoshop_prepare_edit", new
             {
                 projectPath = hcpp,
-                operations = new object[] { new { tool = "upsert_st_pou", args = new { pouName = "SBR_HCPP_TX", pouKind = "SBR", code = "g_hcppTx := 1;" } } },
-                verify = true
+                operations = new object[]
+                {
+                    new { tool = "upsert_variables", args = new { tableName = "MainVar", variables = new object[] { new { name = "g_hcppCmp", dataType = "REAL", initValue = "0" } } } },
+                    new { tool = "upsert_st_pou", args = new { pouName = "SBR_HCPP_TX", pouKind = "SBR", code = "g_hcppCmp := 1;", packHcpp = false } }
+                },
+                verify = true,
+                compile = true
             }, txHome);
             string planId;
             string backupId;
@@ -736,7 +741,7 @@ public class ProjectTransactionLiveTests
                 planId = d.RootElement.GetProperty("planId").GetString()!;
                 backupId = d.RootElement.GetProperty("backupId").GetString()!;
                 JsonElement ver = d.RootElement.GetProperty("verification");
-                Assert.Equal("readback", ver.GetProperty("method").GetString());
+                Assert.Equal("readback+compile", ver.GetProperty("method").GetString());
                 Assert.True(ver.GetProperty("passed").GetBoolean(), outPrep);
                 var expected = d.RootElement.GetProperty("expectedChangedFiles").EnumerateArray().Select(e => e.GetString()).ToList();
                 Assert.Equal(new[] { "TxHcppSample.hcpp" }, expected.ToArray());
@@ -811,6 +816,59 @@ public class ProjectTransactionLiveTests
                 Assert.True(File.Exists(Path.Combine(d.RootElement.GetProperty("backupPath").GetString()!, "manifest.json")), outBuild);
             }
             AssertSameContent(beforeMeta, SnapshotWithMeta(projDir), "after failed build rollback");
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); } catch { }
+        }
+    }
+
+    // Live acceptance for review defect 4 (compile-failure path): native compile reports failure
+    // as an ok=false result object instead of throwing; an existing target must still be rolled back.
+    [SkippableFact]
+    public void TransactionLayer_OptionalLiveProject_BuildCompileFailureRollsBackExistingTarget()
+    {
+        string? envProject = Environment.GetEnvironmentVariable("AUTOSHOP_P0B_E2E_PROJECT");
+        if (string.IsNullOrWhiteSpace(envProject) || (!File.Exists(envProject) && !Directory.Exists(envProject)))
+            Skip.If(true, "Set AUTOSHOP_P0B_E2E_PROJECT to a disposable copy of an AutoShop project (.hcp or directory) to run this live acceptance test.");
+        Assert.True(File.Exists(McpExePath), $"Build solution first so '{McpExePath}' exists.");
+
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "inovance_p0b_buildcmprb_" + Guid.NewGuid().ToString("N")[..8]);
+        string txHome = Path.Combine(tmpRoot, "txhome");
+        string srcDir = Directory.Exists(envProject!) ? envProject! : Path.GetDirectoryName(envProject!)!;
+        string projDir = Path.Combine(tmpRoot, "编译失败 副本", "proj");
+        try
+        {
+            CopyDir(srcDir, projDir);
+            string hcpName = Directory.Exists(envProject!) ? Directory.GetFiles(projDir, "*.hcp", SearchOption.TopDirectoryOnly).Select(Path.GetFileName).First()! : Path.GetFileName(envProject!);
+            string hcp = Path.Combine(projDir, hcpName);
+            var beforeMeta = SnapshotWithMeta(projDir);
+            string backupRoot = Path.Combine(tmpRoot, "bk");
+
+            // Compiles a POU that references an undefined variable: native compile returns ok=false with
+            // errorCount>0 (no exception) after the target has already been rebuilt.
+            var (_, outBuild) = RunCli("autoshop_build_project", new
+            {
+                projectPath = hcp,
+                model = "H5U",
+                confirm = true,
+                compile = true,
+                backupRoot,
+                pous = new object[] { new { name = "SBR_COMPILE_FAIL", kind = "SBR", language = "ST", code = "g_not_defined_xyz := 1;" } }
+            }, txHome);
+            using (var d = JsonDocument.Parse(outBuild))
+            {
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outBuild);
+                Assert.Equal("APPLY_FAILED_ROLLED_BACK", d.RootElement.GetProperty("code").GetString());
+                Assert.True(d.RootElement.GetProperty("rolledBack").GetBoolean(), outBuild);
+                JsonElement comp = d.RootElement.GetProperty("compile");
+                Assert.False(comp.GetProperty("ok").GetBoolean(), outBuild);
+                Assert.True(comp.GetProperty("errorCount").GetInt32() >= 1, outBuild);
+                string bid = d.RootElement.GetProperty("backupId").GetString()!;
+                Assert.False(string.IsNullOrWhiteSpace(bid));
+                Assert.True(File.Exists(Path.Combine(d.RootElement.GetProperty("backupPath").GetString()!, "manifest.json")), outBuild);
+            }
+            AssertSameContent(beforeMeta, SnapshotWithMeta(projDir), "after failed compile rollback");
         }
         finally
         {
