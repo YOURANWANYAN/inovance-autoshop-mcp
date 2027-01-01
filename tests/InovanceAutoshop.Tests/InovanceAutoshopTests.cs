@@ -37,6 +37,35 @@ public class CodecAndConfigUnitTests
     }
 
     [Fact]
+    public void UpsertFileNode_PreservesMainProgramProgType_WhenWritingSbrIntoExistingMain()
+    {
+        var model = new PlcModelDescriptor("H5U", "H5U", "H5U", "H5U.dll", true, 200000, "H5U Series");
+        XDocument doc = HcpProjectXml.CreateCleanProjectDocument(model, "Main Test", "4.12.0.3", projectName: "MainProj");
+        // 模拟真实 H5U 工程的主程序节点：FileType=80 / ProgType=0 / FileName 为空 / POUID=0
+        XElement main = doc.Root!.Elements("file").Single(e => e.Attribute("id")?.Value == "1");
+        main.Element("FileType")!.Value = "80";
+        main.Element("ProgType")!.Value = "0";
+        main.Element("FileName")!.Value = "";
+        main.Element("POUID")!.Value = "0";
+
+        HcpFileRecord rec = HcpProjectXml.UpsertFileNode(doc, fileType: 80, progType: 1, caption: "MAIN", fileName: "MAIN.ST");
+
+        Assert.Equal(0, rec.ProgType);
+        Assert.Equal("MAIN.ST", rec.FileName);
+        Assert.Equal(0, rec.PouId);
+        XElement node = doc.Root.Elements("file").Single(e => e.Attribute("id")?.Value == "1");
+        Assert.Equal("0", node.Element("ProgType")?.Value);
+        Assert.Equal("80", node.Element("FileType")?.Value);
+        Assert.Equal("MAIN.ST", node.Element("FileName")?.Value);
+        Assert.Equal("0", node.Element("POUID")?.Value);
+
+        // 普通新建 SBR 仍为 ProgType=1
+        HcpFileRecord sbr = HcpProjectXml.UpsertFileNode(doc, fileType: 80, progType: 1, caption: "SubA", fileName: "SubA.ST");
+        Assert.Equal(1, sbr.ProgType);
+        Assert.Equal("1", doc.Root.Elements("file").Single(e => e.Element("FileName")?.Value == "SubA.ST").Element("ProgType")?.Value);
+    }
+
+    [Fact]
     public void H530ProjectDocument_RegistersSystemLibraries()
     {
         var model = new PlcModelDescriptor("H6UA16", "H6UA16", "H6UA16", "H6UA16.dll", true, 200000, "Easy522");

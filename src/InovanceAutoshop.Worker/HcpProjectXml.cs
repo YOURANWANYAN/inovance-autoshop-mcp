@@ -285,6 +285,12 @@ public static class HcpProjectXml
 
         if (existing != null)
         {
+            // 既有主程序节点（ProgType=0，如工程自带 MAIN）被按 SBR 覆写会丢失主程序标识，
+            // 无头/IDE 编译会报“主程序为空”（E0066），故保留 ProgType=0。
+            int existingProgType = ParseInt(existing.Element("ProgType")?.Value, progType);
+            if (existingProgType == 0 && progType == 1)
+                progType = 0;
+
             SetChild(existing, "FileType", fileType.ToString(CultureInfo.InvariantCulture));
             SetChild(existing, "ProgType", progType.ToString(CultureInfo.InvariantCulture));
             SetChild(existing, "Caption", caption);
