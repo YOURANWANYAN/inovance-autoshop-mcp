@@ -1429,14 +1429,16 @@ public sealed unsafe partial class AutoshopEngine
     private object HandleCompileProject(JsonElement args)
     {
         string projectPath = RequireStr(args, "projectPath");
-        bool? packOverride = GetNullableBool(args, "packHcpp");
+        // The legacy packHcpp argument is accepted for caller compatibility but has no effect:
+        // compilation runs in a temp shadow copy (AutoPackHcpp=false) and the source project or
+        // archive is never repacked here (the response always reports hcppPath=null).
         bool keepArtifacts = GetBool(args, "keepArtifacts", defaultValue: false);
         string artifactFolder = CompileArtifactPolicy.DefaultArtifactFolder;
         if (keepArtifacts &&
             !CompileArtifactPolicy.TryNormalizeFolderName(GetStr(args, "artifactFolder"), out artifactFolder, out string? folderError))
             throw new ToolErrorException(TransactionCodes.InvalidArgument, folderError!);
 
-        ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: packOverride);
+        ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: false);
         string shadowDir = Path.Combine(Path.GetTempPath(), "InovanceAutoshopCompileShadow_" + Guid.NewGuid().ToString("N"));
         string oldCwd = Directory.GetCurrentDirectory();
         try
@@ -1974,7 +1976,7 @@ public sealed unsafe partial class AutoshopEngine
             string message = rolledBack
                 ? $"{rollbackCode}: build_project failed; the existing target was restored from pre-build backup '{preBuildBackup.BackupId}'. Build error: {ex.Message}"
                 : $"{rollbackCode}: build_project failed and automatic rollback also failed ({rbError}). Restore backup '{preBuildBackup.BackupId}' at '{preBuildBackup.BackupPath}' manually. Build error: {ex.Message}";
-            return new JsonObject
+            var failure = new JsonObject
             {
                 ["ok"] = false,
                 ["code"] = rollbackCode,
@@ -1991,6 +1993,12 @@ public sealed unsafe partial class AutoshopEngine
                 ["rolledBack"] = rolledBack,
                 ["rollbackAvailable"] = true
             };
+            // Keep the original failure code visible: the rollback wrapper above replaces the top-level
+            // code with APPLY_FAILED_ROLLED_BACK, which would otherwise hide specific errors such as
+            // ST_SERIES_NOT_SUPPORTED / ST_MODEL_NOT_FOUND raised by the build or compile phase.
+            if (ex is ToolErrorException toolErr) failure["underlyingCode"] = toolErr.Code;
+            failure["underlyingError"] = ex.Message;
+            return failure;
         }
     }
 
@@ -2407,7 +2415,9 @@ public sealed unsafe partial class AutoshopEngine
 
         IntPtr fnHeadPosPtr = GetProcAddress(_hIm, ClistHeadPosExportName);
         IntPtr fnNextPtr = GetProcAddress(_hIm, ClistNextExportName);
-        if (fnHeadPosPtr == IntPtr.Zero || fnNextPtr == IntPtr.Zero) return;
+        if (fnHeadPosPtr == IntPtr.Zero || fnNextPtr == IntPtr.Zero)
+            throw new ToolErrorException("E_NATIVE_IAT_MISMATCH",
+                "InterfaceMgr.dll 未导出 CList<SmartPtr<CLDElement>>::GetHeadPosition / GetNext，IL->LD 转换后的一维内联转换不可用，已中止且未写入任何文件。");
         var fnGetHeadPos = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)fnHeadPosPtr;
         var fnGetNext = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr*, IntPtr>)fnNextPtr;
 
@@ -2417,12 +2427,16 @@ public sealed unsafe partial class AutoshopEngine
         IntPtr instRef = fnCreateLdElement(pLd, LadderInstElementType, 0);
         IntPtr blockRef = fnCreateLdElement(pLd, LadderInstElementType, 1);
         IntPtr cmpRef = fnCreateLdElement(pLd, CompareContactElementKind, 0);
-        if (instRef == IntPtr.Zero || blockRef == IntPtr.Zero || cmpRef == IntPtr.Zero) return;
+        if (instRef == IntPtr.Zero || blockRef == IntPtr.Zero || cmpRef == IntPtr.Zero)
+            throw new ToolErrorException("E_NATIVE_TEMPLATE_MISMATCH",
+                $"元素工厂未能提供 1D 指令/2D 块/比较触点模板（1d={instRef != IntPtr.Zero}, 2d={blockRef != IntPtr.Zero}, cmp={cmpRef != IntPtr.Zero}），IL->LD 转换后的一维内联转换不可用，已中止且未写入任何文件。");
         IntPtr vtInst = Marshal.ReadIntPtr(instRef);
         IntPtr vtBlock = Marshal.ReadIntPtr(blockRef);
         IntPtr vtCmp = Marshal.ReadIntPtr(cmpRef);
         if (vtInst == IntPtr.Zero || vtBlock == IntPtr.Zero || vtCmp == IntPtr.Zero
-            || vtInst == vtBlock || vtInst == vtCmp) return;
+            || vtInst == vtBlock || vtInst == vtCmp || vtCmp == vtBlock)
+            throw new ToolErrorException("E_NATIVE_TEMPLATE_MISMATCH",
+                $"元素模板 vtable 未通过自检（vt1d=0x{vtInst.ToInt64():X}, vt2d=0x{vtBlock.ToInt64():X}, vtCmp=0x{vtCmp.ToInt64():X}），IL->LD 转换后的一维内联转换不可用，已中止且未写入任何文件。");
 
         var blocks = new List<IntPtr>();
         var compareBlocks = new List<IntPtr>();
@@ -2462,7 +2476,7 @@ public sealed unsafe partial class AutoshopEngine
         // when a POU has multiple networks and corrupts the saved connector/network order.
         int[] preservedOffsets = { 0x04, 0x1C, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, LadderTextOffset };
 
-        if (blocks.Count > 0 && Marshal.ReadIntPtr(instRef) == vtInst)
+        if (blocks.Count > 0)
         {
             byte[] templateBytes = new byte[LadderElementSize];
             Marshal.Copy(instRef, templateBytes, 0, LadderElementSize);
@@ -2480,7 +2494,7 @@ public sealed unsafe partial class AutoshopEngine
             }
         }
 
-        if (compareBlocks.Count > 0 && Marshal.ReadIntPtr(cmpRef) == vtCmp)
+        if (compareBlocks.Count > 0)
         {
             byte[] templateBytes = new byte[LadderElementSize];
             Marshal.Copy(cmpRef, templateBytes, 0, LadderElementSize);

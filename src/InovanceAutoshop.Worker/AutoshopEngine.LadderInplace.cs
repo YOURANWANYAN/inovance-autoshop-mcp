@@ -174,6 +174,13 @@ public sealed unsafe partial class AutoshopEngine
         public Dictionary<string, string> Unsupported { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
+    // Process-lifetime element factory templates (see RequireLadderNativeEnv). Requests are handled
+    // one at a time by the persistent worker, so plain fields are sufficient.
+    private IntPtr _ladderTplInst1d = IntPtr.Zero;
+    private IntPtr _ladderTplBlock2d = IntPtr.Zero;
+    private IntPtr _ladderTplCmp1d = IntPtr.Zero;
+    private IntPtr _ladderTplBlock2dCmp = IntPtr.Zero;
+
     private LadderNativeEnv RequireLadderNativeEnv()
     {
         ProcessModule? eeMod = null;
@@ -222,10 +229,17 @@ public sealed unsafe partial class AutoshopEngine
                 "InterfaceMgr.dll 未导出 CLDData::CreateCorrespondElem，无法确定梯形图元素 vtable，已中止且未写入任何文件。");
         }
         var fnCreateElem = (delegate* unmanaged[Cdecl]<int, int, IntPtr>)fnCreateElemPtr;
-        IntPtr tplInst1d = fnCreateElem(LadderInstElementType, 0);
-        IntPtr tplBlock2d = fnCreateElem(LadderInstElementType, 1);
-        IntPtr tplCmp1d = fnCreateElem(LadderCompareContactElementType, 0);
-        IntPtr tplBlock2dCmp = fnCreateElem(LadderCompareContactElementType, 1);
+        // CreateCorrespondElem returns a fresh native element on every call and the worker process is
+        // long-lived, so each template is fetched once per process and kept alive for later calls
+        // instead of allocating (and leaking) four native elements per convert_ladder_inplace request.
+        if (_ladderTplInst1d == IntPtr.Zero) _ladderTplInst1d = fnCreateElem(LadderInstElementType, 0);
+        if (_ladderTplBlock2d == IntPtr.Zero) _ladderTplBlock2d = fnCreateElem(LadderInstElementType, 1);
+        if (_ladderTplCmp1d == IntPtr.Zero) _ladderTplCmp1d = fnCreateElem(LadderCompareContactElementType, 0);
+        if (_ladderTplBlock2dCmp == IntPtr.Zero) _ladderTplBlock2dCmp = fnCreateElem(LadderCompareContactElementType, 1);
+        IntPtr tplInst1d = _ladderTplInst1d;
+        IntPtr tplBlock2d = _ladderTplBlock2d;
+        IntPtr tplCmp1d = _ladderTplCmp1d;
+        IntPtr tplBlock2dCmp = _ladderTplBlock2dCmp;
         if (tplInst1d == IntPtr.Zero || tplBlock2d == IntPtr.Zero || tplCmp1d == IntPtr.Zero || tplBlock2dCmp == IntPtr.Zero)
         {
             throw new LadderInplaceException(
@@ -238,7 +252,7 @@ public sealed unsafe partial class AutoshopEngine
         IntPtr vtBlock2dCmp = Marshal.ReadIntPtr(tplBlock2dCmp);
         bool VtInEe(IntPtr p) => p.ToInt64() >= eeBase && p.ToInt64() < eeBase + eeMod.ModuleMemorySize;
         if (!VtInEe(vtInst1d) || !VtInEe(vtBlock2d) || !VtInEe(vtCmp1d) || !VtInEe(vtBlock2dCmp)
-            || vtInst1d == vtBlock2d || vtInst1d == vtCmp1d || vtBlock2d != vtBlock2dCmp
+            || vtInst1d == vtBlock2d || vtInst1d == vtCmp1d || vtCmp1d == vtBlock2d || vtBlock2d != vtBlock2dCmp
             || Marshal.ReadInt32(tplInst1d, LadderElementTypeOffset) != LadderInstElementType
             || Marshal.ReadInt32(tplCmp1d, LadderElementTypeOffset) != LadderCompareContactElementType)
         {

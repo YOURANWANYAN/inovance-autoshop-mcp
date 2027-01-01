@@ -205,7 +205,27 @@ public sealed unsafe partial class AutoshopEngine
 
         if (!compileSkipped)
         {
-            object compileRaw = RunNativeCompileCore(workWs);
+            object compileRaw;
+            try
+            {
+                compileRaw = RunNativeCompileCore(workWs);
+            }
+            catch (ToolErrorException ex)
+            {
+                // Keep the specific compile-precondition code (e.g. ST_SERIES_NOT_SUPPORTED /
+                // ST_MODEL_NOT_FOUND) instead of collapsing it into a generic COMPILE_FAILED.
+                return new
+                {
+                    ok = false,
+                    code = ex.Code,
+                    error = ex.Message,
+                    projectPath = Path.GetFullPath(projectPath),
+                    folderName,
+                    tablesUsed,
+                    compile = new { ok = false, code = ex.Code, errorCount = -1, elapsedMs = 0L, summary = ex.Message, cached = false },
+                    addressSync = new { mode = addressSync, executed = true, skipped = false, skipReason = (string?)null, fingerprint, compileOk = false, elapsedMs = 0L, cacheFile }
+                };
+            }
             var cnode = JsonSerializer.SerializeToNode(compileRaw, Program.WireJson) as System.Text.Json.Nodes.JsonObject;
             bool cok = cnode?["ok"]?.GetValue<bool>() ?? false;
             int cErr = cnode?["errorCount"]?.GetValue<int>() ?? -1;

@@ -266,6 +266,20 @@ public class GuiCaptureTests
     }
 
     [Fact]
+    public void CompileProjectSchema_MarksPackHcppAsIgnoredCompatibilityFlag()
+    {
+        var compile = InovanceAutoshop.McpServer.McpToolCatalog.FindTool("autoshop_compile_project");
+        Assert.NotNull(compile);
+        var props = compile!.InputSchema["properties"]!.AsObject();
+        string pack = props["packHcpp"]!["description"]!.GetValue<string>();
+        Assert.Contains("Ignored", pack);
+        Assert.Contains("never repacks", pack);
+        Assert.DoesNotContain("repacking after compile", pack);
+        Assert.Contains("legacy packHcpp flag is accepted", compile.Description);
+        Assert.Contains("hcppPath=null", compile.Description);
+    }
+
+    [Fact]
     public void CheckCaptureOutputPath_RejectsNonPngInsideSourceUncAndExistingWithoutOverwrite()
     {
         string root = Path.Combine(Path.GetTempPath(), "inovance_capture_policy_" + Guid.NewGuid().ToString("N")[..8]);
