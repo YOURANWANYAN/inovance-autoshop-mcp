@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#双架构全系列-plc-覆盖50-机型)
 [![Architecture](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#架构设计)
-[![MCP Tools](https://img.shields.io/badge/MCP-33%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#-mcp-工具全览33-个工具)
+[![MCP Tools](https://img.shields.io/badge/MCP-34%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#-mcp-工具全览34-个工具)
 
 </div>
 
@@ -19,7 +19,7 @@
 ## 🎯 为什么选择 `inovance-autoshop-mcp`？
 
 - **100% 零窗口、零弹窗无头运行**：严格采用 **BYOI（自带本机安装）** 合法开源架构，仓库**零捆绑任何厂商闭源二进制文件**。运行时由轻量 `.NET 8 x86` 无头工作进程动态加载你本机正版 AutoShop 编译引擎（`InterfaceMgr.dll`、`STCompiler.dll`、`H530Converter.dll`、`Converter.dll` 与 LLVM `StLang.exe`/`ld.lld.exe`），全程无界面闪烁、无低版本备份弹窗阻塞。
-- **33 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程；并可用只读工具做差异对比、交付验证与静态审查。
+- **34 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程；并可用只读工具做差异对比、交付验证与静态审查。
 - **完整 H530 运动控制与硬件组态**：
   - 支持脉冲轴 / 虚拟轴 / EtherCAT 伺服轴（`EtherCat.dat` + `MaxMCID`）与实时 `AxisMgrCallBack`，`MC_Power`、`MC_Home`、`MC_MoveAbsolute`、`MC_MoveRelative`、`MC_MoveVelocity`、`MC_Stop`、`MC_Reset` 原生 **0 错误编译**；
   - 支持以太网 IP/子网/网关/Modbus-TCP、COM0/COM1 RS485 Modbus-RTU 及 `GL20-*` 本地扩展模块（自动八进制 `X`/`Y` 编址）。
@@ -48,7 +48,7 @@
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - 无头 MFC90U CWinApp 宿主            |
-|  - 33 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
+|  - 34 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + 终端 CLI           |                              |  - H530 & H123U 原厂编译器 + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -96,7 +96,7 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 
 ---
 
-## 🔧 MCP 工具全览（33 个工具）
+## 🔧 MCP 工具全览（34 个工具）
 
 - **环境与指令反查**：`autoshop_doctor`、`autoshop_list_models`、`autoshop_search_instructions`
 - **工程与归档**：`autoshop_create_project`、`autoshop_inspect_project`、`autoshop_unpack_hcpp`、`autoshop_pack_hcpp`、`autoshop_import_library`
@@ -104,7 +104,9 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 - **IEC 数据类型与变量**：`autoshop_upsert_enums`、`autoshop_upsert_structs`、`autoshop_upsert_variables`、`autoshop_delete_variables`、`autoshop_read_variable_data_values`、`autoshop_upsert_variable_data_values`
   - `autoshop_read_variable_data_values` / `autoshop_upsert_variable_data_values`：读取或修改变量表离线“数据值1~4”（工程内每表 CSV 缓存）；不读取 PLC 在线值、不修改初始值，写入只更新指定列并在回读校验失败时回滚。
 - **POU 读写与管理**：`autoshop_write_ladder_il`、`autoshop_convert_ladder_inplace`、`autoshop_upsert_st_pou`、`autoshop_read_pou`、`autoshop_rename_pou`、`autoshop_delete_pou`
-  - `autoshop_convert_ladder_inplace`：原地将二维梯形图块转换为原生一维指令/比较触点模板，保留 EXECUTE/STB 内容；带原生版本/哈希/vtable fail-closed 校验、回读验证与失败回滚。
+  - `autoshop_convert_ladder_inplace`：原地将二维梯形图块转换为原生一维指令/比较触点模板，保留 EXECUTE/STB 内容；并回写原生一维几何（高度 2 行、宽度保持原块单元格宽度），带原生版本/哈希/vtable fail-closed 校验、回读验证（`convertedGeometry1d`）与失败回滚。可选 `visualVerify=true`（配合 `visualScroll`）在隐藏桌面用真实 AutoShop GUI 渲染转换后的 POU，返回 `visualCaptures[].pngPath` 截图路径（截图失败不影响转换结果）。
+- **可视化验证**：`autoshop_capture_ladder`
+  - `autoshop_capture_ladder`：把工程先复制到临时目录，在私有隐藏桌面（`CreateDesktop` + `CreateProcess(lpDesktop)`）启动真实 AutoShop GUI 打开副本——用户桌面不会出现窗口、源工程不被打开或锁定；随后展开工程树、键入定位并双击打开指定 POU、可选滚动（`scroll`: `top` / `bottom` / `none` / `page:<n>`）、`PrintWindow` 截取窗口并保存 PNG（自带无依赖 PNG 编码）。返回 `ok`、`pngPath`、`width`/`height`、`openedPou` 等；结束后关闭进程并删除临时副本。用于转换后“执行块（EXECUTE/STB）是否覆盖下方指令”等只能靠界面确认的版面检查。
 - **真编译与 HMI 点表**：`autoshop_compile_project`、`autoshop_build_project`、`autoshop_export_hmi_tags`、`autoshop_export_hmi_variables`
   - `autoshop_export_hmi_tags`：默认只读——原生会话在临时副本中运行，不改源工程（`isolated:true`、`sourceModified:false`）；只有显式 `writeBack:true` 才沿用旧行为在工程目录内运行原生初始化并回写 `.gvt`/`.csv`/`varid.vid`/`VarAddrMap.am` 等文件，此时会先做全量备份（`backupRoot`，默认 `%LOCALAPPDATA%\InovanceAutoshopMcp\backups\`）并在返回中给出 `sourceModified`、`modifiedFiles`、`backupPath`。
   - `autoshop_export_hmi_variables`：无头、只读导出 AutoShop 原生“导出为HMI变量”/EasyMonitor CSV（GBK 无 BOM、CRLF、13 列 + 原生头部），按 `folder.txt` 解析目标 `folderName`（或显式 `tables`）并仅导出该文件夹表中全部叶子变量；数组/结构体逐元素/成员展开，地址保持原生 `UB`/`UW` 十六进制位地址与原生注释；`addressSync` = `auto`（默认，按内容指纹判断，指纹未变且上次编译成功时跳过编译，缓存在 `%LOCALAPPDATA%\InovanceAutoshopMcp\hmi-addr-cache`）/`always`/`never`；编译失败返回 `COMPILE_FAILED` 不导出；地址不可信时返回 `ADDR_UNALLOCATED`（变量不在 `VarNameAndAddr.csv`）或 `ADDR_CONFLICT`（位地址重叠）并拒绝导出。同目录临时文件原子替换；输出路径规则：默认必须位于源工程目录之外（否则 `OUTPUT_INSIDE_SOURCE`），`allowInsideProject=true` 时仅允许源工程内声明的产物路径（`exports/*.csv`、`exports/**/*.csv`、`hmi_exports/**`、`reports/**/*.csv`），且永不可覆盖已有工程文件（`SOURCE_FILE_OVERWRITE_FORBIDDEN`），UNC/设备路径返回 `UNSUPPORTED_PATH`；目标已存在且 `overwrite=false` 返回 `OUTPUT_EXISTS`，`overwrite=true` 时先备份旧文件到 `%LOCALAPPDATA%\InovanceAutoshopMcp\artifact-backups` 再覆盖并返回 `overwritten`/`targetBackupPath`/`sha256Before`（备份失败返回 `OVERWRITE_BACKUP_FAILED`）；`warnings` 始终包含一条 `FIXED_DEFAULTS:` 说明导出器固定常量（GUID 每次随机、变量组Id=1、采集周期=100ms、采集模式=1）。

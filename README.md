@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#dual-architecture-plc-coverage-50-models)
-[![MCP Tools](https://img.shields.io/badge/MCP-33%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
+[![MCP Tools](https://img.shields.io/badge/MCP-34%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
 [![Strict BYOI](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#architecture)
 
 Zero-GUI headless **Model Context Protocol (MCP)** server, CLI, and Agent Skill for **Inovance (汇川技术) AutoShop** PLC engineering (`.hcp` projects and `.hcpp` single-file archives).
@@ -15,7 +15,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 
 ## What's New in v1.0
 
-- **33 MCP Tools + 3 MCP Resources + 3 MCP Prompts** so any external AI agent can discover live CPU instructions, author full multi-axis PLC projects, natively compile, verify/diff/review projects read-only, and export HMI tags with zero hallucinations.
+- **34 MCP Tools + 3 MCP Resources + 3 MCP Prompts** so any external AI agent can discover live CPU instructions, author full multi-axis PLC projects, natively compile, verify/diff/review projects read-only, and export HMI tags with zero hallucinations.
 - **Full Motion Control & Hardware Configuration (H530)**:
   - Pulse / Virtual / EtherCAT servo axes (`EtherCat.dat` + `MaxMCID`) with live `AxisMgrCallBack` so `MC_Power`, `MC_Home`, `MC_MoveAbsolute`, `MC_MoveRelative`, `MC_MoveVelocity`, `MC_Stop`, and `MC_Reset` compile natively with **0 errors**.
   - Ethernet IP / subnet / gateway / Modbus-TCP port (`config.ini`), COM0/COM1 RS485 Modbus-RTU parameters, and `GL20-*` local expansion I/O modules (`GL20ModuleCfg.data`) with automatic octal `X`/`Y` addressing.
@@ -51,7 +51,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - Headless MFC90U CWinApp host       |
-|  - 33 Tools, 3 Resources,         |                              |  - Live AxisMgrCallBack (ops 0..16)   |
+|  - 34 Tools, 3 Resources,         |                              |  - Live AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + Direct CLI         |                              |  - H530 & H123U Compilers + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -147,7 +147,7 @@ inovance-autoshop-mcp cli autoshop_restore_backup @examples/transaction/restore_
 
 ## MCP Reference
 
-### Tools (33)
+### Tools (34)
 
 | Category | Tool | Description |
 | --- | --- | --- |
@@ -168,7 +168,8 @@ inovance-autoshop-mcp cli autoshop_restore_backup @examples/transaction/restore_
 | | `autoshop_read_variable_data_values` | Read offline variable-table data values (数据值1~4) from the project's internal per-table CSV cache; never reads online PLC values or changes initial values |
 | | `autoshop_upsert_variable_data_values` | Update selected offline data-value columns (数据值1~4) for exact variable/leaf names; validates names and fields, verifies by read-back and rolls back on failure |
 | **POU Authoring** | `autoshop_write_ladder_il` | Author multi-branch Ladder `MAIN`, `SBR_*`, `INT_*`, LD `FB`, or LD `FC` with round-trip IL verification |
-| | `autoshop_convert_ladder_inplace` | Convert 2D ladder blocks to native 1D instruction/comparison-contact templates in place, preserving EXECUTE/STB content, with fail-closed version/hash checks, read-back verification and rollback |
+| | `autoshop_convert_ladder_inplace` | Convert 2D ladder blocks to native 1D instruction/comparison-contact templates in place, preserving EXECUTE/STB content; converted elements get native 1D geometry (height 2 rows, block cell width kept), with fail-closed version/hash checks, read-back verification (`convertedGeometry1d`) and rollback. Optional `visualVerify=true` (+ `visualScroll`) renders each converted POU in a hidden AutoShop GUI and returns `visualCaptures[].pngPath` |
+| | `autoshop_capture_ladder` | Render a Ladder POU in a real AutoShop GUI window on a private invisible desktop (project copied to temp first, no window on the user's desktop, source project untouched) and save a PNG screenshot (`scroll`: `top` / `bottom` / `none` / `page:<n>`); used for visual layout checks such as EXECUTE/STB overlap |
 | | `autoshop_upsert_st_pou` | Author ST `SBR_*`, ST `INT_*`, ST `FB`, or ST `FC` with formal parameters |
 | | `autoshop_read_pou` | Read decompiled Ladder IL, ST source, parameters, or ENUM/STRUCT members for any POU/type |
 | | `autoshop_rename_pou` | Rename a non-MAIN POU, STRUCT, ENUM, or variable table and sync `.hcp` |

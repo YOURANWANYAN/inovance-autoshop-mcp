@@ -32,6 +32,8 @@ public sealed unsafe partial class AutoshopEngine
     private const int LadderStbElementType = 17;
     private const int LadderInstElementType = 5;
     private const int LadderCompareContactElementType = 10;
+    private const int Ladder1dHeight = 2;
+    private const int LadderGeometryOffset = 0x1C;
     private const int LadderTextOffset = 0x4C;
     private const int LadderStbCodeOffset = 0x1D0;
     private const int LadderStbWidthFloatOffset = 0x1DC;
@@ -110,6 +112,7 @@ public sealed unsafe partial class AutoshopEngine
         public int OverlapCount { get; set; }
         public List<LadderOverlapPair> Overlaps { get; set; } = new();
         public List<object>? Elements { get; set; }
+        public List<(string Vt, string Text, int W, int H)> ElementGeom { get; set; } = new();
     }
 
     private sealed class LadderConvertItem
@@ -119,6 +122,8 @@ public sealed unsafe partial class AutoshopEngine
         public string Kind { get; set; } = ""; // "instructionBlock" | "compareContact"
         public string OldVtRva { get; set; } = "";
         public string Text { get; set; } = "";
+        public int TargetWidth { get; set; }
+        public int TargetHeight { get; set; }
         public IntPtr Ptr { get; set; }
     }
 
@@ -290,6 +295,7 @@ public sealed unsafe partial class AutoshopEngine
             int f1c = Marshal.ReadInt16(e.Ptr, 0x1C);
             int f1e = Marshal.ReadInt16(e.Ptr, 0x1E);
             string text = ReadLadderElementText(e.Ptr);
+            snap.ElementGeom.Add((vtKey, text, f1c, f1e));
 
             if (includeElements)
             {
@@ -435,12 +441,18 @@ public sealed unsafe partial class AutoshopEngine
         {
             if (e.VtRva != LadderBlock2dVtableRva) continue;
             string text = ReadLadderElementText(e.Ptr);
+            // Keep the block's original cell width: shrinking it (e.g. LD<> 4 -> 3 by a width
+            // formula) made ConvertLdToIl return empty IL on reopen, while height 2 alone is safe
+            // and is what stops the renderer from compacting rows under the block.
+            int origW = Math.Max(2, (int)Marshal.ReadInt16(e.Ptr, LadderGeometryOffset));
+            int targetW = origW;
             if (e.Type == LadderCompareContactElementType)
             {
                 plan.Items.Add(new LadderConvertItem
                 {
                     Conn = e.Conn, Elem = e.Elem, Kind = "compareContact",
-                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr
+                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr,
+                    TargetWidth = targetW, TargetHeight = Ladder1dHeight
                 });
             }
             else if (IsInlineConvertibleInstructionBlock(e.Ptr))
@@ -448,7 +460,8 @@ public sealed unsafe partial class AutoshopEngine
                 plan.Items.Add(new LadderConvertItem
                 {
                     Conn = e.Conn, Elem = e.Elem, Kind = "instructionBlock",
-                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr
+                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr,
+                    TargetWidth = targetW, TargetHeight = Ladder1dHeight
                 });
             }
         }
@@ -487,16 +500,22 @@ public sealed unsafe partial class AutoshopEngine
             }
         }
 
-        // +0x04 is the element ID, +0x1C packs position/height, +0x4C the instruction text pointer, etc.
-        int[] preservedOffsets = { 0x04, 0x1C, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, LadderTextOffset };
+        // +0x04 is the element ID, +0x1C packs width/height (rewritten to native 1D geometry below),
+        // +0x4C the instruction text pointer, etc.
+        int[] preservedOffsets = { 0x04, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, LadderTextOffset };
 
-        void Rewrite(IntPtr block, byte[] templateBytes, bool isCompare)
+        void Rewrite(IntPtr block, byte[] templateBytes, LadderConvertItem item)
         {
             byte[] blockBytes = new byte[LadderElementSize];
             Marshal.Copy(block, blockBytes, 0, LadderElementSize);
             Marshal.Copy(templateBytes, 0, block, LadderElementSize);
             foreach (int off in preservedOffsets)
                 Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
+            // Native 1D geometry: writing back the 2D block's width/height left converted elements
+            // at 2D size (e.g. 5x6) while real 1D instructions are 2 rows tall, which made AutoShop
+            // compact the rows under a converted block into the EXECUTE/STB rectangle.
+            Marshal.WriteInt16(block, LadderGeometryOffset, (short)item.TargetWidth);
+            Marshal.WriteInt16(block, LadderGeometryOffset + 2, (short)item.TargetHeight);
             // Preserve the source scalar/topology flags. In multi-contact or branched rungs these are
             // not always 1/1 or 0; forcing constants breaks following elements and ConvLdToIl.
             Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
@@ -510,12 +529,13 @@ public sealed unsafe partial class AutoshopEngine
             foreach (var item in plan.Items)
             {
                 if (item.Kind != "instructionBlock") continue;
-                Rewrite(item.Ptr, templateBytes, false);
+                Rewrite(item.Ptr, templateBytes, item);
                 convertedOut.Add(new
                 {
                     conn = item.Conn, elem = item.Elem, kind = item.Kind,
                     oldVtRva = item.OldVtRva, newVtRva = "0x" + LadderInst1dVtableRva.ToString("X"),
-                    newType = LadderInstElementType, text = item.Text
+                    newType = LadderInstElementType, text = item.Text,
+                    width = item.TargetWidth, height = item.TargetHeight
                 });
             }
         }
@@ -526,12 +546,13 @@ public sealed unsafe partial class AutoshopEngine
             foreach (var item in plan.Items)
             {
                 if (item.Kind != "compareContact") continue;
-                Rewrite(item.Ptr, templateBytes, true);
+                Rewrite(item.Ptr, templateBytes, item);
                 convertedOut.Add(new
                 {
                     conn = item.Conn, elem = item.Elem, kind = item.Kind,
                     oldVtRva = item.OldVtRva, newVtRva = "0x" + LadderCompareContactVtableRva.ToString("X"),
-                    newType = LadderCompareContactElementType, text = item.Text
+                    newType = LadderCompareContactElementType, text = item.Text,
+                    width = item.TargetWidth, height = item.TargetHeight
                 });
             }
         }
@@ -693,6 +714,8 @@ public sealed unsafe partial class AutoshopEngine
         bool includeElements = GetBool(args, "includeElements", false);
         string? backupDirArg = GetStr(args, "backupDir");
         bool? packOverride = GetNullableBool(args, "packHcpp");
+        bool visualVerify = GetBool(args, "visualVerify", false);
+        string visualScroll = NormalizeCaptureScroll(GetStr(args, "visualScroll"));
 
         var pouNames = new List<string>();
         string? single = GetStr(args, "pouName");
@@ -808,6 +831,57 @@ public sealed unsafe partial class AutoshopEngine
             errorCode = firstErrorCode
         });
 
+        // Optional hidden-desktop GUI capture of each converted POU (post-conversion, on an isolated
+        // temp copy of the project). Capture failures never fail the conversion itself.
+        List<object>? visualCaptures = null;
+        if (!dryRun && visualVerify && convertedCount > 0)
+        {
+            visualCaptures = new List<object>();
+            try
+            {
+                var vTasks = new List<GuiCaptureTask>();
+                foreach (var r in results)
+                {
+                    var t = r.GetType();
+                    bool rok = (bool)(t.GetProperty("ok")?.GetValue(r) ?? false);
+                    string st = (string)(t.GetProperty("status")?.GetValue(r) ?? "");
+                    if (!rok || st != "converted") continue;
+                    string name = pouNameFromResult(t, r);
+                    vTasks.Add(new GuiCaptureTask
+                    {
+                        PouName = name,
+                        Scroll = visualScroll,
+                        OutPng = DefaultCapturePngPath(ws.ProjectName, name),
+                        UseDefaultOutPng = true
+                    });
+                }
+                if (vTasks.Count > 0)
+                {
+                    var shots = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), vTasks, 1600, 1000, 30, ws.ProjectName, out string? vFatal);
+                    foreach (var s in shots)
+                    {
+                        visualCaptures.Add(new
+                        {
+                            pouName = s.PouName,
+                            ok = s.Ok,
+                            pngPath = s.PngPath,
+                            width = s.Width,
+                            height = s.Height,
+                            bytes = s.Bytes,
+                            scroll = s.Scroll,
+                            openedPou = s.OpenedPou,
+                            warning = s.Warning,
+                            error = s.Error ?? vFatal
+                        });
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                visualCaptures.Add(new { ok = false, error = "E_CAPTURE_EXCEPTION: " + ex.Message });
+            }
+        }
+
         bool allOk = failedCount == 0;
         return new
         {
@@ -817,6 +891,7 @@ public sealed unsafe partial class AutoshopEngine
             projectPath,
             hcpPath = ws.HcpPath,
             hcppPath = packed,
+            visualCaptures,
             environment = new
             {
                 autoShopVersion = env.AutoShopVersion,
@@ -932,7 +1007,7 @@ public sealed unsafe partial class AutoshopEngine
             convertibleTotal = plan.Items.Count,
             instructionBlocks = plan.InstructionBlockCount,
             compareContacts = plan.CompareContactCount,
-            items = plan.Items.Select(i => new { conn = i.Conn, elem = i.Elem, kind = i.Kind, oldVtRva = i.OldVtRva, text = i.Text }).ToList()
+            items = plan.Items.Select(i => new { conn = i.Conn, elem = i.Elem, kind = i.Kind, oldVtRva = i.OldVtRva, text = i.Text, targetWidth = i.TargetWidth, targetHeight = i.TargetHeight }).ToList()
         };
         object beforeDto = SnapshotToDto(beforeSnap, includeElements);
 
@@ -1009,10 +1084,11 @@ public sealed unsafe partial class AutoshopEngine
         {
             afterIl = DecompileLdToIl(session, fullPath);
             IntPtr pAfter = CreateLDData();
-            if (!BaseDataOpen(pAfter, fullPath) || string.IsNullOrEmpty(afterIl))
+            bool reopenedOk = BaseDataOpen(pAfter, fullPath);
+            if (!reopenedOk || string.IsNullOrEmpty(afterIl))
             {
                 bool restored = TryRollback(fullPath, backupFile, backupDir, beforeFileSha, out string rbDetail);
-                return Fail("E_REOPEN_FAILED", $"保存后重开/反编译失败：{fullPath}；回滚{(restored ? "成功" : "失败：" + rbDetail)}",
+                return Fail("E_REOPEN_FAILED", $"保存后重开/反编译失败（open={reopenedOk}, ilLen={(afterIl ?? "").Length}）：{fullPath}；回滚{(restored ? "成功" : "失败：" + rbDetail)}",
                     baseline: baselineDto, plan: planDto, before: beforeDto, backup: backupDto, rolledBack: restored);
             }
             afterSnap = BuildLadderSnapshot(pAfter, env, afterIl, includeElements);
@@ -1064,6 +1140,27 @@ public sealed unsafe partial class AutoshopEngine
         int actualCmpAfter = afterSnap.VtCounts.TryGetValue("0x" + LadderCompareContactVtableRva.ToString("X"), out int ca) ? ca : 0;
         checks.Add(("instructionTemplateCount", actualInstAfter == expectInstAfter, $"{actualInstAfter} (expected {expectInstAfter})"));
         checks.Add(("compareTemplateCount", actualCmpAfter == expectCmpAfter, $"{actualCmpAfter} (expected {expectCmpAfter})"));
+
+        // Converted elements must reopen with native 1D geometry (height 2, width from the native
+        // operand-cell rule capped at the block's own footprint), not the 2D block size they replaced.
+        // Connector indices can be renumbered on save, so match by instruction text instead of conn/elem.
+        var geomBad = new List<string>();
+        string instVt = "0x" + LadderInst1dVtableRva.ToString("X");
+        string cmpVt = "0x" + LadderCompareContactVtableRva.ToString("X");
+        foreach (var grp in plan.Items.GroupBy(i => i.Text ?? ""))
+        {
+            int need = grp.Count();
+            int tw = grp.First().TargetWidth;
+            int th = grp.First().TargetHeight;
+            int got = afterSnap.ElementGeom.Count(x =>
+                x.Text == grp.Key && (x.Vt == instVt || x.Vt == cmpVt) && x.W == tw && x.H == th);
+            if (got < need)
+                geomBad.Add($"'{ShortPreview(grp.Key, 24)}' {got}/{need} (want {tw}x{th})");
+        }
+        foreach (var x in afterSnap.ElementGeom.Where(x => (x.Vt == instVt || x.Vt == cmpVt) && x.H != Ladder1dHeight))
+            geomBad.Add($"{x.Vt} {x.W}x{x.H} '{ShortPreview(x.Text, 24)}'");
+        checks.Add(("convertedGeometry1d", geomBad.Count == 0,
+            geomBad.Count == 0 ? $"{plan.Items.Count} converted element(s) at native 1D geometry" : string.Join("; ", geomBad)));
 
         bool verifyOk = checks.All(c => c.pass);
         // Test-only fault injection: proves the post-save verification rollback path end to end.
