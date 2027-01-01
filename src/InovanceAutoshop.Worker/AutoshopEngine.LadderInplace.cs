@@ -1147,8 +1147,8 @@ public sealed unsafe partial class AutoshopEngine
                 }
                 if (vTasks.Count > 0)
                 {
-                    var shots = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), vTasks, 1600, 1000, 30, overwrite: false, ws.ProjectName, out string? vFatal);
-                    foreach (var s in shots)
+                    GuiCaptureRunResult guiRun = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), vTasks, 1600, 1000, 30, overwrite: false, ws.ProjectName);
+                    foreach (var s in guiRun.Shots)
                     {
                         visualCaptures.Add(new
                         {
@@ -1161,7 +1161,7 @@ public sealed unsafe partial class AutoshopEngine
                             scroll = s.Scroll,
                             openedPou = s.OpenedPou,
                             warning = s.Warning,
-                            error = s.Error ?? vFatal
+                            error = s.Error ?? guiRun.FatalError
                         });
                     }
                 }

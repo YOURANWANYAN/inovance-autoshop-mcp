@@ -437,4 +437,90 @@ public class GuiCaptureTests
         foreach (string d in Directory.EnumerateDirectories(src, "*", SearchOption.TopDirectoryOnly))
             CopyDir(d, Path.Combine(dst, Path.GetFileName(d)));
     }
+
+    [Fact]
+    public void ClampCaptureClientSize_FitsDisplayAndKeepsMinimum()
+    {
+        // Fits: unchanged.
+        var fit = AutoshopEngine.ClampCaptureClientSize(1600, 1000, 16, 39, 1920, 1080);
+        Assert.Equal((1600, 1000, false), fit);
+
+        // Larger than the display: clamped to screen minus frame.
+        var wide = AutoshopEngine.ClampCaptureClientSize(3840, 2160, 16, 39, 1920, 1080);
+        Assert.Equal((1904, 1041, true), wide);
+
+        // Unknown screen (<=0): no clamp.
+        var unknown = AutoshopEngine.ClampCaptureClientSize(3000, 2000, 16, 39, 0, 0);
+        Assert.Equal((3000, 2000, false), unknown);
+
+        // Minimum guard.
+        var tiny = AutoshopEngine.ClampCaptureClientSize(10, 10, 0, 0, 0, 0);
+        Assert.Equal((320, 240, false), tiny);
+
+        // Tiny screen never collapses below the minimum client size.
+        var tinyScreen = AutoshopEngine.ClampCaptureClientSize(1600, 1000, 16, 39, 200, 150);
+        Assert.Equal((320, 240, true), tinyScreen);
+    }
+
+    [Fact]
+    public void ClassifyCaptureDialog_OnlyAcknowledgementDialogsAreAutoClosed()
+    {
+        // No buttons or a single OK / 确定 => informational, auto-close.
+        Assert.Equal(AutoshopEngine.CaptureDialogAction.AutoClose, AutoshopEngine.ClassifyCaptureDialog(new List<(int, string)>()));
+        Assert.Equal(AutoshopEngine.CaptureDialogAction.AutoClose, AutoshopEngine.ClassifyCaptureDialog(new List<(int, string)> { (1, "确定") }));
+        Assert.Equal(AutoshopEngine.CaptureDialogAction.AutoClose, AutoshopEngine.ClassifyCaptureDialog(new List<(int, string)> { (0, "OK") }));
+        Assert.Equal(AutoshopEngine.CaptureDialogAction.AutoClose, AutoshopEngine.ClassifyCaptureDialog(new List<(int, string)> { (2, "&Close") }));
+        Assert.Equal(AutoshopEngine.CaptureDialogAction.AutoClose, AutoshopEngine.ClassifyCaptureDialog(new List<(int, string)> { (2, "知道了。") }));
+
+        // Any real choice (OK/Cancel, Yes/No, Retry/Abort) => blocking, never silently dismissed.
+        Assert.Equal(AutoshopEngine.CaptureDialogAction.Blocking, AutoshopEngine.ClassifyCaptureDialog(new List<(int, string)> { (1, "确定"), (2, "取消") }));
+        Assert.Equal(AutoshopEngine.CaptureDialogAction.Blocking, AutoshopEngine.ClassifyCaptureDialog(new List<(int, string)> { (6, "是(&Y)"), (7, "否(&N)") }));
+        Assert.Equal(AutoshopEngine.CaptureDialogAction.Blocking, AutoshopEngine.ClassifyCaptureDialog(new List<(int, string)> { (4, "重试"), (3, "中止") }));
+
+        Assert.True(AutoshopEngine.IsAcknowledgementButton(1, "anything"));
+        Assert.False(AutoshopEngine.IsAcknowledgementButton(2, "取消"));
+        Assert.False(AutoshopEngine.IsAcknowledgementButton(6, "是(&Y)"));
+        Assert.True(AutoshopEngine.IsAcknowledgementButton(100, " 确定 "));
+        Assert.True(AutoshopEngine.IsAcknowledgementButton(100, "好的!"));
+    }
+
+    [Fact]
+    public void CaptureFallbackDeadline_UsesDefaultOrPositiveEnv()
+    {
+        Assert.Equal(30_000, CaptureFallbackDeadline.ResolveMs(null));
+        Assert.Equal(5_000, CaptureFallbackDeadline.ResolveMs("5000"));
+        Assert.Equal(30_000, CaptureFallbackDeadline.ResolveMs("0"));
+        Assert.Equal(30_000, CaptureFallbackDeadline.ResolveMs("-3"));
+        Assert.Equal(30_000, CaptureFallbackDeadline.ResolveMs("abc"));
+        Assert.Equal("AUTOSHOP_CAPTURE_FALLBACK_DEADLINE_MS", CaptureFallbackDeadline.EnvVar);
+    }
+
+    [Fact]
+    public void GuiCaptureCopyRules_SkipArchivesBackupsAndCompileArtifacts()
+    {
+        Assert.True(AutoshopEngine.ShouldSkipGuiCaptureCopyFile("proj.hcpp"));
+        Assert.True(AutoshopEngine.ShouldSkipGuiCaptureCopyFile("PROJ.HCPP"));
+        Assert.True(AutoshopEngine.ShouldSkipGuiCaptureCopyFile("proj_备份_20260101.hcp"));
+        Assert.False(AutoshopEngine.ShouldSkipGuiCaptureCopyFile("proj.hcp"));
+        Assert.False(AutoshopEngine.ShouldSkipGuiCaptureCopyFile("MAIN.LD"));
+
+        Assert.True(AutoshopEngine.ShouldSkipGuiCaptureCopyDirectory("proj_备份_20260101"));
+        Assert.True(AutoshopEngine.ShouldSkipGuiCaptureCopyDirectory("Compile"));
+        Assert.True(AutoshopEngine.ShouldSkipGuiCaptureCopyDirectory(""));
+        Assert.False(AutoshopEngine.ShouldSkipGuiCaptureCopyDirectory("SBR"));
+    }
+
+    [Fact]
+    public void ToolCatalog_ExposesGuiProbe()
+    {
+        var probe = InovanceAutoshop.McpServer.McpToolCatalog.FindTool("autoshop_gui_probe");
+        Assert.NotNull(probe);
+        Assert.Equal("gui_probe", probe!.Action);
+        var props = probe.InputSchema["properties"]!.AsObject();
+        Assert.True(props.ContainsKey("projectPath"));
+        Assert.True(props.ContainsKey("includeChildren"));
+        Assert.True(props.ContainsKey("includeMenus"));
+        Assert.True(props.ContainsKey("maxChildren"));
+        Assert.True(props.ContainsKey("timeoutSeconds"));
+    }
 }

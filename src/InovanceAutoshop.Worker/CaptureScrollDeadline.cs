@@ -23,3 +23,26 @@ public static class CaptureScrollDeadline
             : DefaultMs;
     }
 }
+
+// Wall-clock budget for the whole-tree fallback scan (BruteForceOpenPou) of capture_ladder /
+// gui_probe. Per-item probing is fixed-cost (double-click + wait) and only runs for tree items
+// whose caption matches the target when item text can be read; if item text cannot be read the
+// scan falls back to clicking every row, so the whole loop still needs a hard cap. Reaching it
+// returns E_POU_NOT_OPENED / a probe warning instead of looping for minutes.
+// Configure with AUTOSHOP_CAPTURE_FALLBACK_DEADLINE_MS (positive integer milliseconds); an unset,
+// invalid or non-positive value falls back to the default.
+public static class CaptureFallbackDeadline
+{
+    public const string EnvVar = "AUTOSHOP_CAPTURE_FALLBACK_DEADLINE_MS";
+    public const int DefaultMs = 30_000;
+
+    public static int ResolveMs(string? raw = null)
+    {
+        if (raw is null) raw = Environment.GetEnvironmentVariable(EnvVar);
+        return raw is not null
+            && int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int ms)
+            && ms > 0
+            ? ms
+            : DefaultMs;
+    }
+}

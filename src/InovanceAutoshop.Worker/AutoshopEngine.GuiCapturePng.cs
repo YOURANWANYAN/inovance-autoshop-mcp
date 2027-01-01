@@ -198,4 +198,74 @@ public sealed partial class AutoshopEngine
         PngWriteChunk(outMs, "IEND", []);
         return outMs.ToArray();
     }
+
+    // ------------------------------------------------------------------ runtime rules (pure, unit-testable)
+
+    internal enum CaptureDialogAction
+    {
+        AutoClose,
+        Blocking
+    }
+
+    // A visible #32770 dialog that disables the main AutoShop window is auto-closed only when it is
+    // purely informational: no buttons at all, or every visible button is an acknowledgement
+    // (OK / 确定 / 关闭 / 知道了 ...). Any dialog offering a real choice (是/否, 确定/取消, 重试/放弃 ...)
+    // is reported as Blocking instead of being silently dismissed, because closing it acts like
+    // Cancel/No and hides what actually happened from the caller.
+    internal static CaptureDialogAction ClassifyCaptureDialog(IReadOnlyList<(int Id, string Text)> buttons)
+    {
+        if (buttons == null || buttons.Count == 0) return CaptureDialogAction.AutoClose;
+        foreach ((int id, string text) in buttons)
+        {
+            if (!IsAcknowledgementButton(id, text)) return CaptureDialogAction.Blocking;
+        }
+        return CaptureDialogAction.AutoClose;
+    }
+
+    internal static bool IsAcknowledgementButton(int id, string? text)
+    {
+        if (id == 1) return true; // IDOK
+        string t = (text ?? "").Trim().TrimEnd('.', '。', '!', '！').Replace("&", "").Trim().ToLowerInvariant();
+        return t is "ok" or "确定" or "确认" or "关闭" or "close" or "知道了" or "好的" or "好" or "完成" or "finish";
+    }
+
+    // Converts a requested client-area size into the largest realisable client size on the current
+    // display. frameW/frameH are the non-client border + title dimensions reported by
+    // AdjustWindowRectEx; screenW/screenH are the primary screen size (<= 0 = unknown, no clamp).
+    // Clamped=true tells the caller the request had to be reduced to fit the display.
+    internal static (int ClientW, int ClientH, bool Clamped) ClampCaptureClientSize(
+        int requestedW, int requestedH, int frameW, int frameH, int screenW, int screenH)
+    {
+        int w = Math.Max(320, requestedW), h = Math.Max(240, requestedH);
+        bool clamped = false;
+        if (screenW > 0)
+        {
+            int maxW = Math.Max(320, screenW - Math.Max(0, frameW));
+            if (w > maxW) { w = maxW; clamped = true; }
+        }
+        if (screenH > 0)
+        {
+            int maxH = Math.Max(240, screenH - Math.Max(0, frameH));
+            if (h > maxH) { h = maxH; clamped = true; }
+        }
+        return (w, h, clamped);
+    }
+
+    // The hidden-desktop GUI capture copies the project to %TEMP% before opening it in AutoShop.
+    // Archives, timestamped backups and compile artifacts are never needed to open the .hcp and
+    // can be large, so they are skipped (mirrors the shadow-compile copy rules).
+    internal static bool ShouldSkipGuiCaptureCopyFile(string fileName)
+    {
+        if (string.IsNullOrEmpty(fileName)) return false;
+        if (fileName.EndsWith(".hcpp", StringComparison.OrdinalIgnoreCase)) return true;
+        if (fileName.Contains("_备份_", StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    internal static bool ShouldSkipGuiCaptureCopyDirectory(string dirName)
+    {
+        if (string.IsNullOrEmpty(dirName)) return true;
+        if (dirName.Contains("_备份_", StringComparison.Ordinal)) return true;
+        return CompileArtifactPolicy.IsShadowSkippedDirectory(dirName, null);
+    }
 }
