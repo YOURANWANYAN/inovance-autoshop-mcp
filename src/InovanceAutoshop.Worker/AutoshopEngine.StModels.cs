@@ -27,7 +27,7 @@ public sealed unsafe partial class AutoshopEngine
         string seriesName = series.Name.LocalName;
         if (!CompileArtifactPolicy.IsSupportedStSeries(seriesName))
             throw new ToolErrorException(CompileArtifactPolicy.StSeriesNotSupported,
-                $"ST_SERIES_NOT_SUPPORTED: model '{model}' belongs to series '{seriesName}', which is not in the ST library registration whitelist. Supported series: {string.Join(", ", CompileArtifactPolicy.SupportedStSeries)}. Nothing was written.");
+                $"ST_SERIES_NOT_SUPPORTED: model '{model}' belongs to series '{seriesName}', which is not in the ST library registration whitelist. Supported series: {string.Join(", ", CompileArtifactPolicy.SupportedStSeries)}. ST registration was not performed.");
 
         var register = (delegate* unmanaged[Cdecl]<IntPtr, void>)GetProcAddress(_hIm,
             "?g_SetAllH5UModel@@YAXPAV?$map@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@V?$vector@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@V?$allocator@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@std@@@std@@U?$less@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@4@V?$allocator@U?$pair@$$CBV?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@V?$vector@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@V?$allocator@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@std@@@std@@@std@@@4@@std@@@Z");
