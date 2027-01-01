@@ -466,15 +466,25 @@ public sealed unsafe partial class AutoshopEngine
 
     // Moves the ladder view to 'target' using only real WM_VSCROLL commands (SB_TOP then
     // page/line steps), reading the scrollbar position back after every step so the result
-    // is exact regardless of how the view interprets scroll codes.
-    private static int ScrollViewTo(IntPtr view, int target, out SCROLLINFO finalSi)
+    // is exact regardless of how the view interprets scroll codes. The iteration bound and
+    // the overall wall-clock deadline (CaptureScrollDeadline) together bound worst-case time;
+    // hitting either leaves the view at the last settled position.
+    private static int ScrollViewTo(IntPtr view, int target, out SCROLLINFO finalSi, out bool deadlineHit)
     {
+        deadlineHit = false;
         target = Math.Max(0, target);
+        var clock = Stopwatch.StartNew();
+        int deadlineMs = CaptureScrollDeadline.ResolveMs();
         GuiSend(view, WM_VSCROLL, SB_TOP, 0);
         Thread.Sleep(60);
         ReadScrollPos(view, out SCROLLINFO si);
         for (int i = 0; i < 4000 && si.nPos < target; i++)
         {
+            if (clock.ElapsedMilliseconds >= deadlineMs)
+            {
+                deadlineHit = true;
+                break;
+            }
             int remain = target - si.nPos;
             long page = Math.Max(1, si.nPage);
             long primary = remain >= page ? SB_PAGEDOWN : SB_LINEDOWN;
@@ -544,7 +554,7 @@ public sealed unsafe partial class AutoshopEngine
         }
         target = Math.Clamp(target, si.nMin, maxScroll);
 
-        int settled = ScrollViewTo(view, target, out SCROLLINFO final);
+        int settled = ScrollViewTo(view, target, out SCROLLINFO final, out bool deadlineHit);
         Thread.Sleep(200);
 
         outcome.Info = new Dictionary<string, object?>
@@ -558,7 +568,9 @@ public sealed unsafe partial class AutoshopEngine
             ["page"] = final.nPage,
             ["maxScroll"] = maxScroll
         };
-        if (settled != target)
+        if (deadlineHit)
+            outcome.Warning = $"scroll deadline ({CaptureScrollDeadline.ResolveMs()} ms) reached; settled at {settled} (requested {target})";
+        else if (settled != target)
             outcome.Warning = $"scroll position settled at {settled} (requested {target})";
         return outcome;
     }
