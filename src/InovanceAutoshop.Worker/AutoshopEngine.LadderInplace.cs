@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -1065,7 +1065,7 @@ public sealed unsafe partial class AutoshopEngine
                 }
                 if (vTasks.Count > 0)
                 {
-                    var shots = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), vTasks, 1600, 1000, 30, ws.ProjectName, out string? vFatal);
+                    var shots = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), vTasks, 1600, 1000, 30, overwrite: false, ws.ProjectName, out string? vFatal);
                     foreach (var s in shots)
                     {
                         visualCaptures.Add(new

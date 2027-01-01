@@ -252,6 +252,7 @@ public class GuiCaptureTests
         Assert.True(props.ContainsKey("shots"));
         Assert.True(props.ContainsKey("pouNames"));
         Assert.True(props.ContainsKey("crop"));
+        Assert.True(props.ContainsKey("overwrite"));
 
         var conv = InovanceAutoshop.McpServer.McpToolCatalog.FindTool("autoshop_convert_ladder_inplace");
         Assert.NotNull(conv);
@@ -259,6 +260,79 @@ public class GuiCaptureTests
         Assert.True(cprops.ContainsKey("visualVerify"));
         Assert.True(cprops.ContainsKey("visualScroll"));
         Assert.True(cprops.ContainsKey("direction"));
+    }
+
+    [Fact]
+    public void CheckCaptureOutputPath_RejectsNonPngInsideSourceUncAndExistingWithoutOverwrite()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "inovance_capture_policy_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            string src = Path.Combine(root, "proj");
+            string outside = Path.Combine(root, "out");
+            Directory.CreateDirectory(src);
+            Directory.CreateDirectory(outside);
+            File.WriteAllText(Path.Combine(src, "MAIN.LD"), "x");
+            File.WriteAllBytes(Path.Combine(src, "keep.png"), new byte[] { 1, 2, 3 });
+            File.WriteAllBytes(Path.Combine(outside, "existing.png"), new byte[] { 9 });
+
+            // Outside of the source project, new target: allowed.
+            var ok = AutoshopEngine.CheckCaptureOutputPath(Path.Combine(outside, "new.png"), src, overwrite: false);
+            Assert.True(ok.Ok, ok.Error);
+            Assert.Equal("OK", ok.Code);
+            Assert.Equal(Path.GetFullPath(Path.Combine(outside, "new.png")), ok.FullPath);
+
+            // Non-.png targets are always rejected, existing or not, so source/project files can never be hit.
+            Assert.Equal("INVALID_ARGUMENT", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(outside, "shot.LD"), src, true).Code);
+            Assert.Equal("INVALID_ARGUMENT", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(outside, "shot.png.txt"), src, true).Code);
+            File.WriteAllText(Path.Combine(outside, "existing.txt"), "old");
+            Assert.Equal("INVALID_ARGUMENT", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(outside, "existing.txt"), src, true).Code);
+
+            // Anything inside the source project directory is rejected, even with overwrite=true.
+            Assert.Equal("OUTPUT_INSIDE_SOURCE", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(src, "MAIN.LD"), src, true).Code);
+            Assert.Equal("OUTPUT_INSIDE_SOURCE", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(src, "new.png"), src, false).Code);
+            Assert.Equal("OUTPUT_INSIDE_SOURCE", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(src, "keep.png"), src, true).Code);
+            Assert.Equal("OUTPUT_INSIDE_SOURCE", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(src, "sub", "deep.png"), src, true).Code);
+
+            // Existing outside target: needs overwrite=true (matches artifact-output policy).
+            Assert.Equal("OUTPUT_EXISTS", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(outside, "existing.png"), src, false).Code);
+            Assert.True(AutoshopEngine.CheckCaptureOutputPath(Path.Combine(outside, "existing.png"), src, true).Ok);
+
+            // UNC/device paths and empty input.
+            Assert.Equal("UNSUPPORTED_PATH", AutoshopEngine.CheckCaptureOutputPath(@"\\server\share\x.png", src, true).Code);
+            Assert.Equal("INVALID_ARGUMENT", AutoshopEngine.CheckCaptureOutputPath("   ", src, true).Code);
+
+            // A junction outside the project that resolves into it must not bypass the check.
+            string junc = Path.Combine(outside, "junc_in");
+            if (TryCreateJunction(junc, src))
+            {
+                Assert.Equal("OUTPUT_INSIDE_SOURCE", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(junc, "evil.png"), src, true).Code);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    private static bool TryCreateJunction(string linkPath, string targetPath)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using Process p = Process.Start(psi)!;
+            p.WaitForExit(15000);
+            return p.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch { return false; }
     }
 
     private static string BuildRepoMcpExe()
@@ -312,9 +386,11 @@ public class GuiCaptureTests
             psi.ArgumentList.Add("@" + argFile);
             psi.Environment["AUTOSHOP_TX_HOME"] = Path.Combine(tmpRoot, "txhome");
             using Process p = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start MCP CLI.");
+            Task<string> stderrTask = p.StandardError.ReadToEndAsync();
             string stdout = p.StandardOutput.ReadToEnd();
-            _ = p.StandardError.ReadToEnd();
+            string stderr = stderrTask.GetAwaiter().GetResult();
             Assert.True(p.WaitForExit(180_000), "capture_ladder CLI timed out.");
+            Assert.False(string.IsNullOrWhiteSpace(stdout), $"capture_ladder CLI produced no output (exit={p.ExitCode}): {stderr}");
 
             using JsonDocument doc = JsonDocument.Parse(stdout);
             JsonElement root = doc.RootElement;

@@ -11,7 +11,10 @@ namespace InovanceAutoshop.Worker;
 // capture_ladder: renders a Ladder POU in a real AutoShop GUI window on a private, invisible
 // Win32 desktop (CreateDesktop + CreateProcess lpDesktop), captures the window with
 // PrintWindow(PW_RENDERFULLCONTENT) and writes a PNG. The project is copied to a temp folder
-// first, so the source project is never opened, locked or modified by the GUI.
+// first, so the source project is never opened, locked or modified by the GUI. Explicit outputPng
+// targets are validated BEFORE any GUI work starts (CheckCaptureOutputPath): .png only, outside
+// the source project directory (links/junctions resolved), existing files require overwrite=true
+// and are backed up before an atomic replace.
 // Flow inside the hidden desktop:
 //   CreateProcess(AutoShop.exe "<copy>.hcp") -> wait main frame -> resize -> find project tree
 //   -> expand tree -> type-ahead select target POU (WM_CHAR) -> double-click its visible row
@@ -182,6 +185,8 @@ public sealed unsafe partial class AutoshopEngine
         public Dictionary<string, object?>? ScrollInfo { get; set; }
         public string? Warning { get; set; }
         public string? Error { get; set; }
+        public bool Overwritten { get; set; }
+        public string? BackupPath { get; set; }
     }
 
     // ------------------------------------------------------------------ helpers
@@ -638,7 +643,7 @@ public sealed unsafe partial class AutoshopEngine
     // ------------------------------------------------------------------ core session
 
     private List<GuiCaptureShot> RunGuiCapture(string sourceProjectDir, string hcpFileName, List<GuiCaptureTask> tasks,
-        int winW, int winH, int timeoutSeconds, string projectStem, out string? fatalError)
+        int winW, int winH, int timeoutSeconds, bool overwrite, string projectStem, out string? fatalError)
     {
         fatalError = null;
         var shots = new List<GuiCaptureShot>();
@@ -763,9 +768,25 @@ public sealed unsafe partial class AutoshopEngine
                     shot.ScrollInfo = so.Info;
                     if (so.Warning != null) shot.Warning = CombineWarnings(shot.Warning, so.Warning);
                     string outPng = t.OutPng;
-                    if (t.UseDefaultOutPng || string.IsNullOrWhiteSpace(outPng))
+                    bool explicitTarget = !t.UseDefaultOutPng && !string.IsNullOrWhiteSpace(outPng);
+                    if (!explicitTarget)
+                    {
                         outPng = DefaultCapturePngPath(projectStem, t.PouName, CaptureTag(t.Crop, t.Scroll));
-                    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPng))!);
+                        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPng))!);
+                    }
+                    else
+                    {
+                        // Re-check right before the capture: the target may have appeared or been
+                        // replaced while the hidden AutoShop was starting.
+                        var outCheck = CheckCaptureOutputPath(outPng, sourceProjectDir, overwrite);
+                        if (!outCheck.Ok)
+                        {
+                            shot.Warning = AppendDialogs(shot.Warning, dialogLog, dialogsBefore);
+                            shot.Error = outCheck.Error ?? "INVALID_ARGUMENT: outputPng rejected by the output policy.";
+                            continue;
+                        }
+                        outPng = outCheck.FullPath;
+                    }
                     byte[]? png = CaptureWindowPng(main, t.Crop, out int w, out int h, out string? capErr, out string? cropWarn);
                     if (cropWarn != null) shot.Warning = CombineWarnings(shot.Warning, cropWarn);
                     if (png == null || png.Length == 0)
@@ -774,9 +795,20 @@ public sealed unsafe partial class AutoshopEngine
                         shot.Error = capErr ?? "E_CAPTURE_FAILED: PrintWindow returned no pixels.";
                         continue;
                     }
-                    File.WriteAllBytes(outPng, png);
+                    // Temp file + atomic replace; an existing explicit target was already backed up
+                    // under the transaction artifact-backups folder (WriteBytes does both).
+                    ArtifactWriteResult writeRes = ArtifactOutputs.WriteBytes(new TransactionStore(), outPng, png,
+                        overwrite: overwrite || !explicitTarget);
+                    if (!writeRes.Ok)
+                    {
+                        shot.Warning = AppendDialogs(shot.Warning, dialogLog, dialogsBefore);
+                        shot.Error = writeRes.Error ?? "ARTIFACT_WRITE_FAILED: could not write the PNG.";
+                        continue;
+                    }
                     shot.Ok = true;
                     shot.PngPath = Path.GetFullPath(outPng);
+                    shot.Overwritten = writeRes.Record.Overwritten;
+                    shot.BackupPath = writeRes.Record.BackupPath;
                     shot.Width = w;
                     shot.Height = h;
                     shot.Bytes = png.Length;
@@ -850,7 +882,9 @@ public sealed unsafe partial class AutoshopEngine
             scrollInfo = s.ScrollInfo,
             warning = s.Warning,
             errorCode = err == null ? null : err.Split(':')[0],
-            error = err
+            error = err,
+            overwritten = s.Overwritten,
+            backupPath = s.BackupPath
         };
     }
 
@@ -862,6 +896,7 @@ public sealed unsafe partial class AutoshopEngine
         string defaultScroll = NormalizeCaptureScroll(GetStr(args, "scroll"));
         string crop = NormalizeCaptureCrop(GetStr(args, "crop"));
         string? outPngArg = GetStr(args, "outputPng");
+        bool overwrite = GetBool(args, "overwrite", defaultValue: false);
         int winW = Math.Clamp(GetIntArg(args, "windowWidth", 1600), 640, 3840);
         int winH = Math.Clamp(GetIntArg(args, "windowHeight", 1000), 480, 2160);
         int timeout = Math.Clamp(GetIntArg(args, "timeoutSeconds", 30), 5, 120);
@@ -888,7 +923,7 @@ public sealed unsafe partial class AutoshopEngine
                     PouName = string.IsNullOrWhiteSpace(pn) ? defaultPou : pn!.Trim(),
                     Scroll = string.IsNullOrWhiteSpace(sc) ? defaultScroll : NormalizeCaptureScroll(sc),
                     Crop = crop,
-                    OutPng = string.IsNullOrWhiteSpace(op) ? "" : Path.GetFullPath(op!),
+                    OutPng = string.IsNullOrWhiteSpace(op) ? "" : op!.Trim(),
                     UseDefaultOutPng = string.IsNullOrWhiteSpace(op)
                 });
             }
@@ -917,7 +952,7 @@ public sealed unsafe partial class AutoshopEngine
                 PouName = defaultPou,
                 Scroll = defaultScroll,
                 Crop = crop,
-                OutPng = string.IsNullOrWhiteSpace(outPngArg) ? "" : Path.GetFullPath(outPngArg!),
+                OutPng = string.IsNullOrWhiteSpace(outPngArg) ? "" : outPngArg!.Trim(),
                 UseDefaultOutPng = string.IsNullOrWhiteSpace(outPngArg)
             });
         }
@@ -940,11 +975,38 @@ public sealed unsafe partial class AutoshopEngine
         // A single 'shots' entry still accepts the top-level outputPng as its target.
         if (tasks.Count == 1 && tasks[0].UseDefaultOutPng && !string.IsNullOrWhiteSpace(outPngArg))
         {
-            tasks[0].OutPng = Path.GetFullPath(outPngArg!);
+            tasks[0].OutPng = outPngArg!.Trim();
             tasks[0].UseDefaultOutPng = false;
         }
 
         ProjectWorkspaceContext ws = HcppContainer.ResolveReadOnly(projectPath);
+
+        // Validate every explicit output target BEFORE any GUI work (fail-closed: no temp project
+        // copy, no AutoShop launch) and require distinct targets so shots cannot overwrite each other.
+        var explicitTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (GuiCaptureTask t in tasks)
+        {
+            if (t.UseDefaultOutPng || string.IsNullOrWhiteSpace(t.OutPng)) continue;
+            var targetCheck = CheckCaptureOutputPath(t.OutPng, ws.ProjectDir, overwrite);
+            if (!targetCheck.Ok)
+            {
+                return new
+                {
+                    ok = false, action = CaptureLadderAction, errorCode = targetCheck.Code,
+                    error = targetCheck.Error, projectPath, hcpPath = ws.HcpPath
+                };
+            }
+            if (!explicitTargets.Add(targetCheck.FullPath))
+            {
+                return new
+                {
+                    ok = false, action = CaptureLadderAction, errorCode = ProjectToolCodes.InvalidArgument,
+                    error = $"INVALID_ARGUMENT: duplicate outputPng target '{targetCheck.FullPath}'; every shot needs its own file.",
+                    projectPath, hcpPath = ws.HcpPath
+                };
+            }
+            t.OutPng = targetCheck.FullPath;
+        }
         XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
         var peuNames = new List<string>();
         foreach (var rec in HcpProjectXml.GetFileRecords(doc))
@@ -968,7 +1030,7 @@ public sealed unsafe partial class AutoshopEngine
         foreach (GuiCaptureTask t in tasks)
             t.PouName = peuNames.First(n => string.Equals(n, t.PouName, StringComparison.OrdinalIgnoreCase));
 
-        var shots = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), tasks, winW, winH, timeout, ws.ProjectName, out string? fatalError);
+        var shots = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), tasks, winW, winH, timeout, overwrite, ws.ProjectName, out string? fatalError);
         sw.Stop();
         var shotDtos = new List<object>();
         foreach (GuiCaptureShot s in shots) shotDtos.Add(BuildShotDto(s, fatalError));
@@ -997,6 +1059,8 @@ public sealed unsafe partial class AutoshopEngine
             elapsedMs = sw.ElapsedMilliseconds,
             succeeded,
             failed = shots.Count - succeeded,
+            overwritten = first.Overwritten,
+            backupPath = first.BackupPath,
             shots = shotDtos,
             result = tasks.Count == 1 ? shotDtos[0] : null
         };

@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace InovanceAutoshop.McpServer;
@@ -490,7 +490,7 @@ public static class McpToolCatalog
             new(
                 "autoshop_capture_ladder",
                 "capture_ladder",
-                "Render one or more Ladder POUs in a real AutoShop GUI window on a private invisible desktop (no window appears on the user's desktop) and save PNG screenshots. The project is copied to a temp folder first, so the source project is never opened, locked or modified. Used to visually verify layout after in-place conversions (e.g. EXECUTE/STB overlap) without asking the user to open AutoShop. One AutoShop launch serves all requested shots (up to 20). Scroll positions are clamped to the view's real scrollbar range and reported back in scrollInfo; PrintWindow failures are reported as E_CAPTURE_FAILED instead of returning blank images. Returns shots[] plus top-level fields for the first shot (pngPath/width/height/openedPou/scrollInfo).",
+                "Render one or more Ladder POUs in a real AutoShop GUI window on a private invisible desktop (no window appears on the user's desktop) and save PNG screenshots. The project is copied to a temp folder first, so the source project is never opened, locked or modified. Used to visually verify layout after in-place conversions (e.g. EXECUTE/STB overlap) without asking the user to open AutoShop. One AutoShop launch serves all requested shots (up to 20). Explicit outputPng / shots[].outputPng targets are validated before any GUI work starts: must end with .png, must be outside the source project directory (links resolved), UNC/device paths rejected (INVALID_ARGUMENT / UNSUPPORTED_PATH / OUTPUT_INSIDE_SOURCE), and an existing file requires overwrite=true (OUTPUT_EXISTS otherwise); overwriting backs the old file up under the artifact-backups folder and replaces it atomically (overwritten/backupPath returned per shot). Scroll positions are clamped to the view's real scrollbar range and reported back in scrollInfo; PrintWindow failures are reported as E_CAPTURE_FAILED instead of returning blank images. Returns shots[] plus top-level fields for the first shot (pngPath/width/height/openedPou/scrollInfo/overwritten/backupPath).",
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Absolute path to the .hcpp, .hcp project or project directory."),
@@ -506,7 +506,7 @@ public static class McpToolCatalog
                             {
                                 ["pouName"] = Prop("string", "POU to show."),
                                 ["scroll"] = Prop("string", "Scroll position for this shot (defaults to the top-level 'scroll')."),
-                                ["outputPng"] = Prop("string", "PNG output path for this shot (default: temp captures folder).")
+                                ["outputPng"] = Prop("string", "PNG output path for this shot (default: temp captures folder). Must end with .png, be outside the source project directory, and not duplicate another shot's target; an existing file requires overwrite=true.")
                             }
                         }
                     },
@@ -516,7 +516,8 @@ public static class McpToolCatalog
                         ["description"] = "Optional batch list of POU names, each captured with the top-level scroll/crop in one AutoShop launch.",
                         ["items"] = new JsonObject { ["type"] = "string" }
                     },
-                    ["outputPng"] = Prop("string", "Optional PNG output path (single-shot only; default: %TEMP%/InovanceAutoshopMcp/captures/<project>_<pou>[_<crop/scroll>]_<timestamp>.png)."),
+                    ["outputPng"] = Prop("string", "Optional PNG output path (single-shot only; default: %TEMP%/InovanceAutoshopMcp/captures/<project>_<pou>[_<crop/scroll>]_<timestamp>.png). Must end with .png and be outside the source project directory; an existing file requires overwrite=true."),
+                    ["overwrite"] = Prop("boolean", "Default false: an existing explicit outputPng target returns OUTPUT_EXISTS. true backs the old file up under the artifact-backups folder first, then replaces it atomically (reported as overwritten/backupPath)."),
                     ["scroll"] = Prop("string", "'top' (default), 'bottom' (clamped to the last scrollable position), 'none', 'page:<n>' (n page-downs from top, clamped), or 'ratio:<0..1>' (fraction of the scrollbar range, e.g. 'ratio:0.5' = middle). The settled position is returned in scrollInfo."),
                     ["crop"] = Prop("string", "'window' (default: whole AutoShop window) or 'ladder' (ladder view area only, excluding toolbars/tree/title bar)."),
                     ["windowWidth"] = Prop("integer", "Window width for the hidden capture window (default 1600, clamp 640..3840)."),
