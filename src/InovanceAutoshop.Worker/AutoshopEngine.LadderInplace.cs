@@ -443,6 +443,25 @@ public sealed unsafe partial class AutoshopEngine
 
     // ---------------------------------------------------------------- conversion plan / apply
 
+    // 1D -> 2D only covers instructions that AutoShop's own IL->LD converter can actually emit as a
+    // 2D block. Labels and contact/coil mnemonics have no 2D block form and stay 1D elements; they
+    // are skipped instead of aborting the whole POU. (2D -> 1D keeps the native 1D template path
+    // for every existing 2D block, so this filter is only used for the 1D -> 2D plan.)
+    private static readonly HashSet<string> Ladder1dTo2dUnsupportedMnemonics = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "LBL", "SET", "RST", "CALL", "CJ"
+    };
+
+    private static bool Is1dTo2dConvertibleInstructionBlock(IntPtr elem)
+    {
+        if (!IsInlineConvertibleInstructionBlock(elem)) return false;
+        string text = ReadLadderElementText(elem).Trim();
+        int n = 0;
+        while (n < text.Length && (char.IsLetterOrDigit(text[n]) || text[n] == '_')) n++;
+        if (n == 0) return false;
+        return !Ladder1dTo2dUnsupportedMnemonics.Contains(text.Substring(0, n));
+    }
+
     private LadderConvertPlan BuildConvertPlan(List<LadderElementRef> elems, LadderNativeEnv env, string direction = "2d_to_1d")
     {
         var plan = new LadderConvertPlan { Direction = direction };
@@ -463,7 +482,7 @@ public sealed unsafe partial class AutoshopEngine
                         TargetWidth = origW, TargetHeight = 0
                     });
                 }
-                else if (IsInlineConvertibleInstructionBlock(e.Ptr))
+                else if (Is1dTo2dConvertibleInstructionBlock(e.Ptr))
                 {
                     plan.Items.Add(new LadderConvertItem
                     {
@@ -506,15 +525,65 @@ public sealed unsafe partial class AutoshopEngine
         return plan;
     }
 
+    private static string NormLadderBlockText(string s) =>
+        new string((s ?? "").Where(c => !char.IsWhiteSpace(c)).ToArray()).ToUpperInvariant();
+
     // Applies the native template conversion. Target template type is validated BEFORE any
     // element memory is modified, so a mismatching build leaves the LD object untouched.
     private void ApplyConvertPlan(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut,
-        NativeProjectSession session, bool isH530)
+        NativeProjectSession session, bool isH530, Dictionary<string, int>? heights2d = null)
     {
         if (plan.Direction == "1d_to_2d")
-            ApplyConvertPlan1dTo2d(pLd, env, plan, convertedOut, session, isH530);
+            ApplyConvertPlan1dTo2d(pLd, env, plan, convertedOut, session, isH530, heights2d);
         else
             ApplyConvertPlan2dTo1d(pLd, env, plan, convertedOut);
+    }
+
+    // AutoShop only computes a 2D block's real layout height (4 for MOV-like instructions, 6 for
+    // MOD / compare contacts) in its own loader. Fresh blocks created by CreateLDElement carry the
+    // 1D template height 2, and saving such a file writes record height 2; the NEXT open/save by
+    // AutoShop then corrupts the row/hash layout and the file can no longer be reopened.
+    //
+    // So probe with a two-pass conversion: convert a scratch copy of the original LD, save it to a
+    // temp file, load that temp file once (AutoShop's loader then fills in the real height for
+    // every 2D block) and record height per (kind, normalized instruction text). The real
+    // conversion pass then writes those heights onto the fresh blocks before the only save that
+    // touches the project file.
+    private Dictionary<string, int> Probe2dBlockHeights(string ldPath, LadderNativeEnv env,
+        NativeProjectSession session, bool isH530, string direction)
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "InovanceAutoshopMcp");
+        Directory.CreateDirectory(tmpDir);
+        string tmpPath = Path.Combine(tmpDir, "probe2d_" + Guid.NewGuid().ToString("N") + ".LD");
+        try
+        {
+            IntPtr pSrc = CreateLDData();
+            if (!BaseDataOpen(pSrc, ldPath))
+                throw new LadderInplaceException("E_OPEN_FAILED", $"二维高度探测打开失败：{ldPath}");
+            var probePlan = BuildConvertPlan(EnumerateLadderElements(pSrc, env, out _), env, direction);
+            var scratch = new List<object>();
+            ApplyConvertPlan(pSrc, env, probePlan, scratch, session, isH530, heights2d: null);
+            if (!BaseDataSave(pSrc, tmpPath) || !File.Exists(tmpPath))
+                throw new LadderInplaceException("E_SAVE_FAILED", "无法生成二维高度探测临时文件。");
+
+            IntPtr pProbe = CreateLDData();
+            if (!BaseDataOpen(pProbe, tmpPath))
+                throw new LadderInplaceException("E_REOPEN_FAILED", "无法回读二维高度探测临时文件。");
+            var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var e in EnumerateLadderElements(pProbe, env, out _))
+            {
+                if (e.VtRva != LadderBlock2dVtableRva) continue;
+                int h = Marshal.ReadInt16(e.Ptr, LadderGeometryOffset + 2);
+                if (h < 4) continue;
+                string key = e.Type.ToString(CultureInfo.InvariantCulture) + "|" + NormLadderBlockText(ReadLadderElementText(e.Ptr));
+                if (!map.TryGetValue(key, out int prev) || h > prev) map[key] = h;
+            }
+            return map;
+        }
+        finally
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+        }
     }
 
     // Native 2D -> 1D, the mirror of the 1D -> 2D transplant: create a fresh 1D element with
@@ -572,10 +641,15 @@ public sealed unsafe partial class AutoshopEngine
     // element in the element handle. The scratch objects stay alive for the lifetime of the worker
     // process because the block's helper-side pointers are referenced until BaseDataSave serializes
     // the block; reopening the saved file rebuilds them natively.
+    // The fresh block must carry the real 2D layout height that AutoShop's own loader computes
+    // (4 for MOV-like instructions, 6 for MOD / compare contacts), supplied via heights2d by
+    // Probe2dBlockHeights. Leaving the factory template height 2 makes the saved LD record height
+    // inconsistent with the 2D block layout, so AutoShop's next save corrupts the row/hash layout
+    // and the file can no longer be reopened. The original cell width is kept from the 1D element.
     private void ApplyConvertPlan1dTo2d(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut,
-        NativeProjectSession session, bool isH530)
+        NativeProjectSession session, bool isH530, Dictionary<string, int>? heights2d)
     {
-        static string NormText(string s) => new string((s ?? "").Where(c => !char.IsWhiteSpace(c)).ToArray()).ToUpperInvariant();
+        static string NormText(string s) => NormLadderBlockText(s);
         var fnConvIlToLd = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr, int, int, int>)GetVSlot(session.Converter, 16);
         var fnCreateLdElement = (delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10);
         IntPtr freshTemplate = fnCreateLdElement(pLd, LadderInstElementType, 1);
@@ -654,6 +728,15 @@ public sealed unsafe partial class AutoshopEngine
             Marshal.WriteInt32(fresh, 0x08, BitConverter.ToInt32(oldBytes, 0x08));
             Marshal.WriteInt32(fresh, 0x28, BitConverter.ToInt32(oldBytes, 0x28));
             Marshal.WriteInt16(fresh, LadderGeometryOffset, (short)item.TargetWidth);
+            int real2dHeight = 0;
+            if (heights2d != null)
+            {
+                string hk = kind.ToString(CultureInfo.InvariantCulture) + "|" + NormText(item.Text);
+                if (!heights2d.TryGetValue(hk, out real2dHeight) || real2dHeight < 4)
+                    throw new LadderInplaceException("E_2D_HELPER_FAILED",
+                        $"无法确定指令 '{item.Text}' 的原生二维块高度（kind={kind}），已中止。");
+                Marshal.WriteInt16(fresh, LadderGeometryOffset + 2, (short)real2dHeight);
+            }
             if (item.Handle == IntPtr.Zero)
                 throw new LadderInplaceException("E_ELEMENT_HANDLE_MISSING", $"元素 c{item.Conn}e{item.Elem} 缺少 handle，无法替换。");
             Marshal.WriteIntPtr(item.Handle, 4, fresh);
@@ -1189,7 +1272,10 @@ public sealed unsafe partial class AutoshopEngine
         var convertedDetails = new List<object>();
         try
         {
-            ApplyConvertPlan(pMut, env, mutPlan, convertedDetails, session, isH530);
+            Dictionary<string, int>? heights2d = direction == "1d_to_2d"
+                ? Probe2dBlockHeights(fullPath, env, session, isH530, direction)
+                : null;
+            ApplyConvertPlan(pMut, env, mutPlan, convertedDetails, session, isH530, heights2d);
         }
         catch (LadderInplaceException ex)
         {
@@ -1291,15 +1377,15 @@ public sealed unsafe partial class AutoshopEngine
             // operand-cell rule capped at the block's own footprint), not the 2D block size they replaced.
             // Connector indices can be renumbered on save, so match by instruction text instead of conn/elem.
             var geomBad = new List<string>();
-            foreach (var grp in plan.Items.GroupBy(i => i.Text ?? ""))
+            foreach (var grp in plan.Items.GroupBy(i => (Text: i.Text ?? "", i.TargetWidth, i.TargetHeight)))
             {
                 int need = grp.Count();
-                int tw = grp.First().TargetWidth;
-                int th = grp.First().TargetHeight;
+                int tw = grp.Key.TargetWidth;
+                int th = grp.Key.TargetHeight;
                 int got = afterSnap.ElementGeom.Count(x =>
-                    x.Text == grp.Key && (x.Vt == instVt || x.Vt == cmpVt) && x.W == tw && x.H == th);
+                    x.Text == grp.Key.Text && (x.Vt == instVt || x.Vt == cmpVt) && x.W == tw && x.H == th);
                 if (got < need)
-                    geomBad.Add($"'{ShortPreview(grp.Key, 24)}' {got}/{need} (want {tw}x{th})");
+                    geomBad.Add($"'{ShortPreview(grp.Key.Text, 24)}' {got}/{need} (want {tw}x{th})");
             }
             foreach (var x in afterSnap.ElementGeom.Where(x => (x.Vt == instVt || x.Vt == cmpVt) && x.H != Ladder1dHeight))
                 geomBad.Add($"{x.Vt} {x.W}x{x.H} '{ShortPreview(x.Text, 24)}'");
