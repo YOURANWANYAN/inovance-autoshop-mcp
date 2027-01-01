@@ -76,6 +76,37 @@ public class ProjectTransactionUnitTests
     }
 
     [Fact]
+    public void LegacyCompatPolicy_ParseConfirmArgument_MalformedValueRejectsInsteadOfOmitted()
+    {
+        static bool? Parse(string json)
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            return LegacyCompatPolicy.ParseConfirmArgument(doc.RootElement);
+        }
+
+        Assert.Null(Parse("{}"));
+        Assert.Null(Parse("{\"confirm\":null}"));
+        Assert.True(Parse("{\"confirm\":true}"));
+        Assert.False(Parse("{\"confirm\":false}"));
+        Assert.True(Parse("{\"confirm\":\"true\"}"));
+        Assert.True(Parse("{\"confirm\":\" TRUE \"}"));
+        Assert.False(Parse("{\"confirm\":\"false\"}"));
+        Assert.False(Parse("{\"confirm\":\"maybe\"}"));
+        Assert.False(Parse("{\"confirm\":\"\"}"));
+        Assert.False(Parse("{\"confirm\":1}"));
+        Assert.False(Parse("{\"confirm\":0}"));
+        Assert.False(Parse("{\"confirm\":{}}"));
+        Assert.False(Parse("{\"confirm\":[]}"));
+
+        // A malformed explicit confirm must not be treated as omitted under the compat switch.
+        Assert.False(LegacyCompatPolicy.ResolveConfirm("delete_pou", Parse("{\"confirm\":\"maybe\"}"), compatEnabled: true));
+        Assert.False(LegacyCompatPolicy.ResolveConfirm("delete_pou", Parse("{\"confirm\":1}"), compatEnabled: true));
+        Assert.True(LegacyCompatPolicy.ResolveConfirm("delete_pou", Parse("{}"), compatEnabled: true));
+        Assert.True(LegacyCompatPolicy.ResolveConfirm("delete_pou", Parse("{\"confirm\":null}"), compatEnabled: true));
+        Assert.False(LegacyCompatPolicy.ResolveConfirm("delete_pou", Parse("{}"), compatEnabled: false));
+    }
+
+    [Fact]
     public void ScopeRules_ResolveHcpDirectoryAndHcppScopes()
     {
         string root = TempRoot("scope");

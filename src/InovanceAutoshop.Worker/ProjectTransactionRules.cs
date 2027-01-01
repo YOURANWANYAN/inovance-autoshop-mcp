@@ -88,6 +88,23 @@ public static class LegacyCompatPolicy
         !string.IsNullOrEmpty(tool) &&
         ConfirmExemptTools.Contains(tool, StringComparer.OrdinalIgnoreCase);
 
+    // Reads the `confirm` argument without conflating "omitted"/JSON null with a malformed value.
+    // Missing or JSON null -> null (omitted); valid bool or "true"/"false" string -> the value;
+    // any other type or string is an explicit reject (false), never a silent pass-through.
+    public static bool? ParseConfirmArgument(JsonElement args)
+    {
+        if (args.ValueKind != JsonValueKind.Object) return false;
+        if (!args.TryGetProperty("confirm", out JsonElement arg)) return null;
+        if (arg.ValueKind == JsonValueKind.Null) return null;
+        return arg.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.String when bool.TryParse((arg.GetString() ?? "").Trim(), out bool parsed) => parsed,
+            _ => false
+        };
+    }
+
     // explicitConfirm is null when the caller omitted `confirm`; otherwise it is the parsed value.
     public static bool ResolveConfirm(string? tool, bool? explicitConfirm, bool compatEnabled)
     {
