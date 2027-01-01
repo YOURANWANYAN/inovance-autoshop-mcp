@@ -942,30 +942,9 @@ internal sealed class LiveP0AFactAttribute : FactAttribute
 
 public class ProjectVerifyLiveTests
 {
-    private static string RepoRoot
-    {
-        get
-        {
-            string dir = AppContext.BaseDirectory;
-            while (!string.IsNullOrEmpty(dir))
-            {
-                if (File.Exists(Path.Combine(dir, "InovanceAutoshopMcp.sln"))) return dir;
-                dir = Path.GetDirectoryName(dir) ?? "";
-            }
-            throw new DirectoryNotFoundException("Could not locate InovanceAutoshopMcp.sln ancestor.");
-        }
-    }
+    private static string RepoRoot => McpTestHost.RepoRoot;
 
-    private static string McpExePath
-    {
-        get
-        {
-            string rel = Path.Combine(RepoRoot, "src", "InovanceAutoshop.McpServer", "bin", "Release", "net8.0", "inovance-autoshop-mcp.exe");
-            if (File.Exists(rel)) return rel;
-            string dbg = Path.Combine(RepoRoot, "src", "InovanceAutoshop.McpServer", "bin", "Debug", "net8.0", "inovance-autoshop-mcp.exe");
-            return File.Exists(dbg) ? dbg : rel;
-        }
-    }
+    private static string McpExePath => McpTestHost.ResolveMcpExePath();
 
     private static (int ExitCode, string Stdout, string Stderr) RunCli(string toolName, object argsObj)
     {
