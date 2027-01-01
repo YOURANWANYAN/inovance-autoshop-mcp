@@ -56,7 +56,6 @@ public sealed unsafe partial class AutoshopEngine
     private delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr> _fnCreateFbInst;
     private delegate* unmanaged[Cdecl]<IntPtr> _fnGetFbInstTbl;
     private delegate* unmanaged[Cdecl]<IntPtr, int> _fnGetDataTypeByName;
-    private delegate* unmanaged[Cdecl]<IntPtr, void> _fnOnAddUdType;
     private delegate* unmanaged[Cdecl]<void> _fnClearVarTblOrder;
     private delegate* unmanaged[Cdecl]<IntPtr, void> _fnAddVarTblName;
     private delegate* unmanaged[Cdecl]<IntPtr, int> _fnUpdateVar2Alias;
@@ -211,7 +210,6 @@ public sealed unsafe partial class AutoshopEngine
         _fnCreateFbInst = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr>)GetProcAddress(_hIm, "?CreateFBInstance@IH530SysResMgr@@SAPAVCH530Var@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@0@Z");
         _fnGetFbInstTbl = (delegate* unmanaged[Cdecl]<IntPtr>)GetProcAddress(_hIm, "?GetFBInstTbl@IH530SysResMgr@@SAPAVCH530VarTable@@XZ");
         _fnGetDataTypeByName = (delegate* unmanaged[Cdecl]<IntPtr, int>)GetProcAddress(_hIm, "?GetDataTypeByName@IH530SysResMgr@@SA?AW4EnumGCMDataType@@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@Z");
-        _fnOnAddUdType = (delegate* unmanaged[Cdecl]<IntPtr, void>)GetProcAddress(_hIm, "?OnAddUDType@IH530SysResMgr@@SAXV?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@Z");
         _fnClearVarTblOrder = (delegate* unmanaged[Cdecl]<void>)GetProcAddress(_hIm, "?ClearVarTblOrder@IH530SysResMgr@@SAXXZ");
         _fnAddVarTblName = (delegate* unmanaged[Cdecl]<IntPtr, void>)GetProcAddress(_hIm, "?AddVarTblName@IH530SysResMgr@@SAXV?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@Z");
         _fnUpdateVar2Alias = (delegate* unmanaged[Cdecl]<IntPtr, int>)GetProcAddress(_hIm, "?UpdateVar2Alias@IH530SysResMgr@@SAHPAVCH530Var@@@Z");
@@ -893,9 +891,9 @@ public sealed unsafe partial class AutoshopEngine
                 AddUdMember(pStru, idx++, mName, mType, fbVarKind: -1, initVal, comment);
             }
 
-            if (_fnOnAddUdType != null)
-                _fnOnAddUdType(MakeByValCStringW(structName));
-
+            // 不调用 IH530SysResMgr::OnAddUDType：在已有 UD 类型（结构体）的工程上该 native 调用
+            // 以 0xC0000005 崩溃（真实 H6U 工程 0/1/2 成员、中文/ASCII 名必现）；结构体已由
+            // BaseDataSave 落盘并在 .hcp 注册，后续进程按 .stru 读取与编译均正常。
             string struFile = structName + ".stru";
             string struPath = Path.Combine(ws.ProjectDir, struFile);
             if (!BaseDataSave(pStru, struPath))
