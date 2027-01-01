@@ -29,8 +29,10 @@ namespace InovanceAutoshop.Worker;
 //  - Any failed call saves a full-window failure screenshot under %TEMP%\...\captures\fail_*.png.
 //
 // Speed hardening:
-//  - Fixed Thread.Sleep waits are replaced by condition polling (main frame, tree + root item,
-//    window size, type-ahead caret text, ladder view ready, scroll settle, MDI title).
+//  - Main-flow waits are condition polls (main frame, tree + root item, window size, type-ahead
+//    caret text, ladder view ready, scroll settle, MDI title). Short fixed sleeps remain only for
+//    legacy fallback paths (type-ahead, scroll without a scrollbar) and event gaps (double-click
+//    gap, PrintWindow retry, tree-focus click, temp cleanup retry).
 //  - Type-ahead sends all WM_CHARs at once and verifies the caret item caption through
 //    TVM_GETITEMW + ReadProcessMemory (TreeItemTextReader) instead of sleeping per character.
 //  - The whole-tree fallback only clicks rows whose caption matches the target and is bounded by
