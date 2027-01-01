@@ -997,7 +997,9 @@ public sealed unsafe partial class AutoshopEngine
         private ProjectWriteGuard(string dir)
         {
             _dir = dir;
-            _backupDir = Path.Combine(Path.GetTempPath(), "InovanceProjectGuard_" + Guid.NewGuid().ToString("N"));
+            string? guardTmp = Environment.GetEnvironmentVariable(IsolatedConversionRunner.GuardTempEnvVar);
+            string tempBase = !string.IsNullOrWhiteSpace(guardTmp) ? guardTmp! : Path.GetTempPath();
+            _backupDir = Path.Combine(tempBase, "InovanceProjectGuard_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_backupDir);
         }
 
@@ -1060,6 +1062,19 @@ public sealed unsafe partial class AutoshopEngine
     }
 
     // ---------------------------------------------------------------- handler
+
+    // Child-process entry point for the isolated one-shot conversion worker. The hidden action is
+    // only reachable through the worker IPC and executes the raw conversion handler (never the
+    // transaction wrapper, which stays in the long-lived parent worker).
+    private object HandleConvertLadderInplaceChild(JsonElement args)
+    {
+        string fault = Environment.GetEnvironmentVariable("INOVANCE_MCP_FAULT") ?? "";
+        if (string.Equals(fault, "hang_convert_child", StringComparison.Ordinal))
+            Thread.Sleep(Timeout.Infinite);
+        if (string.Equals(fault, "exit_convert_child", StringComparison.Ordinal))
+            Environment.Exit(3);
+        return HandleConvertLadderInplace(args);
+    }
 
     private object HandleConvertLadderInplace(JsonElement args)
     {

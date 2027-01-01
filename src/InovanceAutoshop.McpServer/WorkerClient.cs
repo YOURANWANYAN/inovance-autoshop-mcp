@@ -14,6 +14,9 @@ public sealed class WorkerClient : IDisposable
 {
     public const int DefaultCallTimeoutMs = 180_000;
     public const string CallTimeoutEnvVar = "AUTOSHOP_WORKER_TIMEOUT_MS";
+    public const int DefaultConvertCallTimeoutMs = 360_000;
+    public const string ConvertTimeoutEnvVar = "AUTOSHOP_CONVERT_TIMEOUT_MS";
+    private const int ConvertCallMarginMs = 60_000;
 
     private readonly SemaphoreSlim _lock = new(1, 1);
     private Process? _proc;
@@ -136,10 +139,22 @@ public sealed class WorkerClient : IDisposable
     }
 
     public static int ResolveCallTimeoutMs(int? explicitTimeoutMs = null, string? envValue = null)
+        => ResolveCallTimeoutMsForAction(null, explicitTimeoutMs, envValue);
+
+    public static int ResolveCallTimeoutMsForAction(string? action, int? explicitTimeoutMs = null, string? envValue = null)
     {
         if (explicitTimeoutMs is > 0) return explicitTimeoutMs.Value;
         string? env = envValue ?? Environment.GetEnvironmentVariable(CallTimeoutEnvVar);
         if (int.TryParse(env?.Trim(), out int ms) && ms > 0) return ms;
+        if (string.Equals(action, "convert_ladder_inplace", StringComparison.OrdinalIgnoreCase))
+        {
+            // The isolated conversion child has its own hard timeout (default 300 s); give the parent
+            // worker call an extra margin so the child timeout fires first with E_CONVERSION_TIMEOUT.
+            string? convertEnv = Environment.GetEnvironmentVariable(ConvertTimeoutEnvVar);
+            if (int.TryParse(convertEnv?.Trim(), out int convertMs) && convertMs > 0)
+                return convertMs > int.MaxValue - ConvertCallMarginMs ? int.MaxValue : convertMs + ConvertCallMarginMs;
+            return DefaultConvertCallTimeoutMs;
+        }
         return DefaultCallTimeoutMs;
     }
 
@@ -161,7 +176,7 @@ public sealed class WorkerClient : IDisposable
                 throw;
             }
 
-            int callTimeoutMs = ResolveCallTimeoutMs(timeoutMs);
+            int callTimeoutMs = ResolveCallTimeoutMsForAction(action, timeoutMs);
 
             var reqObj = new Dictionary<string, object?>
             {

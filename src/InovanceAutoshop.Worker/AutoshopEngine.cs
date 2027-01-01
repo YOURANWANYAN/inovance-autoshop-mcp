@@ -283,6 +283,7 @@ public sealed unsafe partial class AutoshopEngine
                 "delete_variables" => HandleTransactionalAction("delete_variables", args),
                 "write_ladder_il" => HandleTransactionalAction("write_ladder_il", args),
                 "convert_ladder_inplace" => HandleTransactionalAction("convert_ladder_inplace", args),
+                IsolatedConversionRunner.RawActionName => HandleConvertLadderInplaceChild(args),
                 "capture_ladder" => HandleCaptureLadder(args),
                 "gui_probe" => HandleGuiProbe(args),
                 "read_pou" => HandleReadPou(args),

@@ -53,7 +53,7 @@ public sealed unsafe partial class AutoshopEngine
             case "upsert_variable_data_values": handler = HandleUpsertVariableDataValues; return true;
             case "delete_variables": handler = HandleDeleteVariables; return true;
             case "write_ladder_il": handler = HandleWriteLadderIl; return true;
-            case "convert_ladder_inplace": handler = HandleConvertLadderInplace; return true;
+            case "convert_ladder_inplace": handler = HandleConvertLadderInplaceIsolated; return true;
             case "upsert_st_pou": handler = HandleUpsertStPou; return true;
             case "delete_pou": handler = HandleDeletePou; return true;
             case "rename_pou": handler = HandleRenamePou; return true;
@@ -63,6 +63,9 @@ public sealed unsafe partial class AutoshopEngine
             default: handler = null!; return false;
         }
     }
+
+    private object HandleConvertLadderInplaceIsolated(JsonElement args)
+        => IsolatedConversionRunner.Run(AutoShopDir, args);
 
     private object HandleTransactionalAction(string action, JsonElement args)
     {

@@ -20,6 +20,21 @@ public class WorkerClientTests
         Assert.Equal(WorkerClient.DefaultCallTimeoutMs, WorkerClient.ResolveCallTimeoutMs(null, "abc"));
         Assert.Equal(1_234, WorkerClient.ResolveCallTimeoutMs(1234, "5000"));
         Assert.Equal("AUTOSHOP_WORKER_TIMEOUT_MS", WorkerClient.CallTimeoutEnvVar);
+
+        string? oldConvertEnv = Environment.GetEnvironmentVariable(WorkerClient.ConvertTimeoutEnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(WorkerClient.ConvertTimeoutEnvVar, null);
+            Assert.Equal(WorkerClient.DefaultCallTimeoutMs, WorkerClient.ResolveCallTimeoutMsForAction(null, null, null));
+            Assert.Equal(WorkerClient.DefaultConvertCallTimeoutMs, WorkerClient.ResolveCallTimeoutMsForAction("convert_ladder_inplace", null, null));
+            Assert.Equal(180_000, WorkerClient.ResolveCallTimeoutMsForAction("convert_ladder_inplace", null, "180000"));
+            Environment.SetEnvironmentVariable(WorkerClient.ConvertTimeoutEnvVar, "45000");
+            Assert.Equal(105_000, WorkerClient.ResolveCallTimeoutMsForAction("convert_ladder_inplace", null, null));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(WorkerClient.ConvertTimeoutEnvVar, oldConvertEnv);
+        }
     }
 
     [SkippableFact]
