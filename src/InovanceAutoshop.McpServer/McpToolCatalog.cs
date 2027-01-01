@@ -482,20 +482,42 @@ public static class McpToolCatalog
                     ["allowUnhealthyBaseline"] = Prop("boolean", "Default false: abort with E_BASELINE_UNHEALTHY when the POU already has empty/missing STB code, invalid STB geometry or element rectangle overlaps. Set true only for deliberate experiments."),
                     ["includeElements"] = Prop("boolean", "Include per-element rows (conn, elem, vtRva, type, x, y, width, height, caption, text) in before/after snapshots. Default false."),
                     ["visualVerify"] = Prop("boolean", "Default false. When true (and dryRun=false), after a successful conversion each converted POU is rendered in a real AutoShop GUI window on a private hidden desktop and captured to a PNG (returned in visualCaptures[].pngPath) so an AI can visually check layout/EXECUTE overlap. Capture failures never fail the conversion."),
-                    ["visualScroll"] = Prop("string", "Scroll position for visualVerify captures: 'top' (default), 'bottom', 'none' or 'page:<n>' (n page-downs from top)."),
+                    ["visualScroll"] = Prop("string", "Scroll position for visualVerify captures: 'top' (default), 'bottom' (clamped to the last scrollable position), 'none', 'page:<n>' (n page-downs from top, clamped) or 'ratio:<0..1>' (fraction of the scrollbar range)."),
                     ["packHcpp"] = Prop("boolean", "Optional override for .hcpp repacking after a successful conversion.")
                 }, ["projectPath"])
             ),
             new(
                 "autoshop_capture_ladder",
                 "capture_ladder",
-                "Render a Ladder POU in a real AutoShop GUI window on a private invisible desktop (no window appears on the user's desktop) and save a PNG screenshot. The project is copied to a temp folder first, so the source project is never opened, locked or modified. Used to visually verify layout after in-place conversions (e.g. EXECUTE/STB overlap) without asking the user to open AutoShop. Handles: wait for project load, resize window, type-ahead select the POU in the project tree, double-click to open, optional scroll, PrintWindow capture, process cleanup. Returns pngPath/width/height (view the PNG with an image reader).",
+                "Render one or more Ladder POUs in a real AutoShop GUI window on a private invisible desktop (no window appears on the user's desktop) and save PNG screenshots. The project is copied to a temp folder first, so the source project is never opened, locked or modified. Used to visually verify layout after in-place conversions (e.g. EXECUTE/STB overlap) without asking the user to open AutoShop. One AutoShop launch serves all requested shots (up to 20). Scroll positions are clamped to the view's real scrollbar range and reported back in scrollInfo; PrintWindow failures are reported as E_CAPTURE_FAILED instead of returning blank images. Returns shots[] plus top-level fields for the first shot (pngPath/width/height/openedPou/scrollInfo).",
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Absolute path to the .hcpp, .hcp project or project directory."),
                     ["pouName"] = Prop("string", "POU to show (e.g. 'MAIN', 'SBR_060_自动D'). Default 'MAIN'."),
-                    ["outputPng"] = Prop("string", "Optional PNG output path (default: %TEMP%/InovanceAutoshopMcp/captures/<project>_<pou>_<timestamp>.png)."),
-                    ["scroll"] = Prop("string", "'top' (default), 'bottom', 'none', or 'page:<n>' (n page-downs from top). Note: 'bottom' can land past the last network on long POUs; prefer small page steps when locating a specific network."),
+                    ["shots"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional batch list captured in a single AutoShop launch: [{pouName, scroll?, outputPng?}]. Overrides pouName/pouNames.",
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["properties"] = new JsonObject
+                            {
+                                ["pouName"] = Prop("string", "POU to show."),
+                                ["scroll"] = Prop("string", "Scroll position for this shot (defaults to the top-level 'scroll')."),
+                                ["outputPng"] = Prop("string", "PNG output path for this shot (default: temp captures folder).")
+                            }
+                        }
+                    },
+                    ["pouNames"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional batch list of POU names, each captured with the top-level scroll/crop in one AutoShop launch.",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    },
+                    ["outputPng"] = Prop("string", "Optional PNG output path (single-shot only; default: %TEMP%/InovanceAutoshopMcp/captures/<project>_<pou>[_<crop/scroll>]_<timestamp>.png)."),
+                    ["scroll"] = Prop("string", "'top' (default), 'bottom' (clamped to the last scrollable position), 'none', 'page:<n>' (n page-downs from top, clamped), or 'ratio:<0..1>' (fraction of the scrollbar range, e.g. 'ratio:0.5' = middle). The settled position is returned in scrollInfo."),
+                    ["crop"] = Prop("string", "'window' (default: whole AutoShop window) or 'ladder' (ladder view area only, excluding toolbars/tree/title bar)."),
                     ["windowWidth"] = Prop("integer", "Window width for the hidden capture window (default 1600, clamp 640..3840)."),
                     ["windowHeight"] = Prop("integer", "Window height for the hidden capture window (default 1000, clamp 480..2160)."),
                     ["timeoutSeconds"] = Prop("integer", "Seconds to wait for AutoShop to open the copied project (default 30, clamp 5..120).")

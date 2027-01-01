@@ -21,7 +21,31 @@ public sealed partial class AutoshopEngine
             if (int.TryParse(s[5..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n >= 0 && n <= 200)
                 return "page:" + n.ToString(CultureInfo.InvariantCulture);
         }
-        throw new ArgumentException($"Invalid scroll value '{raw}'. Use 'top', 'bottom', 'none' or 'page:<n>' (0..200 page-downs from top).");
+        if (s.StartsWith("ratio:", StringComparison.Ordinal))
+        {
+            if (double.TryParse(s[6..], NumberStyles.Float, CultureInfo.InvariantCulture, out double r)
+                && !double.IsNaN(r) && !double.IsInfinity(r) && r >= 0 && r <= 1)
+                return "ratio:" + r.ToString("0.###", CultureInfo.InvariantCulture);
+        }
+        throw new ArgumentException($"Invalid scroll value '{raw}'. Use 'top', 'bottom', 'none', 'page:<n>' (0..200 page-downs from top) or 'ratio:<0..1>' (fraction of the scrollable height).");
+    }
+
+    internal static string NormalizeCaptureCrop(string? raw)
+    {
+        string s = (raw ?? "").Trim().ToLowerInvariant();
+        if (s.Length == 0 || s == "window" || s == "full") return "window";
+        if (s == "ladder" || s == "view") return "ladder";
+        throw new ArgumentException($"Invalid crop value '{raw}'. Use 'window' (whole AutoShop window) or 'ladder' (ladder view area only).");
+    }
+
+    // Clamps a crop rectangle (top-down coordinates) to the image bounds; false if nothing remains.
+    internal static bool ClampCropRect(int w, int h, int x, int y, int cw, int ch,
+        out int outX, out int outY, out int outW, out int outH)
+    {
+        int x0 = Math.Max(0, x), y0 = Math.Max(0, y);
+        int x1 = Math.Min(w, x + cw), y1 = Math.Min(h, y + ch);
+        outX = x0; outY = y0; outW = Math.Max(0, x1 - x0); outH = Math.Max(0, y1 - y0);
+        return outW > 0 && outH > 0;
     }
 
     internal static string SanitizeFileName(string name)
@@ -35,10 +59,12 @@ public sealed partial class AutoshopEngine
         return s;
     }
 
-    internal static string DefaultCapturePngPath(string projectStem, string pouName)
+    internal static string DefaultCapturePngPath(string projectStem, string pouName, string? tag = null)
     {
         string dir = Path.Combine(Path.GetTempPath(), "InovanceAutoshopMcp", "captures");
-        string file = $"{SanitizeFileName(projectStem)}_{SanitizeFileName(pouName)}_{DateTime.Now:yyyyMMdd_HHmmss_fff}.png";
+        string suffix = string.IsNullOrWhiteSpace(tag) ? "" : "_" + SanitizeFileName(tag!);
+        string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
+        string file = $"{SanitizeFileName(projectStem)}_{SanitizeFileName(pouName)}{suffix}_{stamp}.png";
         return Path.Combine(dir, file);
     }
 
@@ -82,14 +108,25 @@ public sealed partial class AutoshopEngine
     // BGRA (bottom-up rows, 32bpp) -> 24-bit RGB PNG.
     internal static byte[] EncodePngFromBgraBottomUp(byte[] bgra, int w, int h)
     {
-        int stride = 1 + w * 3;
-        byte[] rows = new byte[stride * h];
-        for (int y = 0; y < h; y++)
+        return EncodePngFromBgraBottomUpCropped(bgra, w, h, 0, 0, w, h);
+    }
+
+    // Same, but encodes only the crop rectangle (top-down coordinates) of the full w x h image.
+    internal static byte[] EncodePngFromBgraBottomUpCropped(byte[] bgra, int w, int h, int cropX, int cropYFromTop, int cropW, int cropH)
+    {
+        if (w <= 0 || h <= 0) throw new ArgumentOutOfRangeException(nameof(w), "Image dimensions must be positive.");
+        if (bgra.Length < w * h * 4) throw new ArgumentException("BGRA buffer is smaller than w*h*4.", nameof(bgra));
+        if (!ClampCropRect(w, h, cropX, cropYFromTop, cropW, cropH, out int cx, out int cy, out int cw, out int ch) || cx != cropX || cy != cropYFromTop || cw != cropW || ch != cropH)
+            throw new ArgumentOutOfRangeException(nameof(cropW), "Crop rectangle must be non-empty and inside the image.");
+        int stride = 1 + cw * 3;
+        byte[] rows = new byte[stride * ch];
+        for (int y = 0; y < ch; y++)
         {
-            int srcRow = (h - 1 - y) * w * 4;
+            int topDownRow = cy + y;
+            int srcRow = (h - 1 - topDownRow) * w * 4 + cx * 4;
             int dst = y * stride;
             rows[dst++] = 0; // filter type 0 (None)
-            for (int x = 0; x < w; x++)
+            for (int x = 0; x < cw; x++)
             {
                 rows[dst++] = bgra[srcRow + x * 4 + 2]; // R
                 rows[dst++] = bgra[srcRow + x * 4 + 1]; // G
@@ -104,8 +141,8 @@ public sealed partial class AutoshopEngine
             idat = ms.ToArray();
         }
         byte[] ihdr = new byte[13];
-        ihdr[0] = (byte)(w >> 24); ihdr[1] = (byte)(w >> 16); ihdr[2] = (byte)(w >> 8); ihdr[3] = (byte)w;
-        ihdr[4] = (byte)(h >> 24); ihdr[5] = (byte)(h >> 16); ihdr[6] = (byte)(h >> 8); ihdr[7] = (byte)h;
+        ihdr[0] = (byte)(cw >> 24); ihdr[1] = (byte)(cw >> 16); ihdr[2] = (byte)(cw >> 8); ihdr[3] = (byte)cw;
+        ihdr[4] = (byte)(ch >> 24); ihdr[5] = (byte)(ch >> 16); ihdr[6] = (byte)(ch >> 8); ihdr[7] = (byte)ch;
         ihdr[8] = 8;  // bit depth
         ihdr[9] = 2;  // color type: truecolor RGB
         ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;

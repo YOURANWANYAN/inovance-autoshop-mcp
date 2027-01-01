@@ -101,7 +101,23 @@ public static class Program
                     continue;
                 }
 
-                object resObj = engine.ExecuteJson(reqJson);
+                object resObj;
+                try
+                {
+                    resObj = engine.ExecuteJson(reqJson);
+                }
+                catch (Exception ex)
+                {
+                    // Never let one failing action kill the worker (and leave a child process behind):
+                    // report the failure to the caller as a normal error response instead.
+                    WriteEnvelope(ipcOut, "@@AUTOSHOP_RES@@", new
+                    {
+                        ok = false,
+                        errorCode = "E_WORKER_EXCEPTION",
+                        error = "Worker action failed unexpectedly: " + ex.GetType().Name + ": " + ex.Message
+                    });
+                    continue;
+                }
                 WriteEnvelope(ipcOut, "@@AUTOSHOP_RES@@", resObj);
             }
             return 0;

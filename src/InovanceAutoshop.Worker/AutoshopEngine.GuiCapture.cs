@@ -38,9 +38,12 @@ public sealed unsafe partial class AutoshopEngine
     private const uint WM_LBUTTONUP = 0x0202;
     private const uint WM_LBUTTONDBLCLK = 0x0203;
     private const uint WM_VSCROLL = 0x0115;
+    private const int SB_LINEDOWN = 1;
     private const int SB_PAGEDOWN = 3;
     private const int SB_TOP = 6;
     private const int SB_BOTTOM = 7;
+    private const int SB_VERT = 1;
+    private const uint SIF_ALL = 0x17;
     private const int SW_RESTORE = 9;
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_SHOWWINDOW = 0x0040;
@@ -87,6 +90,13 @@ public sealed unsafe partial class AutoshopEngine
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct SCROLLINFO
+    {
+        public uint cbSize, fMask;
+        public int nMin, nMax, nPage, nPos, nTrackPos;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct BITMAPINFO
     {
         public BITMAPINFOHEADER bmiHeader;
@@ -124,6 +134,8 @@ public sealed unsafe partial class AutoshopEngine
     [DllImport("user32.dll")]
     private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
     [DllImport("user32.dll")]
+    private static extern bool GetScrollInfo(IntPtr hWnd, int nBar, ref SCROLLINFO si);
+    [DllImport("user32.dll")]
     private static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")]
     private static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
@@ -151,6 +163,7 @@ public sealed unsafe partial class AutoshopEngine
     {
         public string PouName { get; set; } = "";
         public string Scroll { get; set; } = "top";
+        public string Crop { get; set; } = "window";
         public string OutPng { get; set; } = "";
         public bool UseDefaultOutPng { get; set; }
     }
@@ -158,13 +171,15 @@ public sealed unsafe partial class AutoshopEngine
     private sealed class GuiCaptureShot
     {
         public string PouName { get; set; } = "";
+        public string Scroll { get; set; } = "top";
+        public string Crop { get; set; } = "window";
         public bool Ok { get; set; }
         public string? PngPath { get; set; }
         public int Width { get; set; }
         public int Height { get; set; }
         public long Bytes { get; set; }
         public string? OpenedPou { get; set; }
-        public string? Scroll { get; set; }
+        public Dictionary<string, object?>? ScrollInfo { get; set; }
         public string? Warning { get; set; }
         public string? Error { get; set; }
     }
@@ -252,7 +267,7 @@ public sealed unsafe partial class AutoshopEngine
         return main;
     }
 
-    private static void DismissBlockingDialogs(IntPtr desktop, IntPtr main)
+    private static void DismissBlockingDialogs(IntPtr desktop, IntPtr main, List<string> dialogLog)
     {
         try
         {
@@ -260,11 +275,47 @@ public sealed unsafe partial class AutoshopEngine
             EnumDesktopWindows(desktop, (h, l) =>
             {
                 if (IsWindowVisible(h) && WindowClass(h) == "#32770")
+                {
+                    string title = WindowText(h).Trim();
+                    string body = FirstChildText(h);
+                    string label = (title.Length > 0 ? title : "(untitled dialog)")
+                        + (body.Length > 0 ? ": " + body : "");
+                    if (!dialogLog.Contains(label)) dialogLog.Add(label);
                     PostMessageW(h, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                }
                 return true;
             }, IntPtr.Zero);
         }
         catch { }
+    }
+
+    private static string FirstChildText(IntPtr dlg)
+    {
+        string acc = "";
+        int count = 0;
+        EnumChildWindows(dlg, (h, l) =>
+        {
+            if (count >= 3) return false;
+            if (IsWindowVisible(h) && WindowClass(h) == "Static")
+            {
+                string t = WindowText(h).Trim();
+                if (t.Length > 0)
+                {
+                    acc += (acc.Length > 0 ? " | " : "") + t;
+                    count++;
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (acc.Length > 160) acc = acc[..160] + "...";
+        return acc;
+    }
+
+    private static string? CombineWarnings(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a)) return string.IsNullOrWhiteSpace(b) ? null : b;
+        if (string.IsNullOrWhiteSpace(b)) return a;
+        return a + "; " + b;
     }
 
     // ------------------------------------------------------------------ tree / POU opening
@@ -312,7 +363,7 @@ public sealed unsafe partial class AutoshopEngine
         GuiSend(tree, WM_LBUTTONUP, 0, lp.ToInt64());
     }
 
-    private static bool WaitMdiEquals(IntPtr desktop, IntPtr main, string pouName, int timeoutMs, out string current)
+    private static bool WaitMdiEquals(IntPtr desktop, IntPtr main, string pouName, int timeoutMs, List<string> dialogLog, out string current)
     {
         string mdi = "";
         int waited = 0;
@@ -320,15 +371,15 @@ public sealed unsafe partial class AutoshopEngine
         {
             mdi = MdiChildText(main);
             if (string.Equals(mdi, pouName, StringComparison.OrdinalIgnoreCase)) { current = mdi; return true; }
-            if (!IsWindowEnabled(main)) DismissBlockingDialogs(desktop, main);
-            Thread.Sleep(100);
-            waited += 100;
+            if (!IsWindowEnabled(main)) DismissBlockingDialogs(desktop, main, dialogLog);
+            Thread.Sleep(80);
+            waited += 80;
         }
         current = mdi;
         return string.Equals(mdi, pouName, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool TypeAheadOpenPou(IntPtr desktop, IntPtr main, IntPtr tree, string pouName, int treeW, int itemHeight, out string mdi)
+    private static bool TypeAheadOpenPou(IntPtr desktop, IntPtr main, IntPtr tree, string pouName, int treeW, int itemHeight, List<string> dialogLog, out string mdi)
     {
         // Start search from the tree root so the type-ahead scan is deterministic.
         IntPtr root = GuiSend(tree, TVM_GETNEXTITEM, TVGN_ROOT, 0);
@@ -351,10 +402,10 @@ public sealed unsafe partial class AutoshopEngine
             return false;
         }
         DoubleClickTreeRow(tree, Math.Max(10, treeW - 12), row * itemHeight + itemHeight / 2);
-        return WaitMdiEquals(desktop, main, pouName, 5000, out mdi);
+        return WaitMdiEquals(desktop, main, pouName, 5000, dialogLog, out mdi);
     }
 
-    private static bool BruteForceOpenPou(IntPtr desktop, IntPtr main, IntPtr tree, string pouName, int treeW, int itemHeight, out string mdi, out string? warning)
+    private static bool BruteForceOpenPou(IntPtr desktop, IntPtr main, IntPtr tree, string pouName, int treeW, int itemHeight, List<string> dialogLog, out string mdi, out string? warning)
     {
         // Fallback when the name is not a unique type-ahead prefix: expand everything, then
         // double-click each item row until the MDI document title matches the POU name.
@@ -380,7 +431,7 @@ public sealed unsafe partial class AutoshopEngine
             {
                 cur = MdiChildText(main);
                 if (string.Equals(cur, pouName, StringComparison.OrdinalIgnoreCase)) { mdi = cur; return true; }
-                if (!IsWindowEnabled(main)) DismissBlockingDialogs(desktop, main);
+                if (!IsWindowEnabled(main)) DismissBlockingDialogs(desktop, main, dialogLog);
                 Thread.Sleep(60);
                 waited += 60;
             }
@@ -391,40 +442,146 @@ public sealed unsafe partial class AutoshopEngine
 
     // ------------------------------------------------------------------ scroll / capture
 
-    private static void ApplyCaptureScroll(IntPtr main, string scroll)
+    private sealed class GuiScrollOutcome
     {
-        if (scroll == "none") return;
+        public Dictionary<string, object?>? Info;
+        public string? Warning;
+    }
+
+    // Scrolls the ladder view to the requested position using the view's real scrollbar range
+    // (GetScrollInfo) so 'bottom' never overshoots into blank space and the caller gets the
+    // resulting position back. Falls back to classic WM_VSCROLL commands if the view reports
+    // no scroll information.
+    private static int ReadScrollPos(IntPtr view, out SCROLLINFO si)
+    {
+        si = new SCROLLINFO { cbSize = (uint)Marshal.SizeOf<SCROLLINFO>(), fMask = SIF_ALL };
+        GetScrollInfo(view, SB_VERT, ref si);
+        return si.nPos;
+    }
+
+    // Moves the ladder view to 'target' using only real WM_VSCROLL commands (SB_TOP then
+    // page/line steps), reading the scrollbar position back after every step so the result
+    // is exact regardless of how the view interprets scroll codes.
+    private static int ScrollViewTo(IntPtr view, int target, out SCROLLINFO finalSi)
+    {
+        target = Math.Max(0, target);
+        GuiSend(view, WM_VSCROLL, SB_TOP, 0);
+        Thread.Sleep(60);
+        ReadScrollPos(view, out SCROLLINFO si);
+        for (int i = 0; i < 4000 && si.nPos < target; i++)
+        {
+            int remain = target - si.nPos;
+            long page = Math.Max(1, si.nPage);
+            long primary = remain >= page ? SB_PAGEDOWN : SB_LINEDOWN;
+            long secondary = primary == SB_PAGEDOWN ? SB_LINEDOWN : SB_PAGEDOWN;
+            int before = si.nPos;
+            GuiSend(view, WM_VSCROLL, primary, 0);
+            ReadScrollPos(view, out si);
+            if (si.nPos == before)
+            {
+                GuiSend(view, WM_VSCROLL, secondary, 0);
+                ReadScrollPos(view, out si);
+                if (si.nPos == before) break; // view cannot move further
+            }
+        }
+        finalSi = si;
+        return si.nPos;
+    }
+
+    private static GuiScrollOutcome ApplyCaptureScroll(IntPtr main, string scroll)
+    {
+        var outcome = new GuiScrollOutcome();
+        if (scroll == "none") return outcome;
         IntPtr view = FindVisibleChildByClass(main, "FrameOrView");
-        if (view == IntPtr.Zero) return;
-        if (scroll == "top")
+        if (view == IntPtr.Zero)
         {
-            GuiSend(view, WM_VSCROLL, SB_TOP, 0);
-            Thread.Sleep(300);
+            outcome.Warning = "ladder view (FrameOrView) not found; scroll skipped";
+            return outcome;
         }
-        else if (scroll == "bottom")
+        var si = new SCROLLINFO { cbSize = (uint)Marshal.SizeOf<SCROLLINFO>(), fMask = SIF_ALL };
+        bool got = GetScrollInfo(view, SB_VERT, ref si);
+        if (!got || si.nMax <= si.nMin || si.nPage <= 0)
         {
-            GuiSend(view, WM_VSCROLL, SB_BOTTOM, 0);
-            Thread.Sleep(700);
+            // No usable scrollbar info: legacy message based scrolling, reported as unsupported.
+            if (scroll == "top") { GuiSend(view, WM_VSCROLL, SB_TOP, 0); Thread.Sleep(300); }
+            else if (scroll == "bottom") { GuiSend(view, WM_VSCROLL, SB_BOTTOM, 0); Thread.Sleep(700); }
+            else if (scroll.StartsWith("page:", StringComparison.Ordinal))
+            {
+                int n = int.Parse(scroll[5..], CultureInfo.InvariantCulture);
+                GuiSend(view, WM_VSCROLL, SB_TOP, 0);
+                Thread.Sleep(500);
+                for (int i = 0; i < n; i++)
+                {
+                    GuiSend(view, WM_VSCROLL, SB_PAGEDOWN, 0);
+                    Thread.Sleep(200);
+                }
+                Thread.Sleep(500);
+            }
+            outcome.Info = new Dictionary<string, object?> { ["hasScrollbar"] = false, ["requested"] = scroll };
+            outcome.Warning = "vertical scrollbar info unavailable; used legacy scroll commands";
+            return outcome;
         }
+
+        int maxScroll = Math.Max(si.nMin, si.nMax - si.nPage + 1);
+        int target = si.nPos;
+        if (scroll == "top") target = si.nMin;
+        else if (scroll == "bottom") target = maxScroll;
         else if (scroll.StartsWith("page:", StringComparison.Ordinal))
         {
             int n = int.Parse(scroll[5..], CultureInfo.InvariantCulture);
-            GuiSend(view, WM_VSCROLL, SB_TOP, 0);
-            Thread.Sleep(500);
-            for (int i = 0; i < n; i++)
-            {
-                GuiSend(view, WM_VSCROLL, SB_PAGEDOWN, 0);
-                Thread.Sleep(200);
-            }
-            Thread.Sleep(500);
+            long pos = (long)si.nMin + (long)n * Math.Max(1, si.nPage);
+            target = (int)Math.Min((long)maxScroll, pos);
         }
+        else if (scroll.StartsWith("ratio:", StringComparison.Ordinal))
+        {
+            double r = double.Parse(scroll[6..], CultureInfo.InvariantCulture);
+            target = si.nMin + (int)Math.Round(maxScroll * r);
+        }
+        target = Math.Clamp(target, si.nMin, maxScroll);
+
+        int settled = ScrollViewTo(view, target, out SCROLLINFO final);
+        Thread.Sleep(200);
+
+        outcome.Info = new Dictionary<string, object?>
+        {
+            ["hasScrollbar"] = true,
+            ["requested"] = scroll,
+            ["target"] = target,
+            ["position"] = settled,
+            ["min"] = final.nMin,
+            ["max"] = final.nMax,
+            ["page"] = final.nPage,
+            ["maxScroll"] = maxScroll
+        };
+        if (settled != target)
+            outcome.Warning = $"scroll position settled at {settled} (requested {target})";
+        return outcome;
     }
 
-    private static byte[]? CaptureWindowPng(IntPtr hwnd, out int width, out int height)
+    private static byte[]? CaptureWindowPng(IntPtr hwnd, string crop, out int width, out int height, out string? error, out string? warning)
     {
         width = height = 0;
-        if (!GetWindowRect(hwnd, out RECT r)) return null;
+        error = null;
+        warning = null;
+        if (!GetWindowRect(hwnd, out RECT r)) { error = "E_CAPTURE_FAILED: GetWindowRect failed"; return null; }
         int w = Math.Max(1, r.R - r.L), h = Math.Max(1, r.B - r.T);
+
+        // "ladder" crop: keep only the visible ladder view area, relative to the main window.
+        int cropX = 0, cropY = 0, cropW = w, cropH = h;
+        if (crop == "ladder")
+        {
+            IntPtr view = FindVisibleChildByClass(hwnd, "FrameOrView");
+            if (view != IntPtr.Zero && GetWindowRect(view, out RECT vr))
+            {
+                if (ClampCropRect(w, h, vr.L - r.L, vr.T - r.T, vr.R - vr.L, vr.B - vr.T, out int ox, out int oy, out int ow, out int oh))
+                {
+                    cropX = ox; cropY = oy; cropW = ow; cropH = oh;
+                }
+                else warning = "ladder view rectangle is empty or outside the window; captured the full window";
+            }
+            else warning = "ladder view (FrameOrView) not found; captured the full window";
+        }
+
         IntPtr screenDc = GetDC(IntPtr.Zero);
         IntPtr memDc = CreateCompatibleDC(screenDc);
         var bmi = new BITMAPINFO
@@ -444,19 +601,29 @@ public sealed unsafe partial class AutoshopEngine
         {
             DeleteDC(memDc);
             ReleaseDC(IntPtr.Zero, screenDc);
+            error = "E_CAPTURE_FAILED: CreateDIBSection failed (win32=" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture) + ")";
             return null;
         }
         IntPtr old = SelectObject(memDc, dib);
-        bool ok = PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT);
-        if (!ok) PrintWindow(hwnd, memDc, 0);
+        bool printed = PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT);
+        if (!printed)
+        {
+            Thread.Sleep(140);
+            printed = PrintWindow(hwnd, memDc, 0);
+        }
         byte[]? png = null;
         try
         {
+            if (!printed)
+            {
+                error = "E_CAPTURE_FAILED: PrintWindow returned false for the AutoShop window";
+                return null;
+            }
             byte[] raw = new byte[w * h * 4];
             Marshal.Copy(bits, raw, 0, raw.Length);
-            png = EncodePngFromBgraBottomUp(raw, w, h);
-            width = w;
-            height = h;
+            png = EncodePngFromBgraBottomUpCropped(raw, w, h, cropX, cropY, cropW, cropH);
+            width = cropW;
+            height = cropH;
         }
         finally
         {
@@ -528,8 +695,8 @@ public sealed unsafe partial class AutoshopEngine
             int timeoutMs = timeoutSeconds * 1000;
             while (waitedMs < timeoutMs && main == IntPtr.Zero)
             {
-                Thread.Sleep(500);
-                waitedMs += 500;
+                Thread.Sleep(200);
+                waitedMs += 200;
                 main = FindMainFrameOnDesktop(desktop);
                 if (main == IntPtr.Zero && WaitForSingleObject(pi.hProcess, 0) == 0)
                 {
@@ -567,37 +734,44 @@ public sealed unsafe partial class AutoshopEngine
             GuiSend(tree, WM_LBUTTONUP, 0, lp0.ToInt64());
             Thread.Sleep(150);
 
+            var dialogLog = new List<string>();
             foreach (GuiCaptureTask t in tasks)
             {
-                var shot = new GuiCaptureShot { PouName = t.PouName, Scroll = t.Scroll };
+                int dialogsBefore = dialogLog.Count;
+                var shot = new GuiCaptureShot { PouName = t.PouName, Scroll = t.Scroll, Crop = t.Crop };
                 shots.Add(shot);
                 try
                 {
                     string mdi = "";
-                    bool opened = TypeAheadOpenPou(desktop, main, tree, t.PouName, treeW, itemH, out mdi);
+                    bool opened = TypeAheadOpenPou(desktop, main, tree, t.PouName, treeW, itemH, dialogLog, out mdi);
                     if (!opened)
                     {
                         string? fallbackWarning;
-                        opened = BruteForceOpenPou(desktop, main, tree, t.PouName, treeW, itemH, out mdi, out fallbackWarning);
+                        opened = BruteForceOpenPou(desktop, main, tree, t.PouName, treeW, itemH, dialogLog, out mdi, out fallbackWarning);
                         if (opened) shot.Warning = fallbackWarning;
                         ExpandAndCollectTreeItems(tree); // expand-all again in case brute-force collapsed things
                     }
                     shot.OpenedPou = mdi;
                     if (!opened)
                     {
+                        shot.Warning = AppendDialogs(shot.Warning, dialogLog, dialogsBefore);
                         shot.Error = $"E_POU_NOT_OPENED: double-clicking the tree could not open '{t.PouName}' (current document={mdi}).";
                         continue;
                     }
-                    Thread.Sleep(600);
-                    ApplyCaptureScroll(main, t.Scroll);
+                    Thread.Sleep(450);
+                    GuiScrollOutcome so = ApplyCaptureScroll(main, t.Scroll);
+                    shot.ScrollInfo = so.Info;
+                    if (so.Warning != null) shot.Warning = CombineWarnings(shot.Warning, so.Warning);
                     string outPng = t.OutPng;
                     if (t.UseDefaultOutPng || string.IsNullOrWhiteSpace(outPng))
-                        outPng = DefaultCapturePngPath(projectStem, t.PouName);
+                        outPng = DefaultCapturePngPath(projectStem, t.PouName, CaptureTag(t.Crop, t.Scroll));
                     Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPng))!);
-                    byte[]? png = CaptureWindowPng(main, out int w, out int h);
+                    byte[]? png = CaptureWindowPng(main, t.Crop, out int w, out int h, out string? capErr, out string? cropWarn);
+                    if (cropWarn != null) shot.Warning = CombineWarnings(shot.Warning, cropWarn);
                     if (png == null || png.Length == 0)
                     {
-                        shot.Error = "E_CAPTURE_FAILED: PrintWindow returned no pixels.";
+                        shot.Warning = AppendDialogs(shot.Warning, dialogLog, dialogsBefore);
+                        shot.Error = capErr ?? "E_CAPTURE_FAILED: PrintWindow returned no pixels.";
                         continue;
                     }
                     File.WriteAllBytes(outPng, png);
@@ -606,9 +780,11 @@ public sealed unsafe partial class AutoshopEngine
                     shot.Width = w;
                     shot.Height = h;
                     shot.Bytes = png.Length;
+                    shot.Warning = AppendDialogs(shot.Warning, dialogLog, dialogsBefore);
                 }
                 catch (Exception ex)
                 {
+                    shot.Warning = AppendDialogs(shot.Warning, dialogLog, dialogsBefore);
                     shot.Error = "E_CAPTURE_EXCEPTION: " + ex.Message;
                 }
             }
@@ -635,26 +811,138 @@ public sealed unsafe partial class AutoshopEngine
         }
     }
 
+    private static string? AppendDialogs(string? warning, List<string> dialogLog, int fromIndex)
+    {
+        if (dialogLog.Count <= fromIndex) return warning;
+        string closed = "closed unexpected dialog(s): " + string.Join("; ", dialogLog.Skip(fromIndex));
+        return CombineWarnings(warning, closed);
+    }
+
+    private static string? CaptureTag(string crop, string scroll)
+    {
+        string tag = (crop == "ladder" ? "ladder_" : "") + (scroll == "top" ? "" : scroll);
+        return tag.Length == 0 ? null : tag;
+    }
+
     private static List<GuiCaptureShot> MarkAllFailed(List<GuiCaptureTask> tasks, List<GuiCaptureShot> shots, string error)
     {
         foreach (GuiCaptureTask t in tasks)
-            shots.Add(new GuiCaptureShot { PouName = t.PouName, Scroll = t.Scroll, Error = error });
+            shots.Add(new GuiCaptureShot { PouName = t.PouName, Scroll = t.Scroll, Crop = t.Crop, Error = error });
         return shots;
     }
 
     // ------------------------------------------------------------------ worker action
 
+    private object BuildShotDto(GuiCaptureShot s, string? fatalError)
+    {
+        string? err = s.Ok ? null : (s.Error ?? fatalError ?? "E_CAPTURE_FAILED");
+        return new
+        {
+            pouName = s.PouName,
+            scroll = s.Scroll,
+            crop = s.Crop,
+            ok = s.Ok,
+            openedPou = s.OpenedPou,
+            pngPath = s.PngPath,
+            width = s.Width,
+            height = s.Height,
+            bytes = s.Bytes,
+            scrollInfo = s.ScrollInfo,
+            warning = s.Warning,
+            errorCode = err == null ? null : err.Split(':')[0],
+            error = err
+        };
+    }
+
     private object HandleCaptureLadder(JsonElement args)
     {
         string projectPath = RequireStr(args, "projectPath");
-        string pouName = (GetStr(args, "pouName") ?? "MAIN").Trim();
-        if (string.IsNullOrWhiteSpace(pouName)) pouName = "MAIN";
+        string defaultPou = (GetStr(args, "pouName") ?? "MAIN").Trim();
+        if (defaultPou.Length == 0) defaultPou = "MAIN";
+        string defaultScroll = NormalizeCaptureScroll(GetStr(args, "scroll"));
+        string crop = NormalizeCaptureCrop(GetStr(args, "crop"));
         string? outPngArg = GetStr(args, "outputPng");
-        string scroll = NormalizeCaptureScroll(GetStr(args, "scroll"));
         int winW = Math.Clamp(GetIntArg(args, "windowWidth", 1600), 640, 3840);
         int winH = Math.Clamp(GetIntArg(args, "windowHeight", 1000), 480, 2160);
         int timeout = Math.Clamp(GetIntArg(args, "timeoutSeconds", 30), 5, 120);
         var sw = Stopwatch.StartNew();
+
+        // Build the shot list: 'shots' (objects) > 'pouNames' (strings) > single 'pouName'.
+        var tasks = new List<GuiCaptureTask>();
+        JsonElement shotsEl = default, pnsEl = default;
+        bool hasShotsArray = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("shots", out shotsEl) && shotsEl.ValueKind == JsonValueKind.Array;
+        bool hasPouNamesArray = !hasShotsArray && args.ValueKind == JsonValueKind.Object && args.TryGetProperty("pouNames", out pnsEl) && pnsEl.ValueKind == JsonValueKind.Array;
+        if (hasShotsArray)
+        {
+            int idx = 0;
+            foreach (JsonElement item in shotsEl.EnumerateArray())
+            {
+                idx++;
+                if (item.ValueKind != JsonValueKind.Object)
+                    throw new ArgumentException($"shots[{idx}] must be an object like {{\"pouName\":\"MAIN\",\"scroll\":\"top\"}}.");
+                string? pn = item.TryGetProperty("pouName", out JsonElement pnEl) && pnEl.ValueKind == JsonValueKind.String ? pnEl.GetString() : null;
+                string? sc = item.TryGetProperty("scroll", out JsonElement scEl) && scEl.ValueKind == JsonValueKind.String ? scEl.GetString() : null;
+                string? op = item.TryGetProperty("outputPng", out JsonElement opEl) && opEl.ValueKind == JsonValueKind.String ? opEl.GetString() : null;
+                tasks.Add(new GuiCaptureTask
+                {
+                    PouName = string.IsNullOrWhiteSpace(pn) ? defaultPou : pn!.Trim(),
+                    Scroll = string.IsNullOrWhiteSpace(sc) ? defaultScroll : NormalizeCaptureScroll(sc),
+                    Crop = crop,
+                    OutPng = string.IsNullOrWhiteSpace(op) ? "" : Path.GetFullPath(op!),
+                    UseDefaultOutPng = string.IsNullOrWhiteSpace(op)
+                });
+            }
+        }
+        else if (hasPouNamesArray)
+        {
+            foreach (JsonElement item in pnsEl.EnumerateArray())
+            {
+                string? pn = item.ValueKind == JsonValueKind.String ? item.GetString() : null;
+                if (string.IsNullOrWhiteSpace(pn))
+                    throw new ArgumentException("pouNames entries must be non-empty strings.");
+                tasks.Add(new GuiCaptureTask
+                {
+                    PouName = pn!.Trim(),
+                    Scroll = defaultScroll,
+                    Crop = crop,
+                    OutPng = "",
+                    UseDefaultOutPng = true
+                });
+            }
+        }
+        else
+        {
+            tasks.Add(new GuiCaptureTask
+            {
+                PouName = defaultPou,
+                Scroll = defaultScroll,
+                Crop = crop,
+                OutPng = string.IsNullOrWhiteSpace(outPngArg) ? "" : Path.GetFullPath(outPngArg!),
+                UseDefaultOutPng = string.IsNullOrWhiteSpace(outPngArg)
+            });
+        }
+        if (tasks.Count == 0)
+        {
+            return new
+            {
+                ok = false, action = CaptureLadderAction, errorCode = "E_EMPTY_SHOTS",
+                error = "No shots requested: 'shots'/'pouNames' was empty and no pouName was provided."
+            };
+        }
+        if (tasks.Count > 20)
+        {
+            return new
+            {
+                ok = false, action = CaptureLadderAction, errorCode = "E_TOO_MANY_SHOTS",
+                error = $"Too many shots requested ({tasks.Count}); at most 20 screenshots per call are supported."
+            };
+        }
+        // A single 'shots' entry still accepts the top-level outputPng as its target.
+        if (tasks.Count == 1 && tasks[0].UseDefaultOutPng && !string.IsNullOrWhiteSpace(outPngArg))
+        {
+            tasks[0].OutPng = Path.GetFullPath(outPngArg!);
+            tasks[0].UseDefaultOutPng = false;
+        }
 
         ProjectWorkspaceContext ws = HcppContainer.ResolveReadOnly(projectPath);
         XDocument doc = HcpProjectXml.LoadHcp(ws.HcpPath);
@@ -664,55 +952,53 @@ public sealed unsafe partial class AutoshopEngine
             if (!string.IsNullOrWhiteSpace(rec.Caption) && !peuNames.Contains(rec.Caption, StringComparer.OrdinalIgnoreCase))
                 peuNames.Add(rec.Caption);
         }
-        if (!peuNames.Contains(pouName, StringComparer.OrdinalIgnoreCase))
+        var missing = tasks.Select(t => t.PouName)
+            .Where(n => !peuNames.Contains(n, StringComparer.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (missing.Length > 0)
         {
             return new
             {
                 ok = false, action = CaptureLadderAction, errorCode = "E_POU_NOT_FOUND",
-                error = $"POU '{pouName}' not found in project '{ws.ProjectName}'.",
+                error = $"POU(s) not found in project '{ws.ProjectName}': {string.Join(", ", missing)}.",
+                missingPous = missing,
                 availablePous = peuNames.Take(25).ToArray()
             };
         }
+        foreach (GuiCaptureTask t in tasks)
+            t.PouName = peuNames.First(n => string.Equals(n, t.PouName, StringComparison.OrdinalIgnoreCase));
 
-        var task = new GuiCaptureTask
-        {
-            PouName = pouName,
-            Scroll = scroll,
-            OutPng = string.IsNullOrWhiteSpace(outPngArg) ? "" : Path.GetFullPath(outPngArg!),
-            UseDefaultOutPng = string.IsNullOrWhiteSpace(outPngArg)
-        };
-        var shots = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), [task], winW, winH, timeout, ws.ProjectName, out string? fatalError);
-        GuiCaptureShot shot = shots[0];
+        var shots = RunGuiCapture(ws.ProjectDir, Path.GetFileName(ws.HcpPath), tasks, winW, winH, timeout, ws.ProjectName, out string? fatalError);
         sw.Stop();
-        object? result = shot.Ok ? new
-        {
-            pouName = shot.PouName,
-            openedPou = shot.OpenedPou,
-            pngPath = shot.PngPath,
-            width = shot.Width,
-            height = shot.Height,
-            bytes = shot.Bytes,
-            scroll = shot.Scroll,
-            warning = shot.Warning
-        } : null;
+        var shotDtos = new List<object>();
+        foreach (GuiCaptureShot s in shots) shotDtos.Add(BuildShotDto(s, fatalError));
+        GuiCaptureShot first = shots[0];
+        GuiCaptureShot? firstFailed = shots.FirstOrDefault(s => !s.Ok);
+        int succeeded = shots.Count(s => s.Ok);
+        string? errText = firstFailed == null ? null : (firstFailed.Error ?? fatalError ?? "E_CAPTURE_FAILED");
         return new
         {
-            ok = shot.Ok,
+            ok = firstFailed == null,
             action = CaptureLadderAction,
             projectPath,
             hcpPath = ws.HcpPath,
-            pouName,
-            scroll,
-            pngPath = shot.PngPath,
-            width = shot.Width,
-            height = shot.Height,
-            bytes = shot.Bytes,
-            openedPou = shot.OpenedPou,
-            warning = shot.Warning,
-            errorCode = shot.Ok ? null : (fatalError != null ? fatalError.Split(':')[0] : (shot.Error ?? "E_CAPTURE_FAILED").Split(':')[0]),
-            error = shot.Ok ? null : (shot.Error ?? fatalError),
+            pouName = first.PouName,
+            scroll = first.Scroll,
+            crop = first.Crop,
+            pngPath = first.PngPath,
+            width = first.Width,
+            height = first.Height,
+            bytes = first.Bytes,
+            openedPou = first.OpenedPou,
+            scrollInfo = first.ScrollInfo,
+            warning = first.Warning,
+            errorCode = errText == null ? null : errText.Split(':')[0],
+            error = errText,
             elapsedMs = sw.ElapsedMilliseconds,
-            result
+            succeeded,
+            failed = shots.Count - succeeded,
+            shots = shotDtos,
+            result = tasks.Count == 1 ? shotDtos[0] : null
         };
     }
 }

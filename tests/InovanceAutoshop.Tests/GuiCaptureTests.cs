@@ -46,6 +46,10 @@ public class GuiCaptureTests
     [InlineData("page:0", "page:0")]
     [InlineData("page:12", "page:12")]
     [InlineData("PAGE:200", "page:200")]
+    [InlineData("ratio:0", "ratio:0")]
+    [InlineData("ratio:1.0", "ratio:1")]
+    [InlineData("ratio:.5", "ratio:0.5")]
+    [InlineData("RATIO:0.250", "ratio:0.25")]
     public void NormalizeCaptureScroll_AcceptsExpectedForms(string? raw, string expected)
     {
         Assert.Equal(expected, AutoshopEngine.NormalizeCaptureScroll(raw));
@@ -56,10 +60,110 @@ public class GuiCaptureTests
     [InlineData("page:-1")]
     [InlineData("page:201")]
     [InlineData("page:abc")]
+    [InlineData("ratio:-0.1")]
+    [InlineData("ratio:1.5")]
+    [InlineData("ratio:abc")]
     [InlineData("top:1")]
     public void NormalizeCaptureScroll_RejectsInvalidValues(string raw)
     {
         Assert.Throws<ArgumentException>(() => AutoshopEngine.NormalizeCaptureScroll(raw));
+    }
+
+    [Theory]
+    [InlineData(null, "window")]
+    [InlineData("", "window")]
+    [InlineData("window", "window")]
+    [InlineData("FULL", "window")]
+    [InlineData("ladder", "ladder")]
+    [InlineData("VIEW", "ladder")]
+    public void NormalizeCaptureCrop_AcceptsExpectedForms(string? raw, string expected)
+    {
+        Assert.Equal(expected, AutoshopEngine.NormalizeCaptureCrop(raw));
+    }
+
+    [Theory]
+    [InlineData("toolbar")]
+    [InlineData("ladder:1")]
+    [InlineData("none")]
+    public void NormalizeCaptureCrop_RejectsInvalidValues(string raw)
+    {
+        Assert.Throws<ArgumentException>(() => AutoshopEngine.NormalizeCaptureCrop(raw));
+    }
+
+    [Fact]
+    public void ClampCropRect_ClampsToImageBounds()
+    {
+        Assert.True(AutoshopEngine.ClampCropRect(100, 80, 10, 20, 30, 40, out int x, out int y, out int w, out int h));
+        Assert.Equal((10, 20, 30, 40), (x, y, w, h));
+
+        Assert.True(AutoshopEngine.ClampCropRect(100, 80, -5, -5, 20, 20, out x, out y, out w, out h));
+        Assert.Equal((0, 0, 15, 15), (x, y, w, h));
+
+        Assert.True(AutoshopEngine.ClampCropRect(100, 80, 90, 70, 50, 50, out x, out y, out w, out h));
+        Assert.Equal((90, 70, 10, 10), (x, y, w, h));
+
+        Assert.False(AutoshopEngine.ClampCropRect(100, 80, 120, 10, 10, 10, out _, out _, out _, out _));
+        Assert.False(AutoshopEngine.ClampCropRect(100, 80, 10, 10, 0, 10, out _, out _, out _, out _));
+    }
+
+    private static byte[] DecodePngIdat(byte[] png, out int w, out int h)
+    {
+        w = h = 0;
+        byte[]? idat = null;
+        int pos = 8;
+        while (pos + 12 <= png.Length)
+        {
+            int len = (png[pos] << 24) | (png[pos + 1] << 16) | (png[pos + 2] << 8) | png[pos + 3];
+            string type = Encoding.ASCII.GetString(png, pos + 4, 4);
+            int data = pos + 8;
+            if (type == "IHDR")
+            {
+                w = (png[data] << 24) | (png[data + 1] << 16) | (png[data + 2] << 8) | png[data + 3];
+                h = (png[data + 4] << 24) | (png[data + 5] << 16) | (png[data + 6] << 8) | png[data + 7];
+            }
+            else if (type == "IDAT")
+            {
+                idat = png[data..(data + len)];
+            }
+            pos += 12 + len;
+        }
+        Assert.NotNull(idat);
+        using var ms = new MemoryStream(idat!);
+        using var z = new ZLibStream(ms, CompressionMode.Decompress);
+        using var o = new MemoryStream();
+        z.CopyTo(o);
+        return o.ToArray();
+    }
+
+    [Fact]
+    public void EncodePngFromBgraBottomUpCropped_EncodesOnlyCropRegion()
+    {
+        // 2x2 BGRA. Pixel values listed as B,G,R: bottom row (1,2,3) (4,5,6); top row (7,8,9) (10,11,12).
+        byte[] bgra =
+        [
+            1, 2, 3, 255,   4, 5, 6, 255,
+            7, 8, 9, 255,  10, 11, 12, 255
+        ];
+        // Crop the top-right single pixel (x=1, y=0 from top, 1x1).
+        byte[] png = AutoshopEngine.EncodePngFromBgraBottomUpCropped(bgra, 2, 2, 1, 0, 1, 1);
+        byte[] raw = DecodePngIdat(png, out int w, out int h);
+        Assert.Equal(1, w);
+        Assert.Equal(1, h);
+        Assert.Equal(new byte[] { 0, 12, 11, 10 }, raw);
+
+        // Crop the bottom-left pixel (x=0, y=1 from top, 1x1).
+        png = AutoshopEngine.EncodePngFromBgraBottomUpCropped(bgra, 2, 2, 0, 1, 1, 1);
+        raw = DecodePngIdat(png, out w, out h);
+        Assert.Equal(new byte[] { 0, 3, 2, 1 }, raw);
+    }
+
+    [Fact]
+    public void EncodePngFromBgraBottomUpCropped_RejectsInvalidCropOrBuffer()
+    {
+        byte[] bgra = new byte[2 * 2 * 4];
+        Assert.Throws<ArgumentOutOfRangeException>(() => AutoshopEngine.EncodePngFromBgraBottomUpCropped(bgra, 2, 2, 1, 1, 2, 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => AutoshopEngine.EncodePngFromBgraBottomUpCropped(bgra, 2, 2, 0, 0, 0, 1));
+        Assert.Throws<ArgumentException>(() => AutoshopEngine.EncodePngFromBgraBottomUpCropped(new byte[4], 2, 2, 0, 0, 1, 1));
     }
 
     [Fact]
@@ -127,6 +231,11 @@ public class GuiCaptureTests
         Assert.DoesNotContain('*', name);
         Assert.Contains("SBR_060_", name);
         Assert.Contains("A_B_C", name);
+
+        string tagged = AutoshopEngine.DefaultCapturePngPath("proj", "MAIN", "ladder_ratio:0.5");
+        string tname = Path.GetFileName(tagged);
+        Assert.Contains("MAIN_ladder_ratio_0.5_", tname);
+        Assert.EndsWith(".png", tname);
     }
 
     [Fact]
@@ -140,6 +249,9 @@ public class GuiCaptureTests
         Assert.True(props.ContainsKey("pouName"));
         Assert.True(props.ContainsKey("scroll"));
         Assert.True(props.ContainsKey("outputPng"));
+        Assert.True(props.ContainsKey("shots"));
+        Assert.True(props.ContainsKey("pouNames"));
+        Assert.True(props.ContainsKey("crop"));
 
         var conv = InovanceAutoshop.McpServer.McpToolCatalog.FindTool("autoshop_convert_ladder_inplace");
         Assert.NotNull(conv);
