@@ -1259,6 +1259,21 @@ public static class ProjectReviewRules
 
     private static void CheckPouNodeIntegrity(ProjectModel model, List<ReviewFinding> findings)
     {
+        if (model.HcpFileRecords.Count > 0)
+        {
+            foreach (var group in model.HcpFileRecords.GroupBy(r => r.Id).Where(g => g.Count() > 1))
+            {
+                var items = group.ToList();
+                findings.Add(new ReviewFinding
+                {
+                    RuleId = ReviewRuleIds.PouNodeInvalid,
+                    Severity = "warning",
+                    Location = $"file id {group.Key}",
+                    File = string.Join(", ", items.Select(i => i.FileName)),
+                    Message = $"Duplicate .hcp file id {group.Key} is used by {items.Count} nodes ({string.Join(", ", items.Select(i => $"{i.FileName}[FileType={i.FileType},ProgType={i.ProgType}]"))}); .hcp file records should use unique ids, so duplicate ids make node identity ambiguous. This is invalid for hand-edited .hcp XML and should be fixed in AutoShop."
+                });
+            }
+        }
         var records = model.HcpFileRecords.Where(HcpProjectXml.IsPouFileRecord).ToList();
         if (records.Count == 0) return;
         var mainNodes = records.Where(r => r.ProgType == 0).ToList();

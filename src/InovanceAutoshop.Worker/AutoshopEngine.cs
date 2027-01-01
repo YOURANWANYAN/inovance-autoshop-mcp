@@ -1690,6 +1690,7 @@ public sealed unsafe partial class AutoshopEngine
         bool compile = GetBool(args, "compile", defaultValue: true);
         bool confirm = LegacyCompatPolicy.ResolveConfirm(
             "build_project", LegacyCompatPolicy.ParseConfirmArgument(args), LegacyCompatPolicy.IsConfirmCompatEnabled());
+        var buildWarnings = new List<string>();
 
         // Task book §3.4(4): build_project rebuilds its target from scratch (writeMode=buildOutput).
         // An existing target is never overwritten silently: confirm=true is required and a full backup
@@ -1847,7 +1848,16 @@ public sealed unsafe partial class AutoshopEngine
                 packHcpp = false,
                 structs = structsElem
             }, Program.WireJson));
-            HandleUpsertStructs(sDoc.RootElement);
+            object structResult = HandleUpsertStructs(sDoc.RootElement);
+            if (JsonSerializer.SerializeToNode(structResult, Program.WireJson) is JsonObject structObj &&
+                structObj["warnings"] is JsonArray structWarnings)
+            {
+                foreach (JsonNode? item in structWarnings)
+                {
+                    if (item is JsonValue val && val.TryGetValue<string>(out string? warning) && !string.IsNullOrWhiteSpace(warning))
+                        buildWarnings.Add(warning);
+                }
+            }
         }
 
         // 2. Functions (.FC) & Function Blocks (.FB) first (both ST & LD) so instances & calls resolve immediately!
@@ -1996,6 +2006,8 @@ public sealed unsafe partial class AutoshopEngine
                 ["rollbackAvailable"] = true,
                 ["preExistingProject"] = true
             };
+            if (buildWarnings.Count > 0)
+                failure["warnings"] = TxStrArray(buildWarnings);
             if (rawResult is JsonObject rawObj)
             {
                 if (rawObj.TryGetPropertyValue("compile", out JsonNode? compileNode) && compileNode != null)
@@ -2007,7 +2019,9 @@ public sealed unsafe partial class AutoshopEngine
             }
             return failure;
         }
-        return AttachBuildOutputDeclaration(rawResult, ws, buildTarget, preExistingProject, preBuildBackup);
+        JsonObject buildResult = AttachBuildOutputDeclaration(rawResult, ws, buildTarget, preExistingProject, preBuildBackup);
+        buildResult["warnings"] = TxStrArray(buildWarnings);
+        return buildResult;
         }
         catch (Exception ex) when (preExistingProject && preBuildBackup != null)
         {
@@ -2038,6 +2052,8 @@ public sealed unsafe partial class AutoshopEngine
             // ST_SERIES_NOT_SUPPORTED / ST_MODEL_NOT_FOUND raised by the build or compile phase.
             if (ex is ToolErrorException toolErr) failure["underlyingCode"] = toolErr.Code;
             failure["underlyingError"] = ex.Message;
+            if (buildWarnings.Count > 0)
+                failure["warnings"] = TxStrArray(buildWarnings);
             return failure;
         }
     }

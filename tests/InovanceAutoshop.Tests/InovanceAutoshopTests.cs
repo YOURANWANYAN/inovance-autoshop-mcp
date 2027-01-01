@@ -494,6 +494,70 @@ public class EndToEndMcpAndCompilerTests
     }
 
     [Fact]
+    public void LiveAutoShop_BuildProject_ReturnsStructInitValueWarnings()
+    {
+        var (codeDoc, _, _) = RunCli("autoshop_doctor");
+        if (codeDoc != 0) return;
+
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "inovance_build_warn_" + Guid.NewGuid().ToString("N"));
+        string outHcpp = Path.Combine(tmpRoot, "StructWarnProbe.hcpp");
+        try
+        {
+            Directory.CreateDirectory(tmpRoot);
+            var spec = new
+            {
+                projectPath = outHcpp,
+                model = "H5U",
+                description = "struct initValue warning pass-through",
+                compile = false,
+                structs = new object[]
+                {
+                    new
+                    {
+                        name = "ST_WarnProbe",
+                        members = new object[]
+                        {
+                            new { name = "iCount", dataType = "INT", initValue = "50" },
+                            new { name = "bFlag", dataType = "BOOL", initValue = "" }
+                        }
+                    }
+                },
+                pous = new object[]
+                {
+                    new
+                    {
+                        name = "MAIN",
+                        language = "LD",
+                        kind = "MAIN",
+                        networks = new object[]
+                        {
+                            new { comment = "main", il = "LD M8000\nOUT Y0" }
+                        }
+                    }
+                }
+            };
+
+            var (code, stdout, stderr) = RunCli("autoshop_build_project", spec);
+            Assert.True(code == 0, $"build_project failed: {stdout}\n{stderr}");
+            using var res = JsonDocument.Parse(stdout);
+            Assert.True(res.RootElement.GetProperty("ok").GetBoolean(), stdout);
+            JsonElement warnings = res.RootElement.GetProperty("warnings");
+            Assert.Equal(JsonValueKind.Array, warnings.ValueKind);
+            Assert.Equal(1, warnings.GetArrayLength());
+            string warning = warnings[0].GetString() ?? "";
+            Assert.StartsWith(StructMemberInitValuePolicy.WarningCode + ":", warning);
+            Assert.Contains("struct 'ST_WarnProbe'", warning);
+            Assert.Contains("member 'iCount'", warning);
+            Assert.DoesNotContain(warnings.EnumerateArray(), w => (w.GetString() ?? "").Contains("bFlag"));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpRoot))
+                Directory.Delete(tmpRoot, recursive: true);
+        }
+    }
+
+    [Fact]
     public void LiveAutoShop_H5U_MultiAxisFlagship_CompilesWithZeroErrors()
     {
         var (codeDoc, _, _) = RunCli("autoshop_doctor");

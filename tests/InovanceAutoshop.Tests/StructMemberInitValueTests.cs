@@ -75,5 +75,7 @@ public class StructMemberInitValueTests
         string buildStructsDescription = build!.InputSchema["properties"]!["structs"]!["description"]!.GetValue<string>();
         Assert.Contains("initValue", buildStructsDescription);
         Assert.Contains("ignored", buildStructsDescription, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("warnings", buildStructsDescription, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("STRUCT_MEMBER_INIT_VALUE_IGNORED", buildStructsDescription);
     }
 }

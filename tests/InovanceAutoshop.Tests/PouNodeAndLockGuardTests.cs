@@ -114,6 +114,29 @@ public class PouNodeAndLockGuardTests
     }
 
     [Fact]
+    public void ReviewRules_DuplicateHcpFileIdsFlagsPouNodeInvalid()
+    {
+        var model = new ProjectModel
+        {
+            HcpFileRecords = new List<HcpFileRecord>
+            {
+                new(1, 1, 0, "MAIN", "MAIN", "MAIN.LD", 0, "", "", ""),
+                new(1, 81, 7, "报警", "报警", "报警.FB", -1, "", "", ""),
+                new(3, 41, 3, "MAIN", "MAIN", "MAIN.mon", -1, "", "", "")
+            }
+        };
+
+        List<ReviewFinding> findings = ProjectReviewRules.Analyze(model, new[] { ReviewRuleIds.PouNodeInvalid });
+
+        ReviewFinding f = Assert.Single(findings);
+        Assert.Equal(ReviewRuleIds.PouNodeInvalid, f.RuleId);
+        Assert.Equal("warning", f.Severity);
+        Assert.Contains("Duplicate .hcp file id 1", f.Message);
+        Assert.Contains("MAIN.LD", f.Message);
+        Assert.Contains("报警.FB", f.Message);
+    }
+
+    [Fact]
     public void ReviewRules_MultipleMainNodesFlagsPouNodeInvalid()
     {
         var model = new ProjectModel

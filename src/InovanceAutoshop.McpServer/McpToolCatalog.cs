@@ -728,7 +728,7 @@ public static class McpToolCatalog
                     ["motionAxes"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of Motion Control axes (same schema as autoshop_configure_motion_axes)." },
                     ["etherCatCycleUs"] = Prop("integer", "Optional EtherCAT/motion task cycle in microseconds (default 2000)."),
                     ["enums"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of ENUM definitions (same schema as autoshop_upsert_enums)." },
-                    ["structs"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of STRUCT definitions (same schema as autoshop_upsert_structs; member 'initValue' is not persisted in AutoShop .stru and is ignored — set initial values on variables/FB instances instead)." },
+                    ["structs"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of STRUCT definitions (same schema as autoshop_upsert_structs; member 'initValue' is not persisted in AutoShop .stru and is ignored, with each ignored value returned in the build_project result's top-level 'warnings' as STRUCT_MEMBER_INIT_VALUE_IGNORED — set initial values on variables/FB instances instead)." },
                     ["variableTables"] = new JsonObject
                     {
                         ["type"] = "array",
