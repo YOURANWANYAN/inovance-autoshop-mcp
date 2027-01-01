@@ -2396,39 +2396,36 @@ public sealed unsafe partial class AutoshopEngine
     // Convert CLDBlock (2D block, type 14) objects produced by ConvIlToLd into native 1D elements:
     //  - regular application-instruction blocks -> CLDInst (type 5)
     //  - comparator contacts (LD=/AND=/OR=/...) -> native comparator-contact element (CreateLDElement type 10)
-    // Comparator contacts share the CLDBlock class but have a distinct vtable (0x6E0B4) as contacts;
-    // converting them to CLDInst breaks the ladder, so they use the type-10 template instead.
-    private static void ConvertLdBlocksToInlineInstructions(IntPtr pLd)
+    // Comparator contacts share the CLDBlock class but have a distinct vtable as contacts; converting
+    // them to CLDInst breaks the ladder, so they use the type-10 template instead.
+    // No RVA constant is used here: CList iteration is resolved from InterfaceMgr's decorated exports
+    // (GetProcAddress) and the reference vtables come from AutoShop's own element factory templates.
+    private void ConvertLdBlocksToInlineInstructions(IntPtr pLd)
     {
-        const long LdBlockVtableRva = 0x6C1BC;
-        const long LdInstVtableRva = 0x6E644;
-        const long LdCompareContactVtableRva = 0x6E0B4;
-        const int CompareContactElementKind = 10;
-        const int ElementSize = 192;
-        const int ElementTextOffset = 0x4C;
+        const int CompareContactElementKind = LadderCompareContactElementType;
 
-        long eeBase = 0;
-        foreach (System.Diagnostics.ProcessModule m in System.Diagnostics.Process.GetCurrentProcess().Modules)
-        {
-            if (m.ModuleName.Equals("ElementEntity.dll", StringComparison.OrdinalIgnoreCase))
-            {
-                eeBase = m.BaseAddress.ToInt64();
-                break;
-            }
-        }
-        if (eeBase == 0) return;
-
-        // CList<SmartPtr<CLDConnector>> methods are compiler-inlined MFC template code, so resolve
-        // them from the ElementEntity import table that AutoShop's own code uses.
-        IntPtr fnHeadPosPtr = Marshal.ReadIntPtr((IntPtr)(eeBase + 0x69098));
-        IntPtr fnNextPtr = Marshal.ReadIntPtr((IntPtr)(eeBase + 0x690A0));
+        IntPtr fnHeadPosPtr = GetProcAddress(_hIm, ClistHeadPosExportName);
+        IntPtr fnNextPtr = GetProcAddress(_hIm, ClistNextExportName);
         if (fnHeadPosPtr == IntPtr.Zero || fnNextPtr == IntPtr.Zero) return;
         var fnGetHeadPos = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)fnHeadPosPtr;
         var fnGetNext = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr*, IntPtr>)fnNextPtr;
 
+        // Reference vtables: factory templates for 1D instruction (kind 5, mode 0), 2D block
+        // (kind 5, mode 1) and comparator contact (kind 10, mode 0).
+        var fnCreateLdElement = (delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10);
+        IntPtr instRef = fnCreateLdElement(pLd, LadderInstElementType, 0);
+        IntPtr blockRef = fnCreateLdElement(pLd, LadderInstElementType, 1);
+        IntPtr cmpRef = fnCreateLdElement(pLd, CompareContactElementKind, 0);
+        if (instRef == IntPtr.Zero || blockRef == IntPtr.Zero || cmpRef == IntPtr.Zero) return;
+        IntPtr vtInst = Marshal.ReadIntPtr(instRef);
+        IntPtr vtBlock = Marshal.ReadIntPtr(blockRef);
+        IntPtr vtCmp = Marshal.ReadIntPtr(cmpRef);
+        if (vtInst == IntPtr.Zero || vtBlock == IntPtr.Zero || vtCmp == IntPtr.Zero
+            || vtInst == vtBlock || vtInst == vtCmp) return;
+
         var blocks = new List<IntPtr>();
         var compareBlocks = new List<IntPtr>();
-        IntPtr connList = pLd + 0x58;
+        IntPtr connList = pLd + LadderConnListOffset;
         IntPtr connPos = fnGetHeadPos(connList);
         int connGuard = 0;
         while (connPos != IntPtr.Zero && connGuard++ < 500)
@@ -2451,9 +2448,8 @@ public sealed unsafe partial class AutoshopEngine
                 IntPtr elem = elemHandle == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(elemHandle, 4);
                 if (elem == IntPtr.Zero) continue;
 
-                long vtRva = Marshal.ReadIntPtr(elem).ToInt64() - eeBase;
-                if (vtRva != LdBlockVtableRva) continue;
-                if (Marshal.ReadInt32(elem, 0x20) == CompareContactElementKind)
+                if (Marshal.ReadIntPtr(elem) != vtBlock) continue;
+                if (Marshal.ReadInt32(elem, LadderElementTypeOffset) == CompareContactElementKind)
                     compareBlocks.Add(elem);
                 else if (IsInlineConvertibleInstructionBlock(elem))
                     blocks.Add(elem);
@@ -2463,51 +2459,43 @@ public sealed unsafe partial class AutoshopEngine
 
         // +0x04 is the per-POU element ordinal/ID; forcing a constant value makes elements collide
         // when a POU has multiple networks and corrupts the saved connector/network order.
-        int[] preservedOffsets = { 0x04, 0x1C, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, ElementTextOffset };
+        int[] preservedOffsets = { 0x04, 0x1C, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, LadderTextOffset };
 
-        if (blocks.Count > 0)
+        if (blocks.Count > 0 && Marshal.ReadIntPtr(instRef) == vtInst)
         {
-            IntPtr instTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, 5, 0);
-            if (instTemplate != IntPtr.Zero && Marshal.ReadIntPtr(instTemplate).ToInt64() - eeBase == LdInstVtableRva)
+            byte[] templateBytes = new byte[LadderElementSize];
+            Marshal.Copy(instRef, templateBytes, 0, LadderElementSize);
+            foreach (IntPtr block in blocks)
             {
-                byte[] templateBytes = new byte[ElementSize];
-                Marshal.Copy(instTemplate, templateBytes, 0, ElementSize);
-                foreach (IntPtr block in blocks)
-                {
-                    byte[] blockBytes = new byte[ElementSize];
-                    Marshal.Copy(block, blockBytes, 0, ElementSize);
-                    Marshal.Copy(templateBytes, 0, block, ElementSize);
-                    foreach (int off in preservedOffsets)
-                        Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
-                    // Preserve source topology/scalar flags as well: in multi-contact rungs these
-                    // can be 6/0 (not always 1/1); forcing constants breaks following elements.
-                    Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
-                    Marshal.WriteInt32(block, 0x28, BitConverter.ToInt32(blockBytes, 0x28));
-                }
+                byte[] blockBytes = new byte[LadderElementSize];
+                Marshal.Copy(block, blockBytes, 0, LadderElementSize);
+                Marshal.Copy(templateBytes, 0, block, LadderElementSize);
+                foreach (int off in preservedOffsets)
+                    Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
+                // Preserve source topology/scalar flags as well: in multi-contact rungs these
+                // can be 6/0 (not always 1/1); forcing constants breaks following elements.
+                Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
+                Marshal.WriteInt32(block, 0x28, BitConverter.ToInt32(blockBytes, 0x28));
             }
         }
 
-        if (compareBlocks.Count > 0)
+        if (compareBlocks.Count > 0 && Marshal.ReadIntPtr(cmpRef) == vtCmp)
         {
-            IntPtr compareTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, 10, 0);
-            if (compareTemplate != IntPtr.Zero && Marshal.ReadIntPtr(compareTemplate).ToInt64() - eeBase == LdCompareContactVtableRva)
+            byte[] templateBytes = new byte[LadderElementSize];
+            Marshal.Copy(cmpRef, templateBytes, 0, LadderElementSize);
+            foreach (IntPtr block in compareBlocks)
             {
-                byte[] templateBytes = new byte[ElementSize];
-                Marshal.Copy(compareTemplate, templateBytes, 0, ElementSize);
-                foreach (IntPtr block in compareBlocks)
-                {
-                    byte[] blockBytes = new byte[ElementSize];
-                    Marshal.Copy(block, blockBytes, 0, ElementSize);
-                    Marshal.Copy(templateBytes, 0, block, ElementSize);
-                    // Comparator contacts use their source scalar state: +0x08 distinguishes leading
-                    // LD= contact (0) from serial AND= contact (1); forcing 0 breaks AND=/OR= networks.
-                    // Preserve +0x28 too: in branched rungs (MPS/MRD/MPP) it encodes topology flags;
-                    // dropping it makes ConvLdToIl fail on networks such as AND= comparisons.
-                    Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
-                    Marshal.WriteInt32(block, 0x28, BitConverter.ToInt32(blockBytes, 0x28));
-                    foreach (int off in preservedOffsets)
-                        Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
-                }
+                byte[] blockBytes = new byte[LadderElementSize];
+                Marshal.Copy(block, blockBytes, 0, LadderElementSize);
+                Marshal.Copy(templateBytes, 0, block, LadderElementSize);
+                // Comparator contacts use their source scalar state: +0x08 distinguishes leading
+                // LD= contact (0) from serial AND= contact (1); forcing 0 breaks AND=/OR= networks.
+                // Preserve +0x28 too: in branched rungs (MPS/MRD/MPP) it encodes topology flags;
+                // dropping it makes ConvLdToIl fail on networks such as AND= comparisons.
+                Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
+                Marshal.WriteInt32(block, 0x28, BitConverter.ToInt32(blockBytes, 0x28));
+                foreach (int off in preservedOffsets)
+                    Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
             }
         }
     }

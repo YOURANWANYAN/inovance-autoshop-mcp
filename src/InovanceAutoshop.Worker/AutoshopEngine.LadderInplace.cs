@@ -18,14 +18,16 @@ namespace InovanceAutoshop.Worker;
 public sealed unsafe partial class AutoshopEngine
 {
     private const string LadderInplaceAction = "convert_ladder_inplace";
-    // ElementEntity.dll shipped with AutoShop 4.12.0 (2026-11-03). All vtable RVAs / IAT RVAs below were
-    // reverse-engineered against exactly this binary; any other build must fail closed.
+    // ElementEntity.dll shipped with AutoShop 4.12.0 (2026-11-03) is still gated by sha256 below.
+    // No vtable/IAT RVA is hard-bound any more: both native anchors are resolved at runtime by name:
+    //  - CList<SmartPtr<CLDElement>> iteration: InterfaceMgr.dll exports GetHeadPosition / GetNext
+    //    (decorated C++ names), resolved with GetProcAddress instead of reading ElementEntity's IAT;
+    //  - ladder element vtables: taken from AutoShop's own element factory CreateCorrespondElem(kind, mode)
+    //    (1D CLDInst/CLDCompare and 2D CLDBlock templates), then compared by pointer identity.
     private const string VerifiedElementEntitySha256 = "7601b9ec305992efa78cc756bf715fd4264c1f0bf36fa8770d550f57d7924734";
-    private const long LadderBlock2dVtableRva = 0x6C1BC;
-    private const long LadderInst1dVtableRva = 0x6E644;
-    private const long LadderCompareContactVtableRva = 0x6E0B4;
-    private const long LadderIatHeadPosRva = 0x69098;
-    private const long LadderIatNextRva = 0x690A0;
+    private const string ClistHeadPosExportName = "?GetHeadPosition@?$CList@V?$SmartPtr@VCLDElement@@@Smart_ptr@@AAV12@@@QBEPAU__POSITION@@XZ";
+    private const string ClistNextExportName = "?GetNext@?$CList@V?$SmartPtr@VCLDElement@@@Smart_ptr@@AAV12@@@QAEAAV?$SmartPtr@VCLDElement@@@Smart_ptr@@AAPAU__POSITION@@@Z";
+    private const string CreateCorrespondElemExportName = "?CreateCorrespondElem@CLDData@@SAPAVCLDElement@@W4EnumElemType@CLDElementVar@@H@Z";
     private const int LadderElementSize = 192;
     private const int LadderConnListOffset = 0x58;
     private const int LadderElementTypeOffset = 0x20;
@@ -60,12 +62,20 @@ public sealed unsafe partial class AutoshopEngine
         public IntPtr FnNext { get; init; }
         public long FnHeadPosRva { get; init; }
         public long FnNextRva { get; init; }
+        // Element vtables resolved at runtime from AutoShop's own element factory templates.
+        public IntPtr VtBlock2d { get; init; }
+        public IntPtr VtInst1d { get; init; }
+        public IntPtr VtCompareContact { get; init; }
+        public long VtBlock2dRva => VtBlock2d.ToInt64() - EeBase;
+        public long VtInst1dRva => VtInst1d.ToInt64() - EeBase;
+        public long VtCompareContactRva => VtCompareContact.ToInt64() - EeBase;
     }
 
     private sealed class LadderElementRef
     {
         public IntPtr Ptr { get; init; }
         public IntPtr Handle { get; init; }
+        public IntPtr Vt { get; init; }
         public int Conn { get; init; }
         public int Elem { get; init; }
         public long VtRva { get; init; }
@@ -182,18 +192,59 @@ public sealed unsafe partial class AutoshopEngine
                 sha = new string('0', 64) + " (simulated by INOVANCE_MCP_FAULT=version_mismatch)";
             throw new LadderInplaceException(
                 "E_NATIVE_VERSION_MISMATCH",
-                $"ElementEntity.dll 版本未被验证（sha256={sha}，期望 {VerifiedElementEntitySha256}）。原生 vtable/IAT 偏移仅对该构建验证过，已安全中止且未写入任何文件。",
-                "升级 AutoShop 后需按新 ElementEntity.dll 重新逆向并更新 VerifiedElementEntitySha256 与 vtable/IAT RVA 常量。");
+                $"ElementEntity.dll 版本未被验证（sha256={sha}，期望 {VerifiedElementEntitySha256}）。原生转换仅对该构建验证过，已安全中止且未写入任何文件。",
+                "升级 AutoShop 后需重新验证 ElementEntity.dll 并更新 VerifiedElementEntitySha256（元素 vtable 与 CList 遍历现已按工厂模板/导出名动态解析，无需再更新 RVA 常量）。");
         }
 
         long eeBase = eeMod.BaseAddress.ToInt64();
-        IntPtr fnHead = Marshal.ReadIntPtr((IntPtr)(eeBase + LadderIatHeadPosRva));
-        IntPtr fnNext = Marshal.ReadIntPtr((IntPtr)(eeBase + LadderIatNextRva));
+
+        // CList<SmartPtr<CLDElement>> iteration: InterfaceMgr.dll exports these decorated members, so
+        // resolve them by name (GetProcAddress) instead of reading ElementEntity's IAT slots by RVA.
+        IntPtr fnHead = GetProcAddress(_hIm, ClistHeadPosExportName);
+        IntPtr fnNext = GetProcAddress(_hIm, ClistNextExportName);
         if (fnHead == IntPtr.Zero || fnNext == IntPtr.Zero || !IsAddressInLoadedModule(fnHead) || !IsAddressInLoadedModule(fnNext))
         {
             throw new LadderInplaceException(
                 "E_NATIVE_IAT_MISMATCH",
-                "ElementEntity.dll 的 CList 导入槽（0x69098/0x690A0）为空或未指向已加载模块代码，原生遍历不可用，已安全中止。");
+                "InterfaceMgr.dll 未导出 CList<SmartPtr<CLDElement>>::GetHeadPosition / GetNext（或解析地址不在已加载模块内），原生遍历不可用，已安全中止。",
+                "确认 InterfaceMgr.dll 与 ElementEntity.dll 来自同一 AutoShop 安装目录。");
+        }
+
+        // Element vtables come from AutoShop's own element factory instead of RVA constants:
+        // CreateCorrespondElem(kind, mode) returns a fresh CLDInst (kind 5, mode 0), CLDBlock
+        // (mode 1, both kinds) or CLDCompare (kind 10, mode 0); its vtable pointer is then the
+        // canonical identity every comparison below uses.
+        IntPtr fnCreateElemPtr = GetProcAddress(_hIm, CreateCorrespondElemExportName);
+        if (fnCreateElemPtr == IntPtr.Zero)
+        {
+            throw new LadderInplaceException(
+                "E_NATIVE_TEMPLATE_MISMATCH",
+                "InterfaceMgr.dll 未导出 CLDData::CreateCorrespondElem，无法确定梯形图元素 vtable，已中止且未写入任何文件。");
+        }
+        var fnCreateElem = (delegate* unmanaged[Cdecl]<int, int, IntPtr>)fnCreateElemPtr;
+        IntPtr tplInst1d = fnCreateElem(LadderInstElementType, 0);
+        IntPtr tplBlock2d = fnCreateElem(LadderInstElementType, 1);
+        IntPtr tplCmp1d = fnCreateElem(LadderCompareContactElementType, 0);
+        IntPtr tplBlock2dCmp = fnCreateElem(LadderCompareContactElementType, 1);
+        if (tplInst1d == IntPtr.Zero || tplBlock2d == IntPtr.Zero || tplCmp1d == IntPtr.Zero || tplBlock2dCmp == IntPtr.Zero)
+        {
+            throw new LadderInplaceException(
+                "E_NATIVE_TEMPLATE_MISMATCH",
+                $"元素工厂 CreateCorrespondElem 返回空模板（1d={tplInst1d != IntPtr.Zero}, 2d={tplBlock2d != IntPtr.Zero}, cmp1d={tplCmp1d != IntPtr.Zero}, cmp2d={tplBlock2dCmp != IntPtr.Zero}），已中止且未写入任何文件。");
+        }
+        IntPtr vtInst1d = Marshal.ReadIntPtr(tplInst1d);
+        IntPtr vtBlock2d = Marshal.ReadIntPtr(tplBlock2d);
+        IntPtr vtCmp1d = Marshal.ReadIntPtr(tplCmp1d);
+        IntPtr vtBlock2dCmp = Marshal.ReadIntPtr(tplBlock2dCmp);
+        bool VtInEe(IntPtr p) => p.ToInt64() >= eeBase && p.ToInt64() < eeBase + eeMod.ModuleMemorySize;
+        if (!VtInEe(vtInst1d) || !VtInEe(vtBlock2d) || !VtInEe(vtCmp1d) || !VtInEe(vtBlock2dCmp)
+            || vtInst1d == vtBlock2d || vtInst1d == vtCmp1d || vtBlock2d != vtBlock2dCmp
+            || Marshal.ReadInt32(tplInst1d, LadderElementTypeOffset) != LadderInstElementType
+            || Marshal.ReadInt32(tplCmp1d, LadderElementTypeOffset) != LadderCompareContactElementType)
+        {
+            throw new LadderInplaceException(
+                "E_NATIVE_TEMPLATE_MISMATCH",
+                $"元素工厂返回的模板未通过结构自检（vt1d=0x{vtInst1d.ToInt64() - eeBase:X}, vt2d=0x{vtBlock2d.ToInt64() - eeBase:X}, vtCmp=0x{vtCmp1d.ToInt64() - eeBase:X}, vt2dCmp=0x{vtBlock2dCmp.ToInt64() - eeBase:X}），已中止且未写入任何文件。");
         }
 
         return new LadderNativeEnv
@@ -204,9 +255,23 @@ public sealed unsafe partial class AutoshopEngine
             AutoShopVersion = AutoShopVersion,
             FnHeadPos = fnHead,
             FnNext = fnNext,
-            FnHeadPosRva = LadderIatHeadPosRva,
-            FnNextRva = LadderIatNextRva
+            FnHeadPosRva = RvaOfLoadedFunction(fnHead),
+            FnNextRva = RvaOfLoadedFunction(fnNext),
+            VtBlock2d = vtBlock2d,
+            VtInst1d = vtInst1d,
+            VtCompareContact = vtCmp1d
         };
+    }
+
+    private static long RvaOfLoadedFunction(IntPtr addr)
+    {
+        long a = addr.ToInt64();
+        foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
+        {
+            long b = m.BaseAddress.ToInt64();
+            if (a >= b && a < b + m.ModuleMemorySize) return a - b;
+        }
+        return 0;
     }
 
     private static bool IsAddressInLoadedModule(IntPtr addr)
@@ -265,9 +330,10 @@ public sealed unsafe partial class AutoshopEngine
                     IntPtr elemHandle = Marshal.ReadIntPtr(elemSlot);
                     IntPtr elem = elemHandle == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(elemHandle, 4);
                     if (elem == IntPtr.Zero) continue;
-                    long vtRva = Marshal.ReadIntPtr(elem).ToInt64() - env.EeBase;
+                    IntPtr vt = Marshal.ReadIntPtr(elem);
+                    long vtRva = vt.ToInt64() - env.EeBase;
                     int type = Marshal.ReadInt32(elem, LadderElementTypeOffset);
-                    result.Add(new LadderElementRef { Ptr = elem, Handle = elemHandle, Conn = connIdx, Elem = elemIdx, VtRva = vtRva, Type = type });
+                    result.Add(new LadderElementRef { Ptr = elem, Handle = elemHandle, Vt = vt, Conn = connIdx, Elem = elemIdx, VtRva = vtRva, Type = type });
                     elemIdx++;
                 }
             }
@@ -317,8 +383,8 @@ public sealed unsafe partial class AutoshopEngine
         {
             string vtKey = "0x" + e.VtRva.ToString("X");
             snap.VtCounts[vtKey] = snap.VtCounts.TryGetValue(vtKey, out int c) ? c + 1 : 1;
-            if (e.VtRva == LadderBlock2dVtableRva) snap.TwoDBlocks++;
-            if (e.VtRva == LadderCompareContactVtableRva) snap.CompareContacts++;
+            if (e.Vt == env.VtBlock2d) snap.TwoDBlocks++;
+            if (e.Vt == env.VtCompareContact) snap.CompareContacts++;
 
             int f4 = Marshal.ReadInt32(e.Ptr, 0x04);
             int f8 = Marshal.ReadInt32(e.Ptr, 0x08);
@@ -505,11 +571,11 @@ public sealed unsafe partial class AutoshopEngine
         {
             foreach (var e in elems)
             {
-                if (e.VtRva != LadderCompareContactVtableRva && e.VtRva != LadderInst1dVtableRva) continue;
+                if (e.Vt != env.VtCompareContact && e.Vt != env.VtInst1d) continue;
                 string text = ReadLadderElementText(e.Ptr);
                 if (string.IsNullOrWhiteSpace(text)) continue;
                 int origW = Math.Max(2, (int)Marshal.ReadInt16(e.Ptr, LadderGeometryOffset));
-                if (e.VtRva == LadderCompareContactVtableRva)
+                if (e.Vt == env.VtCompareContact)
                 {
                     plan.Items.Add(new LadderConvertItem
                     {
@@ -541,7 +607,7 @@ public sealed unsafe partial class AutoshopEngine
         }
         foreach (var e in elems)
         {
-            if (e.VtRva != LadderBlock2dVtableRva) continue;
+            if (e.Vt != env.VtBlock2d) continue;
             string text = ReadLadderElementText(e.Ptr);
             // Keep the block's original cell width: shrinking it (e.g. LD<> 4 -> 3 by a width
             // formula) made ConvertLdToIl return empty IL on reopen, while height 2 alone is safe
@@ -657,7 +723,7 @@ public sealed unsafe partial class AutoshopEngine
             int height = 0;
             foreach (var e in EnumerateLadderElements(pProbe, env, out _))
             {
-                if (e.VtRva != LadderBlock2dVtableRva || e.Type != kind) continue;
+                if (e.Vt != env.VtBlock2d || e.Type != kind) continue;
                 int h = Marshal.ReadInt16(e.Ptr, LadderGeometryOffset + 2);
                 if (h < 4) continue;
                 string et = ReadLadderElementText(e.Ptr);
@@ -687,7 +753,7 @@ public sealed unsafe partial class AutoshopEngine
         IntPtr fallback = IntPtr.Zero;
         foreach (var h in EnumerateLadderElements(pHelper, env, out _))
         {
-            if (h.VtRva != LadderBlock2dVtableRva || h.Type != kind) continue;
+            if (h.Vt != env.VtBlock2d || h.Type != kind) continue;
             if (fallback == IntPtr.Zero) fallback = h.Ptr;
             string ht = ReadLadderElementText(h.Ptr);
             if (string.Equals(ht, text, StringComparison.OrdinalIgnoreCase) || NormLadderBlockText(ht) == NormLadderBlockText(text))
@@ -710,7 +776,7 @@ public sealed unsafe partial class AutoshopEngine
         foreach (var item in plan.Items)
         {
             int kind = item.Kind == "compareContact" ? LadderCompareContactElementType : LadderInstElementType;
-            long wantVt = item.Kind == "compareContact" ? LadderCompareContactVtableRva : LadderInst1dVtableRva;
+            long wantVt = item.Kind == "compareContact" ? env.VtCompareContactRva : env.VtInst1dRva;
             IntPtr fresh = fnCreateLdElement(pLd, kind, 0);
             long vt = fresh == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(fresh).ToInt64() - env.EeBase;
             if (fresh == IntPtr.Zero || vt != wantVt)
@@ -761,11 +827,11 @@ public sealed unsafe partial class AutoshopEngine
     {
         var fnCreateLdElement = (delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10);
         IntPtr freshTemplate = fnCreateLdElement(pLd, LadderInstElementType, 1);
-        if (freshTemplate == IntPtr.Zero || Marshal.ReadIntPtr(freshTemplate).ToInt64() - env.EeBase != LadderBlock2dVtableRva)
+        if (freshTemplate == IntPtr.Zero || Marshal.ReadIntPtr(freshTemplate).ToInt64() - env.EeBase != env.VtBlock2dRva)
         {
             long vt = freshTemplate == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(freshTemplate).ToInt64() - env.EeBase;
             throw new LadderInplaceException("E_NATIVE_TEMPLATE_MISMATCH",
-                $"二维块模板类型校验失败（期望 vtable RVA 0x{LadderBlock2dVtableRva:X}，实际 0x{vt:X}），已中止且未修改任何元素。");
+                $"二维块模板类型校验失败（期望 vtable RVA 0x{env.VtBlock2dRva:X}，实际 0x{vt:X}），已中止且未修改任何元素。");
         }
 
         // donor scratch LDs (and the real 2D heights) come from the per-instruction probe
@@ -792,7 +858,7 @@ public sealed unsafe partial class AutoshopEngine
             int kind = item.Kind == "compareContact" ? LadderCompareContactElementType : LadderInstElementType;
             IntPtr donor = FindDonor(kind, item.Text);
             IntPtr fresh = fnCreateLdElement(pLd, kind, 1);
-            if (fresh == IntPtr.Zero || Marshal.ReadIntPtr(fresh).ToInt64() - env.EeBase != LadderBlock2dVtableRva)
+            if (fresh == IntPtr.Zero || Marshal.ReadIntPtr(fresh).ToInt64() - env.EeBase != env.VtBlock2dRva)
             {
                 long vt = fresh == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(fresh).ToInt64() - env.EeBase;
                 throw new LadderInplaceException("E_NATIVE_TEMPLATE_MISMATCH",
@@ -825,7 +891,7 @@ public sealed unsafe partial class AutoshopEngine
             convertedOut.Add(new
             {
                 conn = item.Conn, elem = item.Elem, kind = item.Kind,
-                oldVtRva = item.OldVtRva, newVtRva = "0x" + LadderBlock2dVtableRva.ToString("X"),
+                oldVtRva = item.OldVtRva, newVtRva = "0x" + env.VtBlock2dRva.ToString("X"),
                 newType = kind, text = item.Text,
                 width = (int)Marshal.ReadInt16(fresh, LadderGeometryOffset),
                 height = (int)Marshal.ReadInt16(fresh, LadderGeometryOffset + 2)
@@ -1189,12 +1255,20 @@ public sealed unsafe partial class AutoshopEngine
                 elementEntityPath = env.ElementEntityPath,
                 elementEntitySha256 = env.ElementEntitySha256,
                 elementEntityMatchesVerified = true,
-                clistIatRvas = new[] { "0x" + env.FnHeadPosRva.ToString("X"), "0x" + env.FnNextRva.ToString("X") },
+                clistImports = new
+                {
+                    module = "InterfaceMgr.dll",
+                    resolvedBy = "GetProcAddress(decorated export name)",
+                    getHeadPosition = ClistHeadPosExportName,
+                    getNext = ClistNextExportName,
+                    rvas = new[] { "0x" + env.FnHeadPosRva.ToString("X"), "0x" + env.FnNextRva.ToString("X") }
+                },
+                vtableSource = "CLDData::CreateCorrespondElem(kind, mode) factory templates (runtime-derived, fail-closed on structural self-check)",
                 verifiedVtableRvas = new Dictionary<string, string>
                 {
-                    ["2dBlock"] = "0x" + LadderBlock2dVtableRva.ToString("X"),
-                    ["1dInstruction"] = "0x" + LadderInst1dVtableRva.ToString("X"),
-                    ["compareContact"] = "0x" + LadderCompareContactVtableRva.ToString("X")
+                    ["2dBlock"] = "0x" + env.VtBlock2dRva.ToString("X"),
+                    ["1dInstruction"] = "0x" + env.VtInst1dRva.ToString("X"),
+                    ["compareContact"] = "0x" + env.VtCompareContactRva.ToString("X")
                 }
             },
             summary = new
@@ -1444,9 +1518,9 @@ public sealed unsafe partial class AutoshopEngine
 
         bool stbsNonEmptyAfter = afterSnap.Stbs.All(s => s.Found && s.CodeLen > 0) || afterSnap.Stbs.Count == 0;
         checks.Add(("stbsNonEmpty", stbsNonEmptyAfter, $"{afterSnap.Stbs.Count(s => s.CodeLen == 0)} empty"));
-        string instVt = "0x" + LadderInst1dVtableRva.ToString("X");
-        string cmpVt = "0x" + LadderCompareContactVtableRva.ToString("X");
-        string blockVt = "0x" + LadderBlock2dVtableRva.ToString("X");
+        string instVt = "0x" + env.VtInst1dRva.ToString("X");
+        string cmpVt = "0x" + env.VtCompareContactRva.ToString("X");
+        string blockVt = "0x" + env.VtBlock2dRva.ToString("X");
         int instBefore = beforeSnap.VtCounts.TryGetValue(instVt, out int ib) ? ib : 0;
         int cmpBefore = beforeSnap.VtCounts.TryGetValue(cmpVt, out int cb) ? cb : 0;
         int actualInstAfter = afterSnap.VtCounts.TryGetValue(instVt, out int ia) ? ia : 0;
