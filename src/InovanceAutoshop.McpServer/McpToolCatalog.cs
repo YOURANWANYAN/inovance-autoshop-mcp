@@ -690,11 +690,13 @@ public static class McpToolCatalog
             new(
                 "autoshop_compile_project",
                 "compile_project",
-                "Run AutoShop's 100% native headless compiler pipeline (CSTCompiler + CH530Compiler + LLVM StLang.exe + ld.lld.exe with live Motion Axis callback for H5U/Easy; CH123UCompiler for H3U/H2U/H1U) with zero GUI windows. Returns error/warning diagnostics, exact ST/LD line numbers, step/memory statistics, and generated .prg artifacts.",
+                "Run AutoShop's 100% native headless compiler pipeline (CSTCompiler + CH530Compiler + LLVM StLang.exe + ld.lld.exe with live Motion Axis callback for H5U/Easy; CH123UCompiler for H3U/H2U/H1U) with zero GUI windows. Returns error/warning diagnostics, exact ST/LD line numbers, step/memory statistics, and generated .prg artifacts. Compilation runs in a temp shadow copy (the source project is not rewritten); returned artifact paths are relative to that copy and are discarded unless keepArtifacts=true, which copies Output.prg / userprog.prg / Compile/** into <projectDir>\\<artifactFolder>\\ (default B_AI) after a successful compile, backing up overwritten files to artifact-backups and returning keptArtifacts/artifactManifest. For H530 models whose series is outside the ST registration whitelist (Easy500Series/Easy300Series/H5USeries/ITU7000Series) the call fails with code ST_SERIES_NOT_SUPPORTED instead of silently skipping registration.",
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Absolute path to the .hcpp or .hcp project."),
-                    ["packHcpp"] = Prop("boolean", "Optional override for .hcpp repacking after compile.")
+                    ["packHcpp"] = Prop("boolean", "Optional override for .hcpp repacking after compile."),
+                    ["keepArtifacts"] = Prop("boolean", "Default false: shadow copy is deleted after compile and nothing is written to the project. true: on a successful compile copy Output.prg / userprog.prg / Compile/** into <projectDir>\\<artifactFolder>\\ and return keptArtifacts + artifactManifest + artifactLogPath (existing files there are backed up to artifact-backups first)."),
+                    ["artifactFolder"] = Prop("string", "Folder name inside the project directory used when keepArtifacts=true (default 'B_AI'; renamable). Must be a single folder name: no path separators, drive/UNC prefix, '.'/'..', wildcards, trailing dot/space, reserved Windows device names, or reserved project folders (Compile/Temp/STTemp). Ignored when keepArtifacts is false.")
                 }, ["projectPath"])
             ),
             new(

@@ -1132,7 +1132,7 @@ public sealed unsafe partial class AutoshopEngine
     // Headless compile helpers: shadow workspace, ECAM registration
     // =========================================================================
 
-    private static void CopyProjectForShadowCompile(string srcDir, string dstDir)
+    private static void CopyProjectForShadowCompile(string srcDir, string dstDir, string? artifactFolder = null)
     {
         Directory.CreateDirectory(dstDir);
         foreach (string file in Directory.EnumerateFiles(srcDir, "*", SearchOption.TopDirectoryOnly))
@@ -1145,9 +1145,7 @@ public sealed unsafe partial class AutoshopEngine
         foreach (string dir in Directory.EnumerateDirectories(srcDir, "*", SearchOption.TopDirectoryOnly))
         {
             string name = Path.GetFileName(dir);
-            if (name.Equals("Compile", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("Temp", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("STTemp", StringComparison.OrdinalIgnoreCase))
+            if (CompileArtifactPolicy.IsShadowSkippedDirectory(name, artifactFolder))
                 continue;
             CopyDirectoryRecursive(dir, Path.Combine(dstDir, name));
         }

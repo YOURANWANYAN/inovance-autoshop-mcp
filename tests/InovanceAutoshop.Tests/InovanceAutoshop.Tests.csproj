@@ -25,6 +25,7 @@
     <Compile Include="..\..\src\InovanceAutoshop.Worker\ProjectVerifyRules.cs" Link="Shared\ProjectVerifyRules.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\ProjectTransactionRules.cs" Link="Shared\ProjectTransactionRules.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\CaptureScrollDeadline.cs" Link="Shared\CaptureScrollDeadline.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\CompileArtifactPolicy.cs" Link="Shared\CompileArtifactPolicy.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\AutoshopEngine.GuiCapturePng.cs" Link="Shared\AutoshopEngine.GuiCapturePng.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.McpServer\McpToolCatalog.cs" Link="Shared\McpToolCatalog.cs" />
   </ItemGroup>

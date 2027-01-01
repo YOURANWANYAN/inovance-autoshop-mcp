@@ -310,13 +310,15 @@ public sealed unsafe partial class AutoshopEngine
         }
         catch (Exception ex)
         {
-            return new
+            var err = new JsonObject
             {
-                ok = false,
-                action,
-                error = ex.Message,
-                interceptedDialogs = InterceptedMessageBoxes.ToArray()
+                ["ok"] = false,
+                ["action"] = action,
+                ["error"] = ex.Message,
+                ["interceptedDialogs"] = JsonSerializer.SerializeToNode(InterceptedMessageBoxes.ToArray(), Program.WireJson)
             };
+            if (ex is ToolErrorException toolErr) err["code"] = toolErr.Code;
+            return err;
         }
         finally
         {
@@ -1429,13 +1431,18 @@ public sealed unsafe partial class AutoshopEngine
     {
         string projectPath = RequireStr(args, "projectPath");
         bool? packOverride = GetNullableBool(args, "packHcpp");
+        bool keepArtifacts = GetBool(args, "keepArtifacts", defaultValue: false);
+        string artifactFolder = CompileArtifactPolicy.DefaultArtifactFolder;
+        if (keepArtifacts &&
+            !CompileArtifactPolicy.TryNormalizeFolderName(GetStr(args, "artifactFolder"), out artifactFolder, out string? folderError))
+            throw new ToolErrorException(TransactionCodes.InvalidArgument, folderError!);
 
         ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: packOverride);
         string shadowDir = Path.Combine(Path.GetTempPath(), "InovanceAutoshopCompileShadow_" + Guid.NewGuid().ToString("N"));
         string oldCwd = Directory.GetCurrentDirectory();
         try
         {
-            CopyProjectForShadowCompile(ws.ProjectDir, shadowDir);
+            CopyProjectForShadowCompile(ws.ProjectDir, shadowDir, artifactFolder);
             string shadowHcp = Path.Combine(shadowDir, Path.GetFileName(ws.HcpPath));
             var shadowWs = new ProjectWorkspaceContext
             {
@@ -1446,11 +1453,12 @@ public sealed unsafe partial class AutoshopEngine
                 AutoPackHcpp = false
             };
             object compileRes = RunNativeCompileCore(shadowWs);
-            var node = JsonSerializer.SerializeToNode(compileRes, Program.WireJson) as System.Text.Json.Nodes.JsonObject;
+            var node = JsonSerializer.SerializeToNode(compileRes, Program.WireJson) as JsonObject;
             if (node != null)
             {
                 node["hcpPath"] = ws.HcpPath;
                 node["hcppPath"] = null;
+                if (keepArtifacts) AttachKeptArtifacts(node, ws.ProjectDir, shadowDir, artifactFolder);
                 return node;
             }
             return compileRes;
@@ -1460,6 +1468,74 @@ public sealed unsafe partial class AutoshopEngine
             try { Directory.SetCurrentDirectory(oldCwd); } catch { }
             try { if (Directory.Exists(shadowDir)) Directory.Delete(shadowDir, recursive: true); } catch { }
         }
+    }
+
+    // Copies compiler outputs produced in the shadow directory into <projectDir>\<artifactFolder>\
+    // (default B_AI) so nothing is scattered into the project root. Existing files inside that folder
+    // are backed up to artifact-backups first; the result carries keptArtifacts + artifactManifest.
+    private static void AttachKeptArtifacts(JsonObject node, string projectDir, string shadowDir, string artifactFolder)
+    {
+        bool compileOk = node["ok"] is JsonValue okValue && okValue.TryGetValue<bool>(out bool okFlag) && okFlag;
+        node["keepArtifacts"] = true;
+        node["artifactFolder"] = artifactFolder;
+        if (!compileOk)
+        {
+            node["keptArtifacts"] = new JsonArray();
+            node["keepArtifactsSkipped"] = "compile_failed: artifacts are only kept when the native compile succeeds.";
+            return;
+        }
+
+        string artifactDir = Path.Combine(projectDir, artifactFolder);
+        var store = new TransactionStore();
+        var records = new List<ArtifactWriteRecord>();
+        var kept = new JsonArray();
+        foreach (string rel in CompileArtifactPolicy.CollectArtifactRelativePaths(shadowDir))
+        {
+            string source = Path.Combine(shadowDir, rel.Replace('/', Path.DirectorySeparatorChar));
+            string target = Path.Combine(artifactDir, rel.Replace('/', Path.DirectorySeparatorChar));
+            ArtifactWriteResult write = ArtifactOutputs.WriteBytes(store, target, File.ReadAllBytes(source), overwrite: true);
+            if (!write.Ok)
+            {
+                node["ok"] = false;
+                node["code"] = write.Code;
+                node["error"] = write.Error;
+                node["artifactDir"] = artifactDir;
+                node["keptArtifacts"] = kept;
+                node["failedArtifact"] = rel;
+                node["artifactManifest"] = ArtifactOutputs.BuildManifest(records, allowInsideProject: true);
+                return;
+            }
+            ArtifactWriteRecord rec = write.Record;
+            records.Add(rec);
+            var item = new JsonObject
+            {
+                ["relativePath"] = rel,
+                ["path"] = rec.Path,
+                ["sizeBytes"] = rec.SizeBytes,
+                ["sha256"] = rec.Sha256,
+                ["overwritten"] = rec.Overwritten
+            };
+            if (rec.Overwritten)
+            {
+                item["backupId"] = rec.BackupId;
+                item["backupPath"] = rec.BackupPath;
+                item["sha256Before"] = rec.Sha256Before;
+            }
+            kept.Add(item);
+        }
+        string artifactLogPath = store.WriteCommitLog("artifact", new
+        {
+            kind = "compile-keep-artifacts",
+            tool = "compile_project",
+            artifactFolder,
+            artifactDir,
+            records,
+            writtenUtc = DateTime.UtcNow.ToString("o")
+        });
+        node["artifactDir"] = artifactDir;
+        node["keptArtifacts"] = kept;
+        node["artifactManifest"] = ArtifactOutputs.BuildManifest(records, allowInsideProject: true);
+        node["artifactLogPath"] = artifactLogPath;
     }
 
     private object RunNativeCompileCore(ProjectWorkspaceContext ws)

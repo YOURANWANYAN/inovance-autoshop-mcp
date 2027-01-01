@@ -16,11 +16,18 @@ public sealed unsafe partial class AutoshopEngine
         if (supportsSt == null || supportsSt(MakeByValCStringW(model)) != 0) return;
 
         string path = Path.Combine(AutoShopDir, "xml", "PlcSeriesModel.xml");
-        if (!File.Exists(path)) return;
+        if (!File.Exists(path))
+            throw new ToolErrorException(CompileArtifactPolicy.StModelNotFound,
+                $"ST_MODEL_NOT_FOUND: cannot register ST model '{model}' because '{path}' does not exist.");
         var series = XDocument.Parse(File.ReadAllText(path, HcppContainer.GbkEncoding)).Root?.Elements()
             .FirstOrDefault(s => s.Elements().Any(m => m.Name.LocalName.Equals(model, StringComparison.OrdinalIgnoreCase)));
-        if (series == null || series.Name.LocalName is not
-            ("Easy500Series" or "Easy300Series" or "H5USeries" or "ITU7000Series")) return;
+        if (series == null)
+            throw new ToolErrorException(CompileArtifactPolicy.StModelNotFound,
+                $"ST_MODEL_NOT_FOUND: model '{model}' was not found in '{path}', so its ST series cannot be registered.");
+        string seriesName = series.Name.LocalName;
+        if (!CompileArtifactPolicy.IsSupportedStSeries(seriesName))
+            throw new ToolErrorException(CompileArtifactPolicy.StSeriesNotSupported,
+                $"ST_SERIES_NOT_SUPPORTED: model '{model}' belongs to series '{seriesName}', which is not in the ST library registration whitelist. Supported series: {string.Join(", ", CompileArtifactPolicy.SupportedStSeries)}. Nothing was written.");
 
         var register = (delegate* unmanaged[Cdecl]<IntPtr, void>)GetProcAddress(_hIm,
             "?g_SetAllH5UModel@@YAXPAV?$map@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@V?$vector@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@V?$allocator@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@std@@@std@@U?$less@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@4@V?$allocator@U?$pair@$$CBV?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@V?$vector@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@V?$allocator@V?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@std@@@std@@@std@@@4@@std@@@Z");

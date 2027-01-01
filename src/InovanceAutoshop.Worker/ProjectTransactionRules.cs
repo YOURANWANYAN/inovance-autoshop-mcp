@@ -51,6 +51,14 @@ public sealed class TransactionException : Exception
     public TransactionException(string code, string message) : base(message) { Code = code; }
 }
 
+// Tool-level failure with a machine-readable code that the worker dispatch surfaces as
+// { ok:false, code, error } in addition to the plain error string.
+public sealed class ToolErrorException : Exception
+{
+    public string Code { get; }
+    public ToolErrorException(string code, string message) : base(message) { Code = code; }
+}
+
 // ---------------------------------------------------------------------------
 // Machine-readable write metadata per tool (task book §3.4)
 // ---------------------------------------------------------------------------
@@ -1250,6 +1258,47 @@ public static class ArtifactOutputs
                 ["sha256"] = rec.Sha256,
                 ["sizeBytes"] = rec.SizeBytes
             });
+        }
+        return new JsonObject
+        {
+            ["writeMode"] = "artifactOutput",
+            ["allowedInsideProject"] = allowInsideProject,
+            ["artifactsCreated"] = created,
+            ["artifactsOverwritten"] = overwritten,
+            ["artifactsDeleted"] = new JsonArray(),
+            ["rolledBack"] = false,
+            ["rollbackAvailable"] = false
+        };
+    }
+
+    public static JsonObject BuildManifest(IEnumerable<ArtifactWriteRecord> records, bool allowInsideProject)
+    {
+        var created = new JsonArray();
+        var overwritten = new JsonArray();
+        foreach (ArtifactWriteRecord rec in records)
+        {
+            if (rec.Overwritten)
+            {
+                overwritten.Add(new JsonObject
+                {
+                    ["path"] = rec.Path,
+                    ["sha256Before"] = rec.Sha256Before,
+                    ["sha256After"] = rec.Sha256,
+                    ["sizeBeforeBytes"] = rec.SizeBeforeBytes,
+                    ["sizeBytes"] = rec.SizeBytes,
+                    ["backupId"] = rec.BackupId,
+                    ["backupPath"] = rec.BackupPath
+                });
+            }
+            else
+            {
+                created.Add(new JsonObject
+                {
+                    ["path"] = rec.Path,
+                    ["sha256"] = rec.Sha256,
+                    ["sizeBytes"] = rec.SizeBytes
+                });
+            }
         }
         return new JsonObject
         {
