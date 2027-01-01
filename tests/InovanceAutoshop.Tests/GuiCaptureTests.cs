@@ -242,6 +242,30 @@ public class GuiCaptureTests
     }
 
     [Fact]
+    public void ConvertSchema_DocumentsSkippedInstructionsAndBatchAtomicity()
+    {
+        var conv = InovanceAutoshop.McpServer.McpToolCatalog.FindTool("autoshop_convert_ladder_inplace");
+        Assert.NotNull(conv);
+        var props = conv!.InputSchema["properties"]!.AsObject();
+
+        // 1d_to_2d reports unconvertible instructions in plan.skipped instead of failing the POU.
+        string direction = props["direction"]!["description"]!.GetValue<string>();
+        Assert.Contains("plan.skipped", direction);
+        Assert.Contains("ZRST", direction);
+        Assert.Contains("PLS", direction);
+
+        // Batch calls are all-or-nothing at commit; the schema must say so instead of "independently".
+        string pouNames = props["pouNames"]!["description"]!.GetValue<string>();
+        Assert.Contains("All-or-nothing", pouNames);
+        Assert.DoesNotContain("verified and rolled back independently", pouNames);
+
+        // Element-rectangle overlap is a regression indicator only, never a baseline gate.
+        string allowUnhealthy = props["allowUnhealthyBaseline"]!["description"]!.GetValue<string>();
+        Assert.Contains("never used as a gate", allowUnhealthy);
+        Assert.DoesNotContain("invalid STB geometry or element rectangle overlaps", allowUnhealthy);
+    }
+
+    [Fact]
     public void CheckCaptureOutputPath_RejectsNonPngInsideSourceUncAndExistingWithoutOverwrite()
     {
         string root = Path.Combine(Path.GetTempPath(), "inovance_capture_policy_" + Guid.NewGuid().ToString("N")[..8]);

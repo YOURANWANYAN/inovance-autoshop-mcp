@@ -134,8 +134,34 @@ public sealed unsafe partial class AutoshopEngine
     {
         public string Direction { get; set; } = "2d_to_1d";
         public List<LadderConvertItem> Items { get; } = new();
+        public List<LadderSkippedItem> Skipped { get; } = new();
         public int InstructionBlockCount => Items.Count(i => i.Kind == "instructionBlock");
         public int CompareContactCount => Items.Count(i => i.Kind == "compareContact");
+    }
+
+    // A candidate element that stays as-is: either its mnemonic has no 2D block form, or AutoShop's own
+    // IL->LD converter cannot produce a 2D donor (or a reloadable height) for it. Skipped items never
+    // abort the POU: they are reported alongside the converted ones.
+    private sealed class LadderSkippedItem
+    {
+        public int Conn { get; set; }
+        public int Elem { get; set; }
+        public string Kind { get; set; } = "";
+        public string Text { get; set; } = "";
+        public string ReasonCode { get; set; } = "";
+        public string Reason { get; set; } = "";
+    }
+
+    // Per-POU cache of the 1D->2D donor probes, keyed by "<kind>|<normalized instruction text>".
+    // HelperBlocks holds the scratch LDData produced by AutoShop's IL->LD converter (the 2D block in it
+    // is the donor transplanted onto the fresh block); it must stay alive for the whole worker lifetime.
+    // Heights holds the real 2D layout height that AutoShop's loader computed when reloading the donor
+    // scratch file; Unsupported records instructions that cannot be converted to a 2D block.
+    private sealed class Ladder2dDonorProbe
+    {
+        public Dictionary<string, IntPtr> HelperBlocks { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> Heights { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> Unsupported { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private LadderNativeEnv RequireLadderNativeEnv()
@@ -444,22 +470,32 @@ public sealed unsafe partial class AutoshopEngine
     // ---------------------------------------------------------------- conversion plan / apply
 
     // 1D -> 2D only covers instructions that AutoShop's own IL->LD converter can actually emit as a
-    // 2D block. Labels and contact/coil mnemonics have no 2D block form and stay 1D elements; they
-    // are skipped instead of aborting the whole POU. (2D -> 1D keeps the native 1D template path
-    // for every existing 2D block, so this filter is only used for the 1D -> 2D plan.)
+    // 2D block. Labels, contact/coil mnemonics and the instructions listed here have no 2D block form
+    // and stay 1D elements; they are recorded as skipped instead of aborting the whole POU. Anything
+    // not listed here is still probed per instruction (see Prepare1dTo2dPlan) and skipped when
+    // AutoShop's converter cannot build a donor 2D block for it.
+    // (2D -> 1D keeps the native 1D template path for every existing 2D block, so this filter is only
+    // used for the 1D -> 2D plan.)
     private static readonly HashSet<string> Ladder1dTo2dUnsupportedMnemonics = new(StringComparer.OrdinalIgnoreCase)
     {
-        "LBL", "SET", "RST", "CALL", "CJ"
+        "LBL", "SET", "RST", "CALL", "CJ", "ZRST", "PLS", "PLF", "ALT"
     };
 
-    private static bool Is1dTo2dConvertibleInstructionBlock(IntPtr elem)
+    private static bool Is1dTo2dConvertibleInstructionBlock(IntPtr elem, out string unsupportedMnemonic)
     {
+        unsupportedMnemonic = "";
         if (!IsInlineConvertibleInstructionBlock(elem)) return false;
         string text = ReadLadderElementText(elem).Trim();
         int n = 0;
         while (n < text.Length && (char.IsLetterOrDigit(text[n]) || text[n] == '_')) n++;
         if (n == 0) return false;
-        return !Ladder1dTo2dUnsupportedMnemonics.Contains(text.Substring(0, n));
+        string mnemonic = text.Substring(0, n);
+        if (Ladder1dTo2dUnsupportedMnemonics.Contains(mnemonic))
+        {
+            unsupportedMnemonic = mnemonic;
+            return false;
+        }
+        return true;
     }
 
     private LadderConvertPlan BuildConvertPlan(List<LadderElementRef> elems, LadderNativeEnv env, string direction = "2d_to_1d")
@@ -482,13 +518,22 @@ public sealed unsafe partial class AutoshopEngine
                         TargetWidth = origW, TargetHeight = 0
                     });
                 }
-                else if (Is1dTo2dConvertibleInstructionBlock(e.Ptr))
+                else if (Is1dTo2dConvertibleInstructionBlock(e.Ptr, out string skippedMnemonic))
                 {
                     plan.Items.Add(new LadderConvertItem
                     {
                         Conn = e.Conn, Elem = e.Elem, Kind = "instructionBlock",
                         OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr, Handle = e.Handle,
                         TargetWidth = origW, TargetHeight = 0
+                    });
+                }
+                else if (skippedMnemonic.Length > 0)
+                {
+                    plan.Skipped.Add(new LadderSkippedItem
+                    {
+                        Conn = e.Conn, Elem = e.Elem, Kind = "instructionBlock", Text = text.Trim(),
+                        ReasonCode = "E_2D_MNEMONIC_UNSUPPORTED",
+                        Reason = $"助记符 {skippedMnemonic} 无二维块形态，保持一维原样"
                     });
                 }
             }
@@ -531,59 +576,124 @@ public sealed unsafe partial class AutoshopEngine
     // Applies the native template conversion. Target template type is validated BEFORE any
     // element memory is modified, so a mismatching build leaves the LD object untouched.
     private void ApplyConvertPlan(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut,
-        NativeProjectSession session, bool isH530, Dictionary<string, int>? heights2d = null)
+        NativeProjectSession session, bool isH530, Ladder2dDonorProbe? probe = null)
     {
         if (plan.Direction == "1d_to_2d")
-            ApplyConvertPlan1dTo2d(pLd, env, plan, convertedOut, session, isH530, heights2d);
+            ApplyConvertPlan1dTo2d(pLd, env, plan, convertedOut, session, isH530,
+                probe ?? throw new LadderInplaceException("E_2D_HELPER_FAILED", "1d_to_2d 转换缺少二维可行性探测结果，已中止。"));
         else
             ApplyConvertPlan2dTo1d(pLd, env, plan, convertedOut);
     }
 
-    // AutoShop only computes a 2D block's real layout height (4 for MOV-like instructions, 6 for
-    // MOD / compare contacts) in its own loader. Fresh blocks created by CreateLDElement carry the
-    // 1D template height 2, and saving such a file writes record height 2; the NEXT open/save by
-    // AutoShop then corrupts the row/hash layout and the file can no longer be reopened.
+    // 1D -> 2D feasibility + native layout height probe, one scratch LD per unique (kind, instruction text).
     //
-    // So probe with a two-pass conversion: convert a scratch copy of the original LD, save it to a
-    // temp file, load that temp file once (AutoShop's loader then fills in the real height for
-    // every 2D block) and record height per (kind, normalized instruction text). The real
-    // conversion pass then writes those heights onto the fresh blocks before the only save that
-    // touches the project file.
-    private Dictionary<string, int> Probe2dBlockHeights(string ldPath, LadderNativeEnv env,
-        NativeProjectSession session, bool isH530, string direction)
+    // AutoShop only computes a 2D block's real layout height (4 for MOV-like instructions, 6 for MOD /
+    // compare contacts) in its own loader. Fresh blocks created by CreateLDElement carry the 1D template
+    // height 2, and saving such a file writes record height 2; the NEXT open/save by AutoShop then
+    // corrupts the row/hash layout and the file can no longer be reopened. So for every unique
+    // instruction AutoShop's own IL->LD converter builds a one-instruction scratch LD, which is saved,
+    // reloaded once (the loader then fills in the real height) and recorded per (kind, normalized text).
+    //
+    // The probe is deliberately per instruction instead of converting the whole POU into a single scratch
+    // file: saving+reloading a whole converted POU scratch made AutoShop's loader hang forever on some
+    // element combinations (SBR_010_输入映射D in the 2027-01-01 coverage report, mask {LD<>, SUB, LD<>}),
+    // while every single instruction probed cleanly on its own. It also doubles as the donor-support
+    // check: when the converter cannot build a 2D donor (or its height cannot be determined) the
+    // instruction is moved from plan.Items to plan.Skipped instead of aborting the whole POU.
+    private void Prepare1dTo2dPlan(LadderConvertPlan plan, LadderNativeEnv env, NativeProjectSession session,
+        bool isH530, Ladder2dDonorProbe probe)
     {
+        for (int i = plan.Items.Count - 1; i >= 0; i--)
+        {
+            var item = plan.Items[i];
+            int kind = item.Kind == "compareContact" ? LadderCompareContactElementType : LadderInstElementType;
+            string key = kind.ToString(CultureInfo.InvariantCulture) + "|" + NormLadderBlockText(item.Text);
+            if (probe.Heights.ContainsKey(key)) continue;
+            if (!probe.Unsupported.TryGetValue(key, out string? failure))
+            {
+                failure = Probe2dDonor(probe, env, session, isH530, kind, item.Text, key);
+                if (failure != null) probe.Unsupported[key] = failure;
+            }
+            if (failure == null) continue;
+            plan.Items.RemoveAt(i);
+            plan.Skipped.Add(new LadderSkippedItem
+            {
+                Conn = item.Conn, Elem = item.Elem, Kind = item.Kind, Text = item.Text,
+                ReasonCode = "E_2D_HELPER_FAILED", Reason = failure
+            });
+        }
+    }
+
+    // Builds the donor scratch LD for one instruction. Returns null on success (probe.Heights and
+    // probe.HelperBlocks filled in) or the failure reason; a bad instruction never throws here.
+    private string? Probe2dDonor(Ladder2dDonorProbe probe, LadderNativeEnv env, NativeProjectSession session,
+        bool isH530, int kind, string text, string key)
+    {
+        var fnConvIlToLd = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr, int, int, int>)GetVSlot(session.Converter, 16);
+        string il = Build2dDonorIl(kind, text);
+        IntPtr pIl = CreateILData();
+        IntPtr pHelper = CreateLDData();
+        TextDataSetText(pIl, NormalizeIlForArchitecture(il, isH530));
+        _fnSetCheckVar(isH530 ? 1 : 0);
+        _fnClearAllErr();
+        int ok = fnConvIlToLd(session.Converter, pIl, pHelper, 0, 0);
+        if (ok == 0)
+            return $"无法为指令 '{text}' 生成二维块（ConvIlToLd 失败：{il.Replace("\n", " / ")}），已跳过";
+        if (Find2dDonorBlock(pHelper, env, kind, text) == IntPtr.Zero)
+            return $"指令 '{text}' 的二维块生成器未产出 2D 块（kind={kind}），已跳过";
+        // keep the scratch LD alive: the transplant later copies its donor block fields
+        probe.HelperBlocks[key] = pHelper;
+
         string tmpDir = Path.Combine(Path.GetTempPath(), "InovanceAutoshopMcp");
         Directory.CreateDirectory(tmpDir);
         string tmpPath = Path.Combine(tmpDir, "probe2d_" + Guid.NewGuid().ToString("N") + ".LD");
         try
         {
-            IntPtr pSrc = CreateLDData();
-            if (!BaseDataOpen(pSrc, ldPath))
-                throw new LadderInplaceException("E_OPEN_FAILED", $"二维高度探测打开失败：{ldPath}");
-            var probePlan = BuildConvertPlan(EnumerateLadderElements(pSrc, env, out _), env, direction);
-            var scratch = new List<object>();
-            ApplyConvertPlan(pSrc, env, probePlan, scratch, session, isH530, heights2d: null);
-            if (!BaseDataSave(pSrc, tmpPath) || !File.Exists(tmpPath))
-                throw new LadderInplaceException("E_SAVE_FAILED", "无法生成二维高度探测临时文件。");
-
+            if (!BaseDataSave(pHelper, tmpPath) || !File.Exists(tmpPath))
+                return $"无法为指令 '{text}' 生成原生二维块高度探测文件，已跳过";
             IntPtr pProbe = CreateLDData();
             if (!BaseDataOpen(pProbe, tmpPath))
-                throw new LadderInplaceException("E_REOPEN_FAILED", "无法回读二维高度探测临时文件。");
-            var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                return $"无法回读指令 '{text}' 的原生二维块高度探测文件，已跳过";
+            int height = 0;
             foreach (var e in EnumerateLadderElements(pProbe, env, out _))
             {
-                if (e.VtRva != LadderBlock2dVtableRva) continue;
+                if (e.VtRva != LadderBlock2dVtableRva || e.Type != kind) continue;
                 int h = Marshal.ReadInt16(e.Ptr, LadderGeometryOffset + 2);
                 if (h < 4) continue;
-                string key = e.Type.ToString(CultureInfo.InvariantCulture) + "|" + NormLadderBlockText(ReadLadderElementText(e.Ptr));
-                if (!map.TryGetValue(key, out int prev) || h > prev) map[key] = h;
+                string et = ReadLadderElementText(e.Ptr);
+                bool sameText = string.Equals(et, text, StringComparison.OrdinalIgnoreCase)
+                    || NormLadderBlockText(et) == NormLadderBlockText(text);
+                if (sameText) height = Math.Max(height, h);
+                else if (height == 0) height = h;
             }
-            return map;
+            if (height < 4)
+                return $"无法确定指令 '{text}' 的原生二维块高度（kind={kind}），已跳过";
+            probe.Heights[key] = height;
+            return null;
         }
         finally
         {
             try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
         }
+    }
+
+    private static string Build2dDonorIl(int kind, string text) =>
+        kind == LadderCompareContactElementType
+            ? (text.StartsWith("LD", StringComparison.OrdinalIgnoreCase) ? $"{text}\nOUT Y0" : $"LD M8000\n{text}\nOUT Y0")
+            : $"LD M8000\n{text}";
+
+    private IntPtr Find2dDonorBlock(IntPtr pHelper, LadderNativeEnv env, int kind, string text)
+    {
+        IntPtr fallback = IntPtr.Zero;
+        foreach (var h in EnumerateLadderElements(pHelper, env, out _))
+        {
+            if (h.VtRva != LadderBlock2dVtableRva || h.Type != kind) continue;
+            if (fallback == IntPtr.Zero) fallback = h.Ptr;
+            string ht = ReadLadderElementText(h.Ptr);
+            if (string.Equals(ht, text, StringComparison.OrdinalIgnoreCase) || NormLadderBlockText(ht) == NormLadderBlockText(text))
+                return h.Ptr;
+        }
+        return fallback;
     }
 
     // Native 2D -> 1D, the mirror of the 1D -> 2D transplant: create a fresh 1D element with
@@ -642,15 +752,13 @@ public sealed unsafe partial class AutoshopEngine
     // process because the block's helper-side pointers are referenced until BaseDataSave serializes
     // the block; reopening the saved file rebuilds them natively.
     // The fresh block must carry the real 2D layout height that AutoShop's own loader computes
-    // (4 for MOV-like instructions, 6 for MOD / compare contacts), supplied via heights2d by
-    // Probe2dBlockHeights. Leaving the factory template height 2 makes the saved LD record height
+    // (4 for MOV-like instructions, 6 for MOD / compare contacts), supplied via probe.Heights by
+    // Prepare1dTo2dPlan. Leaving the factory template height 2 makes the saved LD record height
     // inconsistent with the 2D block layout, so AutoShop's next save corrupts the row/hash layout
     // and the file can no longer be reopened. The original cell width is kept from the 1D element.
     private void ApplyConvertPlan1dTo2d(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut,
-        NativeProjectSession session, bool isH530, Dictionary<string, int>? heights2d)
+        NativeProjectSession session, bool isH530, Ladder2dDonorProbe probe)
     {
-        static string NormText(string s) => NormLadderBlockText(s);
-        var fnConvIlToLd = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr, int, int, int>)GetVSlot(session.Converter, 16);
         var fnCreateLdElement = (delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10);
         IntPtr freshTemplate = fnCreateLdElement(pLd, LadderInstElementType, 1);
         if (freshTemplate == IntPtr.Zero || Marshal.ReadIntPtr(freshTemplate).ToInt64() - env.EeBase != LadderBlock2dVtableRva)
@@ -660,40 +768,18 @@ public sealed unsafe partial class AutoshopEngine
                 $"二维块模板类型校验失败（期望 vtable RVA 0x{LadderBlock2dVtableRva:X}，实际 0x{vt:X}），已中止且未修改任何元素。");
         }
 
-        _fnSetCheckVar(isH530 ? 1 : 0);
-        _fnClearAllErr();
-
-        // helper block cache: key => scratch LDData whose 2D block is the donor for this instruction text
-        var helperBlocks = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+        // donor scratch LDs (and the real 2D heights) come from the per-instruction probe
         IntPtr FindDonor(int kind, string text)
         {
-            string il = kind == LadderCompareContactElementType
-                ? (text.StartsWith("LD", StringComparison.OrdinalIgnoreCase) ? $"{text}\nOUT Y0" : $"LD M8000\n{text}\nOUT Y0")
-                : $"LD M8000\n{text}";
-            string key = kind.ToString(CultureInfo.InvariantCulture) + "|" + NormText(text);
-            if (!helperBlocks.TryGetValue(key, out IntPtr pHelper))
-            {
-                IntPtr pIl = CreateILData();
-                pHelper = CreateLDData();
-                TextDataSetText(pIl, NormalizeIlForArchitecture(il, isH530));
-                int ok = fnConvIlToLd(session.Converter, pIl, pHelper, 0, 0);
-                if (ok == 0)
-                    throw new LadderInplaceException("E_2D_HELPER_FAILED",
-                        $"无法为指令 '{text}' 生成二维块（ConvIlToLd 失败：{il.Replace("\n", " / ")}），已中止。");
-                helperBlocks[key] = pHelper;
-            }
-            IntPtr fallback = IntPtr.Zero;
-            foreach (var h in EnumerateLadderElements(pHelper, env, out _))
-            {
-                if (h.VtRva != LadderBlock2dVtableRva || h.Type != kind) continue;
-                if (fallback == IntPtr.Zero) fallback = h.Ptr;
-                string ht = ReadLadderElementText(h.Ptr);
-                if (string.Equals(ht, text, StringComparison.OrdinalIgnoreCase) || NormText(ht) == NormText(text))
-                    return h.Ptr;
-            }
-            if (fallback == IntPtr.Zero)
-                throw new LadderInplaceException("E_2D_HELPER_FAILED", $"指令 '{text}' 的二维块生成器未产出 2D 块（kind={kind}），已中止。");
-            return fallback;
+            string key = kind.ToString(CultureInfo.InvariantCulture) + "|" + NormLadderBlockText(text);
+            if (!probe.Heights.ContainsKey(key) || !probe.HelperBlocks.TryGetValue(key, out IntPtr pHelper))
+                throw new LadderInplaceException("E_2D_HELPER_FAILED",
+                    $"指令 '{text}' 未通过二维可行性探测或无法生成二维块，已中止。");
+            IntPtr donor = Find2dDonorBlock(pHelper, env, kind, text);
+            if (donor == IntPtr.Zero)
+                throw new LadderInplaceException("E_2D_HELPER_FAILED",
+                    $"指令 '{text}' 的二维块生成器未产出 2D 块（kind={kind}），已中止。");
+            return donor;
         }
 
         // Byte ranges copied from the donor 2D block onto the fresh block:
@@ -728,15 +814,11 @@ public sealed unsafe partial class AutoshopEngine
             Marshal.WriteInt32(fresh, 0x08, BitConverter.ToInt32(oldBytes, 0x08));
             Marshal.WriteInt32(fresh, 0x28, BitConverter.ToInt32(oldBytes, 0x28));
             Marshal.WriteInt16(fresh, LadderGeometryOffset, (short)item.TargetWidth);
-            int real2dHeight = 0;
-            if (heights2d != null)
-            {
-                string hk = kind.ToString(CultureInfo.InvariantCulture) + "|" + NormText(item.Text);
-                if (!heights2d.TryGetValue(hk, out real2dHeight) || real2dHeight < 4)
-                    throw new LadderInplaceException("E_2D_HELPER_FAILED",
-                        $"无法确定指令 '{item.Text}' 的原生二维块高度（kind={kind}），已中止。");
-                Marshal.WriteInt16(fresh, LadderGeometryOffset + 2, (short)real2dHeight);
-            }
+            string hk = kind.ToString(CultureInfo.InvariantCulture) + "|" + NormLadderBlockText(item.Text);
+            if (!probe.Heights.TryGetValue(hk, out int real2dHeight) || real2dHeight < 4)
+                throw new LadderInplaceException("E_2D_HELPER_FAILED",
+                    $"无法确定指令 '{item.Text}' 的原生二维块高度（kind={kind}），已中止。");
+            Marshal.WriteInt16(fresh, LadderGeometryOffset + 2, (short)real2dHeight);
             if (item.Handle == IntPtr.Zero)
                 throw new LadderInplaceException("E_ELEMENT_HANDLE_MISSING", $"元素 c{item.Conn}e{item.Elem} 缺少 handle，无法替换。");
             Marshal.WriteIntPtr(item.Handle, 4, fresh);
@@ -1177,6 +1259,7 @@ public sealed unsafe partial class AutoshopEngine
         string beforeIl;
         LadderSnapshot beforeSnap;
         LadderConvertPlan plan;
+        Ladder2dDonorProbe? donorProbe = null;
         try
         {
             beforeFileSha = Sha256FileHex(fullPath);
@@ -1190,6 +1273,13 @@ public sealed unsafe partial class AutoshopEngine
             beforeSnap = BuildLadderSnapshot(pLd, env, beforeIl, includeElements);
             List<LadderElementRef> elems = EnumerateLadderElements(pLd, env, out _);
             plan = BuildConvertPlan(elems, env, direction);
+            if (direction == "1d_to_2d")
+            {
+                // probe each unique instruction once: fills real 2D heights + donors, moves
+                // unconvertible instructions to plan.Skipped instead of failing the whole POU
+                donorProbe = new Ladder2dDonorProbe();
+                Prepare1dTo2dPlan(plan, env, session, isH530, donorProbe);
+            }
         }
         catch (LadderInplaceException ex)
         {
@@ -1217,7 +1307,9 @@ public sealed unsafe partial class AutoshopEngine
             convertibleTotal = plan.Items.Count,
             instructionBlocks = plan.InstructionBlockCount,
             compareContacts = plan.CompareContactCount,
-            items = plan.Items.Select(i => new { conn = i.Conn, elem = i.Elem, kind = i.Kind, oldVtRva = i.OldVtRva, text = i.Text, targetWidth = i.TargetWidth, targetHeight = i.TargetHeight }).ToList()
+            skippedTotal = plan.Skipped.Count,
+            items = plan.Items.Select(i => new { conn = i.Conn, elem = i.Elem, kind = i.Kind, oldVtRva = i.OldVtRva, text = i.Text, targetWidth = i.TargetWidth, targetHeight = i.TargetHeight }).ToList(),
+            skipped = plan.Skipped.Select(s => new { conn = s.Conn, elem = s.Elem, kind = s.Kind, text = s.Text, reasonCode = s.ReasonCode, reason = s.Reason }).ToList()
         };
         object beforeDto = SnapshotToDto(beforeSnap, includeElements);
 
@@ -1269,13 +1361,12 @@ public sealed unsafe partial class AutoshopEngine
 
         List<LadderElementRef> mutElems = EnumerateLadderElements(pMut, env, out _);
         LadderConvertPlan mutPlan = BuildConvertPlan(mutElems, env, direction);
+        if (direction == "1d_to_2d" && donorProbe != null)
+            Prepare1dTo2dPlan(mutPlan, env, session, isH530, donorProbe);
         var convertedDetails = new List<object>();
         try
         {
-            Dictionary<string, int>? heights2d = direction == "1d_to_2d"
-                ? Probe2dBlockHeights(fullPath, env, session, isH530, direction)
-                : null;
-            ApplyConvertPlan(pMut, env, mutPlan, convertedDetails, session, isH530, heights2d);
+            ApplyConvertPlan(pMut, env, mutPlan, convertedDetails, session, isH530, donorProbe);
         }
         catch (LadderInplaceException ex)
         {
