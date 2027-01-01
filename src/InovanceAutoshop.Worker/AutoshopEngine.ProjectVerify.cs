@@ -1046,8 +1046,7 @@ public sealed unsafe partial class AutoshopEngine
         DirectorySnapshot sourceAfter = pv.Kind == "hcpp"
             ? ProjectSnapshotRules.CaptureFile(pv.FullPath)
             : ProjectSnapshotRules.CaptureDirectory(pv.ProjectDir);
-        bool sourceUnchanged = string.Equals(sourceBefore.Fingerprint, sourceAfter.Fingerprint, StringComparison.OrdinalIgnoreCase)
-                               && sourceBefore.Files.Count == sourceAfter.Files.Count;
+        bool sourceUnchanged = ProjectSnapshotRules.SameSourceState(sourceBefore, sourceAfter);
         outcome.SourceUnchanged = sourceUnchanged;
         checks.Add(new CheckResult
         {
@@ -1158,9 +1157,9 @@ public sealed unsafe partial class AutoshopEngine
         DirectorySnapshot sourceAfter = pv.Kind == "hcpp"
             ? ProjectSnapshotRules.CaptureFile(pv.FullPath)
             : ProjectSnapshotRules.CaptureDirectory(pv.ProjectDir);
-        bool sourceUnchanged = string.Equals(sourceBefore.Fingerprint, sourceAfter.Fingerprint, StringComparison.OrdinalIgnoreCase);
+        bool sourceUnchanged = ProjectSnapshotRules.SameSourceState(sourceBefore, sourceAfter);
         if (!sourceUnchanged)
-            warnings.Add("Source project changed during static review (fingerprint mismatch).");
+            warnings.Add("Source project changed during static review (fingerprint/mtime mismatch).");
 
         var outcome = new ReviewOutcome
         {

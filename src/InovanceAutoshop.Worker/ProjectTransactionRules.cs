@@ -67,6 +67,9 @@ public static class WriteToolCatalog
 {
     // Project-domain files a source-mutating tool may touch. Temp/log/backup leftovers (.tmp, .bak, .log)
     // and files outside the project domain are intentionally absent -> UNEXPECTED_SOURCE_MUTATION.
+    // AutoShop native-engine shapes: per-domain .data (EIP/etherCat/GL20/moduleCfg/dataLog), .svt system
+    // variable tables (_SYS_*), .eipgvt, .qmt multi-axis cam table, .mon monitor, .tr trace, .cfg port/
+    // modbus config, .idx instruction indexes, .crs cross table, .prg program, plus cross-ref metadata.
     public static readonly string[] SourceGlobs =
     {
         "*.hcp", "*.hcpp", "*.gvt", "*.gdt", "*.fbi", "*.fci", "*.stru", "*.enum",
@@ -74,7 +77,9 @@ public static class WriteToolCatalog
         "*.xml", "*.sdt", "*.ini", "*.csv", "*.am", "*.ab", "*.bin", "*.dat", "*.txt",
         "*.vi", "*.foid", "*.vid", "*.ecgvt",
         // Native cross-reference data the engine rewrites when variables/addresses change.
-        "*.gdtx", "*.esi"
+        "*.gdtx", "*.esi",
+        // Native project-domain data files the engine creates/updates on open/save.
+        "*.data", "*.svt", "*.eipgvt", "*.qmt", "*.mon", "*.tr", "*.cfg", "*.idx", "*.crs", "*.prg"
     };
 
     public static readonly string[] ArtifactGlobs = HmiOutputPolicy.AllowedArtifactGlobs;
@@ -223,6 +228,52 @@ public static class TransactionRules
         DirectorySnapshot full = ProjectSnapshotRules.CaptureDirectory(dir);
         if (scope.Kind != "hcpp") return full;
         return FilterSnapshot(full, scope.MatchesScope);
+    }
+
+    // Resolves the staged .hcp inside a copied staging tree and returns the directory that really
+    // holds the project. For a ".hcpp" scope the staged copy normally carries only the archive (the
+    // "<stem>_project/" work dir is transient), so unpack the archive under the scope prefix first.
+    // Callers must pass Path.GetDirectoryName(hcpPath) as ProjectDir -- not the copy root.
+    public static string EnsureStagedHcp(TransactionProjectScope scope, string copyRoot)
+    {
+        string hcpRel = scope.StagedHcpRelativePath();
+        string hcpPath = Path.Combine(copyRoot, hcpRel.Replace('/', Path.DirectorySeparatorChar));
+        if (File.Exists(hcpPath)) return hcpPath;
+        if (scope.Kind == "hcpp")
+        {
+            string archive = Path.Combine(copyRoot, scope.HcppFileName);
+            if (File.Exists(archive))
+            {
+                string workDir = Path.Combine(copyRoot, scope.ScopePrefix.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar));
+                HcppContainer.Unpack(archive, workDir, out string? mainHcp, out _, out _);
+                if (!string.IsNullOrEmpty(mainHcp) && File.Exists(mainHcp)) return mainHcp;
+                string? anyHcp = Directory.Exists(workDir)
+                    ? Directory.GetFiles(workDir, "*.hcp", SearchOption.TopDirectoryOnly).FirstOrDefault()
+                    : null;
+                if (anyHcp != null) return anyHcp;
+            }
+        }
+        return hcpPath;
+    }
+
+    // When a ".hcpp" scope had no "<stem>_project/" work dir in the source, the staged tool run
+    // unpacks the archive into that work dir and repacks the archive. The work dir is a transient
+    // engine artifact of staging: if the archive was repacked, drop it so the transaction only
+    // commits the archive instead of materialising ~200 work-dir files next to the source archive.
+    public static void DropTransientHcppWorkDir(TransactionProjectScope scope, string stagingDir, DirectorySnapshot baseline)
+    {
+        if (scope.Kind != "hcpp") return;
+        string prefix = scope.ScopePrefix;
+        bool baselineHasWorkDir = baseline.Files.Keys.Any(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        if (baselineHasWorkDir) return;
+        string workDir = Path.Combine(stagingDir, prefix.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar));
+        if (!Directory.Exists(workDir)) return;
+        string stagingArchive = Path.Combine(stagingDir, scope.HcppFileName);
+        baseline.Files.TryGetValue(scope.HcppFileName, out FileFingerprint? oldArchive);
+        bool archiveRepacked = oldArchive != null && File.Exists(stagingArchive) &&
+            !string.Equals(ProjectSnapshotRules.ComputeSha256(stagingArchive), oldArchive.Sha256, StringComparison.OrdinalIgnoreCase);
+        if (!archiveRepacked) return;
+        StagingWorkspace.DeleteRoot(workDir);
     }
 
     public static string FingerprintOfFiles(IEnumerable<(string Rel, long Size, string Sha)> files)
@@ -422,8 +473,14 @@ public sealed class ProjectWriteLock : IDisposable
         _stream = stream;
     }
 
-    public static string LockKey(string projectRootDir) =>
-        ProjectSnapshotRules.ComputeSha256(Encoding.UTF8.GetBytes(ProjectPaths.Normalize(projectRootDir).ToLowerInvariant()))[..16];
+    // Lock identity must be the real (link/junction-resolved) canonical project directory so that a
+    // junction alias and the real path contend for the same lock.
+    public static string LockKey(string projectRootDir)
+    {
+        string norm = ProjectPaths.Normalize(projectRootDir);
+        string real = PathEscapeRules.TryRealPath(norm) ?? norm;
+        return ProjectSnapshotRules.ComputeSha256(Encoding.UTF8.GetBytes(real.ToLowerInvariant()))[..16];
+    }
 
     public static TimeSpan DefaultStaleAfter => TimeSpan.FromMinutes(10);
 
@@ -642,10 +699,11 @@ public static class ProjectBackupStore
 
     public static (string Dir, BackupManifest Manifest) FindAndVerify(string backupsRoot, string backupId)
     {
-        if (string.IsNullOrWhiteSpace(backupId) || !Regex.IsMatch(backupId.Trim(), "^[A-Za-z0-9._-]+$"))
+        string bid = (backupId ?? "").Trim();
+        if (bid.Length == 0 || bid is "." or ".." || !Regex.IsMatch(bid, "^[A-Za-z0-9._-]+$"))
             throw new TransactionException(TransactionCodes.BackupNotFound, $"BACKUP_NOT_FOUND: invalid backupId '{backupId}'.");
         string root = Path.GetFullPath(backupsRoot);
-        string candidate = Path.Combine(root, backupId.Trim());
+        string candidate = Path.Combine(root, bid);
         string dir = File.Exists(Path.Combine(candidate, ManifestFileName)) ? candidate : "";
         if (dir.Length == 0 && Directory.Exists(root))
         {
@@ -656,7 +714,7 @@ public static class ProjectBackupStore
                 try
                 {
                     using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(mp));
-                    if (doc.RootElement.TryGetProperty("BackupId", out JsonElement id) && string.Equals(id.GetString(), backupId.Trim(), StringComparison.OrdinalIgnoreCase))
+                    if (doc.RootElement.TryGetProperty("BackupId", out JsonElement id) && string.Equals(id.GetString(), bid, StringComparison.OrdinalIgnoreCase))
                     {
                         dir = sub;
                         break;

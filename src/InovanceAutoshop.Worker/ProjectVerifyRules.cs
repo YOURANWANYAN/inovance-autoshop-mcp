@@ -362,6 +362,22 @@ public static class ProjectSnapshotRules
         return ComputeSha256(Encoding.UTF8.GetBytes(sb.ToString()));
     }
 
+    // Full read-only invariance check used by verify/review: identical file list, sizes, SHA-256 AND
+    // LastWriteTimeUtc ticks. Fingerprint stays content-only (plans/backups rely on it), so an
+    // mtime-only touch is detected here instead of being folded into the content fingerprint.
+    public static bool SameSourceState(DirectorySnapshot before, DirectorySnapshot after)
+    {
+        if (before.Files.Count != after.Files.Count) return false;
+        foreach (var kv in before.Files)
+        {
+            if (!after.Files.TryGetValue(kv.Key, out FileFingerprint? o)) return false;
+            if (kv.Value.SizeBytes != o.SizeBytes) return false;
+            if (!string.Equals(kv.Value.Sha256, o.Sha256, StringComparison.OrdinalIgnoreCase)) return false;
+            if (kv.Value.LastWriteTicksUtc != o.LastWriteTicksUtc) return false;
+        }
+        return true;
+    }
+
     public static FileDiff Diff(DirectorySnapshot before, DirectorySnapshot after)
     {
         var diff = new FileDiff();

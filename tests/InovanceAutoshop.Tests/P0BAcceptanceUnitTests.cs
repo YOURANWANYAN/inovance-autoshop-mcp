@@ -426,4 +426,152 @@ public class P0BAcceptanceUnitTests
             try { Directory.Delete(backups, true); } catch { }
         }
     }
+
+    // Review follow-up: real AutoShop native project files (.data/.svt/.eipgvt/.qmt/.mon/.tr/
+    // .cfg/.idx/.crs/.prg) are project domain, while temp/log/backup leftovers stay unexpected.
+    [Fact]
+    public void Classify_AllowsNativeProjectDataFiles_ButRejectsTempLogAndBackupLeftovers()
+    {
+        var diff = new FileDiff();
+        foreach (string native in new[]
+                 {
+                     "EIP.data", "etherCat.data", "trace.tr", "MAIN.mon", "PortConfig.cfg",
+                     "H530QUICKMONTABLE.qmt", "SYS_EIP.eIPgvt", "_SYS_INFO.svt", "ILIndex.idx",
+                     "CrossTable.crs", "Output.prg", "project/EIP.data"
+                 })
+            diff.Added.Add(new FileChange(native, "added", null, 1, null, "x"));
+        foreach (string bad in new[] { "EtherCat.tmp", "il_log.log", "EIP.datBAK", "x.bak", "tool.exe" })
+            diff.Added.Add(new FileChange(bad, "added", null, 1, null, "y"));
+
+        var cls = TransactionRules.Classify(diff, WriteToolCatalog.SourceGlobs, WriteToolCatalog.ArtifactGlobs);
+
+        Assert.Equal(12, cls.SourceChanged.Count);
+        Assert.Contains(cls.SourceChanged, c => c.RelativePath == "SYS_EIP.eIPgvt");
+        Assert.Contains(cls.SourceChanged, c => c.RelativePath == "_SYS_INFO.svt");
+        Assert.Equal(5, cls.Unexpected.Count);
+        Assert.Contains(cls.Unexpected, c => c.RelativePath == "EtherCat.tmp");
+        Assert.Contains(cls.Unexpected, c => c.RelativePath == "il_log.log");
+        Assert.Contains(cls.Unexpected, c => c.RelativePath == "EIP.datBAK");
+    }
+
+    // verify/review "source read-only" check must notice an mtime-only touch while the content
+    // fingerprint stays identical (docs and task book §2.5 promise hash/list/mtime invariance).
+    [Fact]
+    public void SameSourceState_DetectsMtimeOnlyTouch_WhileFingerprintStaysContentOnly()
+    {
+        string root = TempRoot("mtime");
+        try
+        {
+            Write(root, "MAIN.ST", "x := 1;");
+            DirectorySnapshot before = ProjectSnapshotRules.CaptureDirectory(root);
+            string file = Path.Combine(root, "MAIN.ST");
+            var touched = File.GetLastWriteTimeUtc(file).AddSeconds(5);
+            File.SetLastWriteTimeUtc(file, touched);
+            DirectorySnapshot afterTouch = ProjectSnapshotRules.CaptureDirectory(root);
+
+            Assert.True(ProjectSnapshotRules.SameSourceState(before, before));
+            Assert.Equal(before.Fingerprint, afterTouch.Fingerprint);
+            Assert.False(ProjectSnapshotRules.SameSourceState(before, afterTouch));
+
+            // Restoring the exact timestamp brings the state back; content change is still detected.
+            File.SetLastWriteTimeUtc(file, before.Files["MAIN.ST"].LastWriteTicksUtc > 0
+                ? new DateTime(before.Files["MAIN.ST"].LastWriteTicksUtc, DateTimeKind.Utc) : touched);
+            Assert.True(ProjectSnapshotRules.SameSourceState(before, ProjectSnapshotRules.CaptureDirectory(root)));
+            File.WriteAllText(file, "x := 2;", new UTF8Encoding(false));
+            Assert.False(ProjectSnapshotRules.SameSourceState(before, ProjectSnapshotRules.CaptureDirectory(root)));
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
+
+    // .hcpp scope: the source holds only the archive; a staged tool run leaves "<stem>_project/" behind.
+    // DropTransientHcppWorkDir must drop that work dir when the archive was repacked, and
+    // EnsureStagedHcp must unpack the archive under the scope prefix and hand back the .hcp path
+    // (so ProjectDir is the directory holding the .hcp, not the copy root).
+    [Fact]
+    public void HcppStaging_DropsTransientWorkDir_AndLocatesStagedProjectDirUnderPrefix()
+    {
+        string root = TempRoot("hcpp_stage");
+        string srcProj = Path.Combine(root, "srcproj");
+        try
+        {
+            Write(srcProj, "X.hcp", "<Project/>");
+            Write(srcProj, "MAIN.ST", "x := 1;");
+            string scopeRoot = Path.Combine(root, "scope");
+            Directory.CreateDirectory(scopeRoot);
+            string archive = Path.Combine(scopeRoot, "X.hcpp");
+            HcppContainer.Pack(srcProj, archive);
+
+            var scope = TransactionScopeRules.Resolve(archive);
+            Assert.Equal("hcpp", scope.Kind);
+            DirectorySnapshot baseline = TransactionRules.CaptureScope(scope, scope.RootDir);
+            Assert.Single(baseline.Files);
+            Assert.True(baseline.Files.ContainsKey("X.hcpp"));
+
+            // Simulated staging: repacked archive (different content) + the transient work dir left
+            // by the engine.
+            string staging = Path.Combine(root, "staging");
+            Directory.CreateDirectory(staging);
+            Write(srcProj, "MAIN.ST", "x := 2;");
+            HcppContainer.Pack(srcProj, Path.Combine(staging, "X.hcpp"));
+            Write(staging, "X_project/X.hcp", "<Project/>");
+            Write(staging, "X_project/MAIN.ST", "x := 2;");
+            Write(staging, "X_project/EIP.data", "d");
+
+            TransactionRules.DropTransientHcppWorkDir(scope, staging, baseline);
+            Assert.False(Directory.Exists(Path.Combine(staging, "X_project")));
+            Assert.Single(Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories));
+
+            string hcp = TransactionRules.EnsureStagedHcp(scope, staging);
+            Assert.True(File.Exists(hcp));
+            Assert.Equal("X_project", Path.GetFileName(Path.GetDirectoryName(hcp)));
+            Assert.True(File.Exists(Path.Combine(staging, "X_project", "X.hcp")));
+
+            // If the archive was NOT repacked, the work dir must be kept (real changes still visible).
+            string staging2 = Path.Combine(root, "staging2");
+            Directory.CreateDirectory(staging2);
+            File.Copy(archive, Path.Combine(staging2, "X.hcpp"));
+            Write(staging2, "X_project/MAIN.ST", "x := 3;");
+            TransactionRules.DropTransientHcppWorkDir(scope, staging2, baseline);
+            Assert.True(Directory.Exists(Path.Combine(staging2, "X_project")));
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
+
+    // Lock identity resolves junctions: an alias and the real directory share one lock.
+    [Fact]
+    public void WriteLock_AliasAndRealPath_ShareSameLockKey()
+    {
+        string root = TempRoot("lock_alias");
+        try
+        {
+            string proj = Path.Combine(root, "real_proj");
+            Directory.CreateDirectory(proj);
+            string alias = Path.Combine(root, "alias_proj");
+            if (!TryCreateJunction(alias, proj)) return; // environment cannot create junctions
+            string locks = Path.Combine(root, "locks");
+
+            Assert.Equal(ProjectWriteLock.LockKey(proj), ProjectWriteLock.LockKey(alias));
+            using ProjectWriteLock? held = ProjectWriteLock.TryAcquire(locks, proj, "t1", out _);
+            Assert.NotNull(held);
+            ProjectWriteLock? viaAlias = ProjectWriteLock.TryAcquire(locks, alias, "t2", out string? err);
+            Assert.Null(viaAlias);
+            Assert.Contains("PROJECT_LOCKED", err ?? "");
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
+
+    [Fact]
+    public void FindAndVerify_RejectsDotAndDotDotBackupIds()
+    {
+        string root = TempRoot("bkid");
+        try
+        {
+            foreach (string bad in new[] { ".", "..", "../x", "" })
+            {
+                TransactionException ex = Assert.Throws<TransactionException>(() => ProjectBackupStore.FindAndVerify(root, bad));
+                Assert.Equal(TransactionCodes.BackupNotFound, ex.Code);
+            }
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
 }

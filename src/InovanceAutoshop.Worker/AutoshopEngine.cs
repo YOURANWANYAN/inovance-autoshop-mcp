@@ -1568,6 +1568,7 @@ public sealed unsafe partial class AutoshopEngine
         NewProjectTargetProbe buildTarget = NewProjectTargetRules.Probe(projectPath);
         bool preExistingProject = !buildTarget.IsClear;
         BackupManifest? preBuildBackup = null;
+        TransactionProjectScope? buildScope = null;
         if (preExistingProject)
         {
             var existingPaths = new JsonArray();
@@ -1598,7 +1599,6 @@ public sealed unsafe partial class AutoshopEngine
                 // the scope root restore_backup resolves from the same projectPath (.hcpp: parent dir that
                 // holds the archive plus "<stem>_project/"; .hcp/directory: the project dir). A directory
                 // target that is not a project yet falls back to a plain directory backup.
-                TransactionProjectScope? buildScope = null;
                 try { buildScope = TransactionScopeRules.Resolve(buildTarget.InputPath); }
                 catch (TransactionException)
                 {
@@ -1636,6 +1636,10 @@ public sealed unsafe partial class AutoshopEngine
             }
         }
 
+        // A failed rebuild of an existing project must roll back to the pre-build backup instead of
+        // leaving a half-built target behind (task book §3.1/§3.5).
+        try
+        {
         PlcModelDescriptor model = HcpProjectXml.ResolveModel(AutoShopDir, requestedModel);
         // Defer .hcpp packing until the end of the full build + compile pipeline
         ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: true, packHcppOverride: packOverride);
@@ -1822,6 +1826,61 @@ public sealed unsafe partial class AutoshopEngine
             };
         }
         return AttachBuildOutputDeclaration(rawResult, ws, buildTarget, preExistingProject, preBuildBackup);
+        }
+        catch (Exception ex) when (preExistingProject && preBuildBackup != null)
+        {
+            bool rolledBack = TryRollbackBuild(buildScope, buildTarget.TargetDir, preBuildBackup, out string? rbError);
+            string rollbackCode = rolledBack ? TransactionCodes.ApplyFailedRolledBack : TransactionCodes.ApplyFailedRollbackFailed;
+            string message = rolledBack
+                ? $"{rollbackCode}: build_project failed; the existing target was restored from pre-build backup '{preBuildBackup.BackupId}'. Build error: {ex.Message}"
+                : $"{rollbackCode}: build_project failed and automatic rollback also failed ({rbError}). Restore backup '{preBuildBackup.BackupId}' at '{preBuildBackup.BackupPath}' manually. Build error: {ex.Message}";
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = rollbackCode,
+                ["error"] = message,
+                ["tool"] = "build_project",
+                ["writeMode"] = "buildOutput",
+                ["target"] = new JsonObject
+                {
+                    ["projectPath"] = buildTarget.InputPath,
+                    ["targetDir"] = buildTarget.TargetDir
+                },
+                ["backupId"] = preBuildBackup.BackupId,
+                ["backupPath"] = preBuildBackup.BackupPath,
+                ["rolledBack"] = rolledBack,
+                ["rollbackAvailable"] = true
+            };
+        }
+    }
+
+    // Restores an existing build target from its pre-build backup after a failed rebuild and verifies
+    // the restored scope against the backup fingerprint. Returns false when restore or verification fails.
+    private static bool TryRollbackBuild(TransactionProjectScope? scope, string targetDir, BackupManifest backup, out string? error)
+    {
+        error = null;
+        try
+        {
+            string root = scope?.RootDir ?? targetDir;
+            DirectorySnapshot before = scope != null
+                ? TransactionRules.CaptureScope(scope, root)
+                : ProjectSnapshotRules.CaptureDirectory(root);
+            ProjectBackupStore.RestoreInto(backup.BackupPath, backup, root, before);
+            DirectorySnapshot after = scope != null
+                ? TransactionRules.CaptureScope(scope, root)
+                : ProjectSnapshotRules.CaptureDirectory(root);
+            if (!string.Equals(after.Fingerprint, backup.ProjectFingerprint, StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"fingerprint mismatch after restore (current {after.Fingerprint[..16]}..., backup {backup.ProjectFingerprint[..16]}...)";
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
     }
 
     // Declares build_project output explicitly (writeMode=buildOutput): target directory scope, plus

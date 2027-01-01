@@ -154,7 +154,7 @@ public sealed unsafe partial class AutoshopEngine
         {
             StagingWorkspace.CopyDirectory(stagingDir, verifyRoot);
             string hcpRel = scope.StagedHcpRelativePath();
-            string hcpPath = Path.Combine(verifyRoot, hcpRel.Replace('/', Path.DirectorySeparatorChar));
+            string hcpPath = TransactionRules.EnsureStagedHcp(scope, verifyRoot);
             if (!File.Exists(hcpPath))
             {
                 outcome.Reason = $"readback: staged project file not found: {hcpRel}";
@@ -163,7 +163,7 @@ public sealed unsafe partial class AutoshopEngine
             var ws = new ProjectWorkspaceContext
             {
                 HcpPath = hcpPath,
-                ProjectDir = verifyRoot,
+                ProjectDir = Path.GetDirectoryName(hcpPath) ?? verifyRoot,
                 ProjectName = Path.GetFileNameWithoutExtension(hcpPath),
                 AutoPackHcpp = false
             };
@@ -257,7 +257,7 @@ public sealed unsafe partial class AutoshopEngine
             ProjectModel baselineModel = LoadProjectModelIsolated(scope.InputPath, scope.Kind, readWarnings);
             StagingWorkspace.CopyDirectory(stagingDir, semRoot);
             string hcpRel = scope.StagedHcpRelativePath();
-            string hcpPath = Path.Combine(semRoot, hcpRel.Replace('/', Path.DirectorySeparatorChar));
+            string hcpPath = TransactionRules.EnsureStagedHcp(scope, semRoot);
             if (!File.Exists(hcpPath))
             {
                 outcome.Reason = $"staged project file not found: {hcpRel}";
@@ -266,7 +266,7 @@ public sealed unsafe partial class AutoshopEngine
             var sws = new ProjectWorkspaceContext
             {
                 HcpPath = hcpPath,
-                ProjectDir = semRoot,
+                ProjectDir = Path.GetDirectoryName(hcpPath) ?? semRoot,
                 ProjectName = Path.GetFileNameWithoutExtension(hcpPath),
                 AutoPackHcpp = false
             };
@@ -304,7 +304,7 @@ public sealed unsafe partial class AutoshopEngine
         {
             StagingWorkspace.CopyDirectory(stagingDir, compRoot);
             string hcpRel = scope.StagedHcpRelativePath();
-            string hcpPath = Path.Combine(compRoot, hcpRel.Replace('/', Path.DirectorySeparatorChar));
+            string hcpPath = TransactionRules.EnsureStagedHcp(scope, compRoot);
             if (!File.Exists(hcpPath))
             {
                 return new JsonObject
@@ -318,7 +318,7 @@ public sealed unsafe partial class AutoshopEngine
             var cws = new ProjectWorkspaceContext
             {
                 HcpPath = hcpPath,
-                ProjectDir = compRoot,
+                ProjectDir = Path.GetDirectoryName(hcpPath) ?? compRoot,
                 ProjectName = Path.GetFileNameWithoutExtension(hcpPath),
                 AutoPackHcpp = false
             };
@@ -620,6 +620,7 @@ public sealed unsafe partial class AutoshopEngine
                         return TxError(TransactionCodes.ApplyFailedRolledBack, $"'{tool}' returned a non-ok result; nothing was committed.", tool, new { result = resultNode, transaction = failTx });
                     }
 
+                    TransactionRules.DropTransientHcppWorkDir(scope, stagingDir, baseline);
                     DirectorySnapshot staged = TransactionRules.CaptureScope(scope, stagingDir);
                     FileDiff diff = ProjectSnapshotRules.Diff(baseline, staged);
                     TransactionRules.ChangeClassification cls = TransactionRules.Classify(diff, meta.AllowedSourceGlobs, meta.AllowedArtifactGlobs);
@@ -824,6 +825,7 @@ public sealed unsafe partial class AutoshopEngine
                             new { failedOperationIndex = failedIdx, operationResults = opResults, applied = false, sourceUntouched = true });
                     }
 
+                    TransactionRules.DropTransientHcppWorkDir(scope, stagingDir, baseline);
                     DirectorySnapshot staged = TransactionRules.CaptureScope(scope, stagingDir);
                     FileDiff diff = ProjectSnapshotRules.Diff(baseline, staged);
                     string[] sourceGlobs = planOps.SelectMany(o => WriteToolCatalog.Get(o.Tool).AllowedSourceGlobs).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -1010,6 +1012,7 @@ public sealed unsafe partial class AutoshopEngine
                             new { planId, failedOperationIndex = failedIdx, operationResults = opResults, applied = false, sourceUntouched = true, rolledBack = true, rollbackFailed = false, backupId = manifest.BackupId, backupPath = manifest.BackupPath });
                     }
 
+                    TransactionRules.DropTransientHcppWorkDir(scope, stagingDir, baseline);
                     DirectorySnapshot staged = TransactionRules.CaptureScope(scope, stagingDir);
                     FileDiff diff = ProjectSnapshotRules.Diff(baseline, staged);
                     TransactionRules.ChangeClassification cls = TransactionRules.Classify(diff, plan.AllowedSourceGlobs, plan.AllowedArtifactGlobs);
@@ -1200,22 +1203,14 @@ public sealed unsafe partial class AutoshopEngine
         try
         {
             string backupId = (GetStr(args, "backupId") ?? "").Trim();
-            string rawBackupRoot = GetStr(args, "backupRoot") ?? "";
-            string backupsRoot;
-            if (string.IsNullOrWhiteSpace(rawBackupRoot))
-            {
-                backupsRoot = store.BackupsDir;
-            }
-            else
-            {
-                if (ProjectPaths.IsUncOrDevicePath(rawBackupRoot) || ProjectPaths.HasInvalidPathChars(rawBackupRoot))
-                    throw new TransactionException(TransactionCodes.UnsupportedPath, $"UNSUPPORTED_PATH: invalid backupRoot: {rawBackupRoot}");
-                backupsRoot = Path.GetFullPath(rawBackupRoot.Trim());
-            }
-            (string backupDir, BackupManifest manifest) = ProjectBackupStore.FindAndVerify(backupsRoot, backupId);
-
             string rawProject = GetStr(args, "projectPath") ?? "";
             TransactionProjectScope scope = TransactionScopeRules.Resolve(rawProject);
+            // backupRoot goes through the same guard as every other backup path: UNC/invalid chars
+            // rejected, and the root (including junction/symlink aliases) must resolve OUTSIDE the
+            // source project root.
+            string backupsRoot = store.ResolveBackupRoot(GetStr(args, "backupRoot") ?? "", scope.RootDir);
+            (string backupDir, BackupManifest manifest) = ProjectBackupStore.FindAndVerify(backupsRoot, backupId);
+
             if (!string.Equals(scope.RootDir, manifest.ProjectDir, StringComparison.OrdinalIgnoreCase))
                 throw new TransactionException(TransactionCodes.BackupMismatch,
                     $"BACKUP_MISMATCH: backup '{manifest.BackupId}' belongs to project directory '{manifest.ProjectDir}', not to '{scope.RootDir}'. Cross-project restore is refused.");
@@ -1224,7 +1219,7 @@ public sealed unsafe partial class AutoshopEngine
                     $"CONFIRM_REQUIRED: restore_backup overwrites project '{scope.RootDir}' with backup '{manifest.BackupId}'. Pass confirm=true.");
 
             string backupParentRoot = Path.GetDirectoryName(TransactionPathUtil.Normalize(backupDir)) ?? store.BackupsDir;
-            if (ProjectPaths.IsInside(backupParentRoot, scope.RootDir))
+            if (ProjectPaths.IsInside(backupParentRoot, scope.RootDir) || PathEscapeRules.ResolvesInside(backupParentRoot, scope.RootDir))
                 throw new TransactionException(TransactionCodes.BackupInsideSource,
                     $"BACKUP_INSIDE_SOURCE: backup root '{backupParentRoot}' is inside the source project directory.");
 

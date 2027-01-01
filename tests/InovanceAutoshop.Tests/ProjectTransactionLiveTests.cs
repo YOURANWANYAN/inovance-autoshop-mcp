@@ -105,6 +105,26 @@ public class ProjectTransactionLiveTests
         }
     }
 
+    private static bool TryCreateJunction(string linkPath, string targetPath)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using Process p = Process.Start(psi)!;
+            p.WaitForExit(15000);
+            return p.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch { return false; }
+    }
+
     private static Dictionary<string, string> SnapshotWithMeta(string dir)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -125,6 +145,22 @@ public class ProjectTransactionLiveTests
         {
             Assert.True(b.TryGetValue(kv.Key, out string? v), $"{context}: missing file {kv.Key}");
             Assert.Equal(kv.Value, v);
+        }
+    }
+
+    // Restore rewrites changed files, so mtime is not preserved; bytes (size|sha) must be.
+    private static void AssertSameContent(Dictionary<string, string> a, Dictionary<string, string> b, string context)
+    {
+        static string Content(string meta)
+        {
+            string[] parts = meta.Split('|');
+            return parts.Length >= 3 ? parts[0] + "|" + parts[2] : meta;
+        }
+        Assert.True(a.Count == b.Count, $"{context}: file count {a.Count} != {b.Count}");
+        foreach (var kv in a)
+        {
+            Assert.True(b.TryGetValue(kv.Key, out string? v), $"{context}: missing file {kv.Key}");
+            Assert.Equal(Content(kv.Value), Content(v!));
         }
     }
 
@@ -561,6 +597,20 @@ public class ProjectTransactionLiveTests
                 Assert.True(File.Exists(ow.GetProperty("backupPath").GetString()!));
             }
 
+            // 7b) restore_backup with a backupRoot junction that points INTO the project must be refused
+            // (review defect 3): resolve the real path, not just the lexical one.
+            string bkLink = Path.Combine(tmpRoot, "bk 别名");
+            if (TryCreateJunction(bkLink, projDir))
+            {
+                var (_, outJuncBk) = RunCli("autoshop_restore_backup", new { backupId = "bk-does-not-matter", projectPath = hcp, backupRoot = bkLink, confirm = true }, txHome);
+                using (var d = JsonDocument.Parse(outJuncBk))
+                {
+                    Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outJuncBk);
+                    Assert.Equal("BACKUP_INSIDE_SOURCE", d.RootElement.GetProperty("code").GetString());
+                }
+                try { Directory.Delete(bkLink); } catch { }
+            }
+
             // 8) no leftovers after failures/commits (§4.8): staging temp roots, commit temp files, plan temp files.
             var tempAfter = Directory.GetDirectories(Path.GetTempPath(), "inovance-tx-*").Select(Path.GetFileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
             tempAfter.ExceptWith(tempBefore);
@@ -640,6 +690,127 @@ public class ProjectTransactionLiveTests
                 Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outAgain);
                 Assert.True(d.RootElement.GetProperty("noChanges").GetBoolean(), outAgain);
             }
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); } catch { }
+        }
+    }
+
+    private static string FileSha(string path) =>
+        Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+
+    // Live acceptance for a .hcpp project transaction (review defects 1+2):
+    // prepare_edit/apply_edit must work on the archive-only .hcpp scope, commit only the archive
+    // (no transient "<stem>_project/" files), verify readback in the right directory and restore.
+    [SkippableFact]
+    public void TransactionLayer_OptionalLiveProject_HcppPrepareApplyReadbackRestore()
+    {
+        string? envProject = Environment.GetEnvironmentVariable("AUTOSHOP_P0B_E2E_PROJECT");
+        if (string.IsNullOrWhiteSpace(envProject) || (!File.Exists(envProject) && !Directory.Exists(envProject)))
+            Skip.If(true, "Set AUTOSHOP_P0B_E2E_PROJECT to a disposable copy of an AutoShop project (.hcp or directory) to run this live acceptance test.");
+        Assert.True(File.Exists(McpExePath), $"Build solution first so '{McpExePath}' exists.");
+
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "inovance_p0b_hcpptx_" + Guid.NewGuid().ToString("N")[..8]);
+        string txHome = Path.Combine(tmpRoot, "txhome");
+        string srcDir = Directory.Exists(envProject!) ? envProject! : Path.GetDirectoryName(envProject!)!;
+        string projDir = Path.Combine(tmpRoot, "归档 副本");
+        try
+        {
+            Directory.CreateDirectory(projDir);
+            string hcpp = Path.Combine(projDir, "TxHcppSample.hcpp");
+            HcppContainer.Pack(srcDir, hcpp);
+            string beforeSha = FileSha(hcpp);
+
+            var (_, outPrep) = RunCli("autoshop_prepare_edit", new
+            {
+                projectPath = hcpp,
+                operations = new object[] { new { tool = "upsert_st_pou", args = new { pouName = "SBR_HCPP_TX", pouKind = "SBR", code = "g_hcppTx := 1;" } } },
+                verify = true
+            }, txHome);
+            string planId;
+            string backupId;
+            using (var d = JsonDocument.Parse(outPrep))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outPrep);
+                planId = d.RootElement.GetProperty("planId").GetString()!;
+                backupId = d.RootElement.GetProperty("backupId").GetString()!;
+                JsonElement ver = d.RootElement.GetProperty("verification");
+                Assert.Equal("readback", ver.GetProperty("method").GetString());
+                Assert.True(ver.GetProperty("passed").GetBoolean(), outPrep);
+                var expected = d.RootElement.GetProperty("expectedChangedFiles").EnumerateArray().Select(e => e.GetString()).ToList();
+                Assert.Equal(new[] { "TxHcppSample.hcpp" }, expected.ToArray());
+                Assert.Contains("SBR_HCPP_TX", outPrep);
+            }
+            Assert.Equal(new[] { "TxHcppSample.hcpp" }, Directory.GetFileSystemEntries(projDir).Select(Path.GetFileName).ToArray());
+            Assert.Equal(beforeSha, FileSha(hcpp));
+
+            var (_, outApply) = RunCli("autoshop_apply_edit", new { planId, confirm = true }, txHome);
+            using (var d = JsonDocument.Parse(outApply))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outApply);
+                var changed = d.RootElement.GetProperty("changedFiles").EnumerateArray().Select(e => e.GetString()).ToList();
+                Assert.Equal(new[] { "TxHcppSample.hcpp" }, changed.ToArray());
+            }
+            Assert.NotEqual(beforeSha, FileSha(hcpp));
+            Assert.Equal(new[] { "TxHcppSample.hcpp" }, Directory.GetFileSystemEntries(projDir).Select(Path.GetFileName).ToArray());
+
+            var (_, outRestore) = RunCli("autoshop_restore_backup", new { backupId, projectPath = hcpp, confirm = true }, txHome);
+            using (var d = JsonDocument.Parse(outRestore))
+            {
+                Assert.True(d.RootElement.GetProperty("ok").GetBoolean(), outRestore);
+                Assert.True(d.RootElement.GetProperty("verifiedRestored").GetBoolean(), outRestore);
+            }
+            Assert.Equal(beforeSha, FileSha(hcpp));
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); } catch { }
+        }
+    }
+
+    // Live acceptance for review defect 4: a failed rebuild of an existing target must roll
+    // back to the pre-build backup and leave the project byte/timestamp identical.
+    [SkippableFact]
+    public void TransactionLayer_OptionalLiveProject_BuildFailureRollsBackExistingTarget()
+    {
+        string? envProject = Environment.GetEnvironmentVariable("AUTOSHOP_P0B_E2E_PROJECT");
+        if (string.IsNullOrWhiteSpace(envProject) || (!File.Exists(envProject) && !Directory.Exists(envProject)))
+            Skip.If(true, "Set AUTOSHOP_P0B_E2E_PROJECT to a disposable copy of an AutoShop project (.hcp or directory) to run this live acceptance test.");
+        Assert.True(File.Exists(McpExePath), $"Build solution first so '{McpExePath}' exists.");
+
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "inovance_p0b_buildrb_" + Guid.NewGuid().ToString("N")[..8]);
+        string txHome = Path.Combine(tmpRoot, "txhome");
+        string srcDir = Directory.Exists(envProject!) ? envProject! : Path.GetDirectoryName(envProject!)!;
+        string projDir = Path.Combine(tmpRoot, "失败 副本", "proj");
+        try
+        {
+            CopyDir(srcDir, projDir);
+            string hcpName = Directory.Exists(envProject!) ? Directory.GetFiles(projDir, "*.hcp", SearchOption.TopDirectoryOnly).Select(Path.GetFileName).First()! : Path.GetFileName(envProject!);
+            string hcp = Path.Combine(projDir, hcpName);
+            var beforeMeta = SnapshotWithMeta(projDir);
+            string backupRoot = Path.Combine(tmpRoot, "bk");
+
+            // A declarative ST POU without "code" makes the build body throw after the clean project
+            // was already written over the target -> must restore the pre-build backup.
+            var (_, outBuild) = RunCli("autoshop_build_project", new
+            {
+                projectPath = hcp,
+                confirm = true,
+                compile = false,
+                backupRoot,
+                pous = new object[] { new { name = "SBR_NO_CODE", kind = "SBR", language = "ST" } }
+            }, txHome);
+            using (var d = JsonDocument.Parse(outBuild))
+            {
+                Assert.False(d.RootElement.GetProperty("ok").GetBoolean(), outBuild);
+                Assert.Equal("APPLY_FAILED_ROLLED_BACK", d.RootElement.GetProperty("code").GetString());
+                Assert.True(d.RootElement.GetProperty("rolledBack").GetBoolean(), outBuild);
+                string bid = d.RootElement.GetProperty("backupId").GetString()!;
+                Assert.False(string.IsNullOrWhiteSpace(bid));
+                Assert.True(File.Exists(Path.Combine(d.RootElement.GetProperty("backupPath").GetString()!, "manifest.json")), outBuild);
+            }
+            AssertSameContent(beforeMeta, SnapshotWithMeta(projDir), "after failed build rollback");
         }
         finally
         {
