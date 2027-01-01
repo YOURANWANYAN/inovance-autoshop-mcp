@@ -1,0 +1,332 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using InovanceAutoshop.Worker;
+using Xunit;
+
+namespace InovanceAutoshop.Tests;
+
+// P0/P1 补测：规则层地址/表项边界、合成工程原生真值逐行对照、live fail-closed 场景固化、
+// 输出失败原子性、变量改名/删除/地址表残留旧名交叉校验、非 GBK 字符 fail-closed。
+public class HmiVariableExportP0P1RulesTests
+{
+    [Theory]
+    [InlineData(0x0, 1, 0x0, true, "")]
+    [InlineData(0x0FFFFFFF, 0x10000000, 0x0FFFFFFF, true, "")]
+    public void TryValidateLeafAddress_ValidBoundary(ulong raw, ulong ownerEnd, uint expected, bool ok, string expectedCode)
+    {
+        bool r = HmiVariableExportRules.TryValidateLeafAddress("T", "v", raw, ownerEnd, out uint addr, out string code, out string message);
+        Assert.Equal(ok, r);
+        Assert.Equal(expected, addr);
+        Assert.Equal(expectedCode, code);
+        Assert.Equal("", message);
+    }
+
+    [Fact]
+    public void TryValidateLeafAddress_OutOfSevenHexRange_ReturnsAddrOutOfRange()
+    {
+        bool r = HmiVariableExportRules.TryValidateLeafAddress("MainVar", "v", 0x10000000, 0x10000010, out uint addr, out string code, out string message);
+        Assert.False(r);
+        Assert.Equal(0u, addr);
+        Assert.Equal("ADDR_OUT_OF_RANGE", code);
+        Assert.Contains("MainVar.v", message);
+        Assert.Contains("0x10000000", message);
+    }
+
+    [Theory]
+    [InlineData(0x1000u, 0x1000u)] // raw == ownerEnd: first leaf outside declared range
+    [InlineData(0x1001u, 0x1000u)]
+    public void TryValidateLeafAddress_LayoutOutOfOwnerRange_ReturnsAddrLayoutOutOfRange(uint raw, uint ownerEnd)
+    {
+        bool r = HmiVariableExportRules.TryValidateLeafAddress("MainVar", "st.member", raw, ownerEnd, out uint addr, out string code, out string message);
+        Assert.False(r);
+        Assert.Equal(0u, addr);
+        Assert.Equal("ADDR_LAYOUT_OUT_OF_RANGE", code);
+        Assert.Contains("MainVar.st.member", message);
+        Assert.Contains("0x" + ownerEnd.ToString("X"), message);
+    }
+
+    [Fact]
+    public void ValidateTableEntry_NullPointerOrEmptyName_FailsClosedWithTableEntryInvalid()
+    {
+        var nullIssue = HmiVariableExportRules.ValidateTableEntry("MainVar", 3, pointerPresent: false, name: null);
+        Assert.NotNull(nullIssue);
+        Assert.Equal("TABLE_ENTRY_INVALID", nullIssue!.Value.Code);
+        Assert.Contains("MainVar", nullIssue.Value.Message);
+        Assert.Contains("#3", nullIssue.Value.Message);
+
+        foreach (string? bad in new[] { null, "", "   ", "\t" })
+        {
+            var issue = HmiVariableExportRules.ValidateTableEntry("MainVar", 7, pointerPresent: true, name: bad);
+            Assert.NotNull(issue);
+            Assert.Equal("TABLE_ENTRY_INVALID", issue!.Value.Code);
+            Assert.Contains("#7", issue.Value.Message);
+        }
+
+        Assert.Null(HmiVariableExportRules.ValidateTableEntry("MainVar", 0, pointerPresent: true, name: "bFlag"));
+    }
+}
+
+public class HmiVariableExportP0P1LiveTests
+{
+    private static string RepoRoot => McpTestHost.RepoRoot;
+    private static string McpExePath => McpTestHost.ResolveMcpExePath();
+
+    private static (int ExitCode, string Stdout, string Stderr) RunCli(string toolName, object? argsObj = null, IDictionary<string, string?>? env = null)
+    {
+        string? tmpArgFile = null;
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = McpExePath,
+                WorkingDirectory = RepoRoot,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            if (env != null)
+            {
+                foreach (var kv in env)
+                {
+                    if (kv.Value == null) psi.Environment.Remove(kv.Key);
+                    else psi.Environment[kv.Key] = kv.Value;
+                }
+            }
+            psi.ArgumentList.Add("cli");
+            psi.ArgumentList.Add(toolName);
+            if (argsObj != null)
+            {
+                tmpArgFile = Path.Combine(Path.GetTempPath(), "mcp_cli_arg_" + Guid.NewGuid().ToString("N") + ".json");
+                File.WriteAllText(tmpArgFile, JsonSerializer.Serialize(argsObj), new UTF8Encoding(false));
+                psi.ArgumentList.Add("@" + tmpArgFile);
+            }
+            using Process p = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start inovance-autoshop-mcp.exe");
+            string stdout = p.StandardOutput.ReadToEnd();
+            string stderr = p.StandardError.ReadToEnd();
+            p.WaitForExit(240_000);
+            return (p.ExitCode, stdout, stderr);
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(tmpArgFile) && File.Exists(tmpArgFile)) File.Delete(tmpArgFile);
+        }
+    }
+
+    private static JsonElement Json(string stdout)
+    {
+        using var doc = JsonDocument.Parse(stdout);
+        return doc.RootElement.Clone();
+    }
+
+    private static object ExportArgs(string projectPath, string outputPath, string addressSync = "never", bool overwrite = false) => new
+    {
+        projectPath,
+        tables = new[] { "MainVar" },
+        outputPath,
+        addressSync,
+        overwrite
+    };
+
+    private static void CopyDirectory(string srcDir, string dstDir)
+    {
+        Directory.CreateDirectory(dstDir);
+        foreach (string file in Directory.EnumerateFiles(srcDir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(srcDir, file);
+            string target = Path.Combine(dstDir, rel);
+            string? parent = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            File.Copy(file, target, overwrite: true);
+        }
+    }
+
+    private static string NewProjectCopy(string fixtureProjectDir, string tempRoot, string name)
+    {
+        string dst = Path.Combine(tempRoot, name);
+        CopyDirectory(fixtureProjectDir, dst);
+        return Path.Combine(dst, "HmiFixture.hcp");
+    }
+
+    private static string NewOutDir(string tempRoot, string name)
+    {
+        string dir = Path.Combine(tempRoot, "out_" + name);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static Dictionary<string, string> SnapshotProject(string projectDir)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string file in Directory.EnumerateFiles(projectDir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(projectDir, file);
+            using FileStream fs = File.OpenRead(file);
+            string hash = Convert.ToHexString(SHA256.HashData(fs));
+            map[rel] = hash + "@" + fs.Length;
+        }
+        return map;
+    }
+
+    private static string[] ReadStrictGbkLines(string path)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        byte[] raw = File.ReadAllBytes(path);
+        Assert.False(raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF);
+        return Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)
+            .GetString(raw).Split("\r\n");
+    }
+
+    private static string[] DataRows(string[] lines)
+    {
+        Assert.Equal("名称,连接,数据类型,长度,数组计数,地址,采集周期,采集模式,上限,下限,初始值,注释,变量组Id", lines[17]);
+        return lines.Skip(18).Where(l => l.Length > 0).ToArray();
+    }
+
+    private static void AssertFatal(JsonElement root, string expectedCode, string outputPath, string outDir)
+    {
+        Assert.False(root.GetProperty("ok").GetBoolean(), $"expected failure {expectedCode}");
+        Assert.Equal(expectedCode, root.GetProperty("code").GetString());
+        string[] issueCodes = root.GetProperty("issues").EnumerateArray().Select(e => e.GetProperty("code").GetString()!).ToArray();
+        Assert.Contains(expectedCode, issueCodes);
+        Assert.False(File.Exists(outputPath), $"fail-closed export must not leave {outputPath}");
+        Assert.Empty(Directory.EnumerateFiles(outDir, "*.tmp-*"));
+    }
+
+    [SkippableFact]
+    public void SyntheticFixture_NativeBaseline_FailClosed_Atomicity_AndCrossChecks()
+    {
+        string? fixture = Environment.GetEnvironmentVariable("AUTOSHOP_HMI_SYNTH_FIXTURE");
+        if (string.IsNullOrWhiteSpace(fixture) || !Directory.Exists(Path.Combine(fixture, "project")))
+            Skip.If(true, "Set AUTOSHOP_HMI_SYNTH_FIXTURE to tests/fixtures/hmi_synthetic to run synthetic live HMI export tests.");
+        string fixtureProject = Path.Combine(fixture, "project");
+        string nativeCsv = Path.Combine(fixture, "MainVar_native.csv");
+        Assert.True(File.Exists(nativeCsv), $"missing native baseline {nativeCsv}");
+        Assert.True(File.Exists(McpExePath), $"Build solution first so '{McpExePath}' exists.");
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), "inovance_hmi_p0p1_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            // P0-1: synthetic project export must match AutoShop native MainVar export row-by-row (62 rows, 0 diff).
+            string baseHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_base");
+            string baseDir = Path.GetDirectoryName(baseHcp)!;
+            var before = SnapshotProject(baseDir);
+            string outDir = NewOutDir(tempRoot, "baseline");
+            string ownCsv = Path.Combine(outDir, "own.csv");
+            var r = RunCli("autoshop_export_hmi_variables", ExportArgs(baseHcp, ownCsv));
+            Assert.True(r.ExitCode == 0, r.Stdout + "\n" + r.Stderr);
+            JsonElement root = Json(r.Stdout);
+            Assert.True(root.GetProperty("ok").GetBoolean(), r.Stdout);
+            Assert.Equal(62, root.GetProperty("rowCount").GetInt32());
+            Assert.Equal(new[] { "MainVar" }, root.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray());
+            string[] ownRows = DataRows(ReadStrictGbkLines(ownCsv));
+            string[] nativeRows = DataRows(ReadStrictGbkLines(nativeCsv));
+            Assert.Equal(62, ownRows.Length);
+            Assert.Equal(nativeRows, ownRows); // exact line equality including address/type/length/comment/order
+            var after = SnapshotProject(baseDir);
+            Assert.Equal(before.Count, after.Count);
+            foreach (var kv in before) Assert.Equal(kv.Value, after[kv.Key]);
+
+            // P0-2a: missing address map -> ADDR_MAP_MISSING, no output file.
+            string nomapHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_nomap");
+            File.Delete(Path.Combine(Path.GetDirectoryName(nomapHcp)!, "VarNameAndAddr.csv"));
+            string nomapOutDir = NewOutDir(tempRoot, "nomap");
+            string nomapOut = Path.Combine(nomapOutDir, "nomap.csv");
+            var rNoMap = RunCli("autoshop_export_hmi_variables", ExportArgs(nomapHcp, nomapOut));
+            AssertFatal(Json(rNoMap.Stdout), "ADDR_MAP_MISSING", nomapOut, nomapOutDir);
+
+            // P0-2b: variable present in gvt but missing from saved address map -> ADDR_UNALLOCATED (never).
+            string unallocNeverHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_unalloc_never");
+            string unallocNeverDir = Path.GetDirectoryName(unallocNeverHcp)!;
+            string mapNever = Path.Combine(unallocNeverDir, "VarNameAndAddr.csv");
+            string mapTextNever = File.ReadAllText(mapNever, Encoding.Unicode);
+            string filteredNever = string.Join("\r\n", mapTextNever.Split("\r\n").Where(l => !l.StartsWith("i16\t", StringComparison.Ordinal)));
+            File.WriteAllText(mapNever, filteredNever, Encoding.Unicode);
+            string unallocNeverOutDir = NewOutDir(tempRoot, "unalloc_never");
+            string unallocNeverOut = Path.Combine(unallocNeverOutDir, "unalloc_never.csv");
+            var rUnallocNever = RunCli("autoshop_export_hmi_variables", ExportArgs(unallocNeverHcp, unallocNeverOut, "never"));
+            AssertFatal(Json(rUnallocNever.Stdout), "ADDR_UNALLOCATED", unallocNeverOut, unallocNeverOutDir);
+
+            // P0-2c: same missing-map variable with addressSync=auto -> still ADDR_UNALLOCATED, no output.
+            string unallocAutoHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_unalloc_auto");
+            string unallocAutoDir = Path.GetDirectoryName(unallocAutoHcp)!;
+            string mapAuto = Path.Combine(unallocAutoDir, "VarNameAndAddr.csv");
+            string mapTextAuto = File.ReadAllText(mapAuto, Encoding.Unicode);
+            string filteredAuto = string.Join("\r\n", mapTextAuto.Split("\r\n").Where(l => !l.StartsWith("i16\t", StringComparison.Ordinal)));
+            File.WriteAllText(mapAuto, filteredAuto, Encoding.Unicode);
+            string unallocAutoOutDir = NewOutDir(tempRoot, "unalloc_auto");
+            string unallocAutoOut = Path.Combine(unallocAutoOutDir, "unalloc_auto.csv");
+            var rUnallocAuto = RunCli("autoshop_export_hmi_variables", ExportArgs(unallocAutoHcp, unallocAutoOut, "auto"));
+            AssertFatal(Json(rUnallocAuto.Stdout), "ADDR_UNALLOCATED", unallocAutoOut, unallocAutoOutDir);
+
+            // P1-6: stale/extra map entry for a deleted/renamed-away variable must not leak a row; export stays valid.
+            string staleHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_stale");
+            string staleDir = Path.GetDirectoryName(staleHcp)!;
+            string staleMap = Path.Combine(staleDir, "VarNameAndAddr.csv");
+            File.AppendAllText(staleMap, "H_Legacy\t0X2250500\t旧变量\t1\r\n", Encoding.Unicode);
+            string staleOutDir = NewOutDir(tempRoot, "stale");
+            string staleOut = Path.Combine(staleOutDir, "stale.csv");
+            var rStale = RunCli("autoshop_export_hmi_variables", ExportArgs(staleHcp, staleOut, "never"));
+            Assert.True(rStale.ExitCode == 0, rStale.Stdout + "\n" + rStale.Stderr);
+            Assert.True(Json(rStale.Stdout).GetProperty("ok").GetBoolean(), rStale.Stdout);
+            Assert.Equal(nativeRows, DataRows(ReadStrictGbkLines(staleOut)));
+            Assert.DoesNotContain("H_Legacy", File.ReadAllText(staleOut, Encoding.GetEncoding(936)));
+
+            // P0-3: engine-level address conflict (injected via test-only env) -> ADDR_CONFLICT, no output.
+            string conflictHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_conflict");
+            string conflictOutDir = NewOutDir(tempRoot, "conflict");
+            string conflictOut = Path.Combine(conflictOutDir, "conflict.csv");
+            var rConflict = RunCli("autoshop_export_hmi_variables", ExportArgs(conflictHcp, conflictOut, "never"),
+                new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x22503C0\"}" });
+            AssertFatal(Json(rConflict.Stdout), "ADDR_CONFLICT", conflictOut, conflictOutDir);
+
+            // P0-3: engine-level address > 7 hex digits -> ADDR_OUT_OF_RANGE, no output.
+            string oorHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_oor");
+            string oorOutDir = NewOutDir(tempRoot, "oor");
+            string oorOut = Path.Combine(oorOutDir, "oor.csv");
+            var rOor = RunCli("autoshop_export_hmi_variables", ExportArgs(oorHcp, oorOut, "never"),
+                new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x10000000\"}" });
+            AssertFatal(Json(rOor.Stdout), "ADDR_OUT_OF_RANGE", oorOut, oorOutDir);
+
+            // P1-4: output failure atomicity -- locked existing target must fail, preserve old bytes, leave no tmp residue.
+            string atomicHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_atomic");
+            string atomicOutDir = NewOutDir(tempRoot, "atomic");
+            string atomicOut = Path.Combine(atomicOutDir, "existing.csv");
+            byte[] sentinel = Encoding.ASCII.GetBytes("OLD-CSV-SENTINEL-MUST-SURVIVE");
+            File.WriteAllBytes(atomicOut, sentinel);
+            using (new FileStream(atomicOut, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var rLocked = RunCli("autoshop_export_hmi_variables", ExportArgs(atomicHcp, atomicOut, "never", overwrite: true));
+                JsonElement lockedRoot = Json(rLocked.Stdout);
+                Assert.False(lockedRoot.GetProperty("ok").GetBoolean(), rLocked.Stdout);
+                Assert.Equal("OVERWRITE_BACKUP_FAILED", lockedRoot.GetProperty("code").GetString());
+                Assert.Empty(Directory.EnumerateFiles(atomicOutDir, "*.tmp-*"));
+            }
+            Assert.Equal(sentinel, File.ReadAllBytes(atomicOut));
+
+            // P1-7: non-GBK character in comment (emoji) -> CSV_ENCODING_LOSS, no lossy '?' output, no file.
+            string emojiHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_emoji");
+            var rEmojiUpsert = RunCli("autoshop_upsert_variables", new
+            {
+                projectPath = emojiHcp,
+                tableName = "MainVar",
+                variables = new[] { new { name = "bFlag", dataType = "BOOL", comment = "含😀" } }
+            });
+            Assert.True(rEmojiUpsert.ExitCode == 0, rEmojiUpsert.Stdout + "\n" + rEmojiUpsert.Stderr);
+            Assert.True(Json(rEmojiUpsert.Stdout).GetProperty("ok").GetBoolean(), rEmojiUpsert.Stdout);
+            string emojiOutDir = NewOutDir(tempRoot, "emoji");
+            string emojiOut = Path.Combine(emojiOutDir, "emoji.csv");
+            var rEmoji = RunCli("autoshop_export_hmi_variables", ExportArgs(emojiHcp, emojiOut, "never"));
+            AssertFatal(Json(rEmoji.Stdout), "CSV_ENCODING_LOSS", emojiOut, emojiOutDir);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+}

@@ -315,6 +315,47 @@ public static class HmiVariableExportRules
         }
         return sb.ToString();
     }
+
+    /// <summary>
+    /// Validates a raw variable-table entry before expansion. A null entry pointer or an empty/whitespace-only
+    /// variable name must abort the whole export instead of being silently skipped (a skipped variable would
+    /// silently drop HMI-visible variables).
+    /// </summary>
+    public static (string Code, string Message)? ValidateTableEntry(string tableName, int index, bool pointerPresent, string? name)
+    {
+        if (!pointerPresent)
+            return ("TABLE_ENTRY_INVALID", $"Variable table '{tableName}' entry #{index} returned a null pointer; entries cannot be trusted and export was aborted.");
+        if (string.IsNullOrWhiteSpace(name))
+            return ("TABLE_ENTRY_INVALID", $"Variable table '{tableName}' entry #{index} has an empty or whitespace-only variable name; export was aborted.");
+        return null;
+    }
+
+    /// <summary>
+    /// Validates a calculated leaf bit address against the EasyMonitor 7-hex-digit limit and its owning variable's
+    /// declared bit-range end. Returns false and a stable FatalIssues code when the address cannot be trusted.
+    /// </summary>
+    public static bool TryValidateLeafAddress(string table, string name, ulong rawAddr, ulong ownerEndExclusive,
+        out uint addr, out string code, out string message)
+    {
+        if (rawAddr > MaxBitAddress)
+        {
+            code = "ADDR_OUT_OF_RANGE";
+            message = $"Bit address 0x{rawAddr:X} for {table}.{name} exceeds the 7-hex-digit EasyMonitor limit 0x{MaxBitAddress:X}.";
+            addr = 0;
+            return false;
+        }
+        if (rawAddr >= ownerEndExclusive)
+        {
+            code = "ADDR_LAYOUT_OUT_OF_RANGE";
+            message = $"Computed leaf address 0x{rawAddr:X} for {table}.{name} lies outside its declared variable bit range end 0x{ownerEndExclusive:X}.";
+            addr = 0;
+            return false;
+        }
+        addr = (uint)rawAddr;
+        code = "";
+        message = "";
+        return true;
+    }
 }
 
 public sealed record HmiOutputCheck(bool Ok, string Code, string? Error, string FullPath, bool InsideSource, bool OverwritesExisting);

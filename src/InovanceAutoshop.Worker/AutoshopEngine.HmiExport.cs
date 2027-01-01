@@ -67,6 +67,8 @@ public sealed unsafe partial class AutoshopEngine
         public List<(string Table, string Name, uint Addr, int Bits)> AllocRanges = new();
         public List<(string Table, string Name, uint Addr, int Bits)> LeafAllocRanges = new();
         public List<(string Code, string Message)> FatalIssues = new();
+        // Test-only address injection (INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE); must stay unset in production.
+        public Dictionary<string, uint>? TestAddrOverride;
     }
 
     private object HandleExportHmiVariables(JsonElement args)
@@ -297,26 +299,25 @@ public sealed unsafe partial class AutoshopEngine
 
         // ---- post-expansion validation: refuse to emit rows whose addresses cannot be trusted ----
         ValidateHmiState(state);
-        if (state.FatalIssues.Count > 0)
+        object FatalResult() => new
         {
-            return new
-            {
-                ok = false,
-                code = state.FatalIssues[0].Code,
-                error = $"{state.FatalIssues[0].Code}: {state.FatalIssues[0].Message}",
-                projectPath = Path.GetFullPath(projectPath),
-                folderName,
-                tablesUsed,
-                issues = state.FatalIssues.Take(20).Select(f => new { code = f.Code, message = f.Message }).ToList(),
-                warnings = state.Warnings,
-                addressSync = addressSyncInfo
-            };
-        }
+            ok = false,
+            code = state.FatalIssues[0].Code,
+            error = $"{state.FatalIssues[0].Code}: {state.FatalIssues[0].Message}",
+            projectPath = Path.GetFullPath(projectPath),
+            folderName,
+            tablesUsed,
+            issues = state.FatalIssues.Take(20).Select(f => new { code = f.Code, message = f.Message }).ToList(),
+            warnings = state.Warnings,
+            addressSync = addressSyncInfo
+        };
+        if (state.FatalIssues.Count > 0)
+            return FatalResult();
 
-        // Build CSV text (GBK, CRLF).
+        // Build CSV text (GBK, CRLF). Any character not representable in GBK would be written as '?'
+        // and silently corrupt names/comments imported by the HMI, so the export is aborted instead.
         string csvText = HmiVariableExportRules.BuildCsvText(rows, DateTime.Now, Guid.NewGuid());
         byte[] bytes;
-        Encoding gbk = Encoding.GetEncoding(936);
         try
         {
             Encoding strictGbk = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
@@ -324,8 +325,9 @@ public sealed unsafe partial class AutoshopEngine
         }
         catch (EncoderFallbackException)
         {
-            bytes = gbk.GetBytes(csvText);
-            state.Warnings.Add("Some characters were not representable in GBK and were replaced with '?'.");
+            state.FatalIssues.Add(("CSV_ENCODING_LOSS",
+                "One or more variable names or comments contain characters not representable in GBK (code page 936); the CSV was not written because '?' substitution would corrupt HMI-imported names or comments."));
+            return FatalResult();
         }
 
         // Overwriting an existing target is only allowed after backing it up (artifact manifest: before/after hashes).
@@ -419,12 +421,22 @@ public sealed unsafe partial class AutoshopEngine
         for (int i = 0; i < cnt; i++)
         {
             IntPtr pVi = ((delegate* unmanaged[Thiscall]<IntPtr, int, IntPtr>)GetVSlot(pInfo, 2))(pInfo, i);
-            if (pVi == IntPtr.Zero) continue;
+            if (pVi == IntPtr.Zero)
+            {
+                var nullIssue = HmiVariableExportRules.ValidateTableEntry(tableName, i, pointerPresent: false, name: null);
+                if (nullIssue != null && st.FatalIssues.Count < 20) st.FatalIssues.Add(nullIssue.Value);
+                continue;
+            }
             string name = RawVarInfoStr(pVi, 1);
             string typeStr = RawVarInfoStr(pVi, 19);
             string comment = RawVarInfoStr(pVi, 3);
             string initVal = RawVarInfoStr(pVi, 5);
-            if (string.IsNullOrEmpty(name)) continue;
+            var nameIssue = HmiVariableExportRules.ValidateTableEntry(tableName, i, pointerPresent: true, name);
+            if (nameIssue != null)
+            {
+                if (st.FatalIssues.Count < 20) st.FatalIssues.Add(nameIssue.Value);
+                continue;
+            }
             ExpandHmiVariable(st, tableName, name, typeStr, comment, initVal, rows);
         }
     }
@@ -517,21 +529,11 @@ public sealed unsafe partial class AutoshopEngine
 
     private static bool TryCheckLeafAddress(HmiExportState st, string table, string name, ulong rawAddr, ulong ownerEndExclusive, out uint addr)
     {
-        if (rawAddr > HmiVariableExportRules.MaxBitAddress)
+        if (!HmiVariableExportRules.TryValidateLeafAddress(table, name, rawAddr, ownerEndExclusive, out addr, out string code, out string message))
         {
-            st.FatalIssues.Add(("ADDR_OUT_OF_RANGE",
-                $"Bit address 0x{rawAddr:X} for {table}.{name} exceeds the 7-hex-digit EasyMonitor limit 0x{HmiVariableExportRules.MaxBitAddress:X}."));
-            addr = 0;
+            st.FatalIssues.Add((code, message));
             return false;
         }
-        if (rawAddr >= ownerEndExclusive)
-        {
-            st.FatalIssues.Add(("ADDR_LAYOUT_OUT_OF_RANGE",
-                $"Computed leaf address 0x{rawAddr:X} for {table}.{name} lies outside its declared variable bit range end 0x{ownerEndExclusive:X}."));
-            addr = 0;
-            return false;
-        }
-        addr = (uint)rawAddr;
         return true;
     }
 
@@ -663,6 +665,35 @@ public sealed unsafe partial class AutoshopEngine
             // A variable without an entry in the GUI address map was allocated inside this headless session
             // (first-fit over unregistered system-variable holes), so its address is not trustworthy.
             if (st.CsvLoaded && !st.CsvVarNames.Contains(name)) st.NativeOnlyVars.Add(name);
+            if (st.TestAddrOverride == null)
+            {
+                st.TestAddrOverride = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+                string? rawOverride = Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE");
+                if (!string.IsNullOrWhiteSpace(rawOverride))
+                {
+                    try
+                    {
+                        using JsonDocument od = JsonDocument.Parse(rawOverride);
+                        if (od.RootElement.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (JsonProperty prop in od.RootElement.EnumerateObject())
+                            {
+                                string ov = prop.Value.ValueKind == JsonValueKind.String ? prop.Value.GetString() ?? "" : prop.Value.ToString();
+                                ov = ov.Trim();
+                                if (ov.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) ov = ov[2..];
+                                if (uint.TryParse(ov, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint fakeAddr))
+                                    st.TestAddrOverride[prop.Name] = fakeAddr;
+                            }
+                        }
+                    }
+                    catch { /* test-only override: malformed value is ignored */ }
+                }
+            }
+            if (st.TestAddrOverride.TryGetValue(name, out uint forcedAddr))
+            {
+                st.LastAddrSource = "test-override";
+                return forcedAddr;
+            }
             return addr;
         }
         return uint.MaxValue;

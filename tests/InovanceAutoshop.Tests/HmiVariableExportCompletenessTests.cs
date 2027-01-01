@@ -355,9 +355,10 @@ public class HmiVariableExportCompletenessTests
     }
 
     [Fact]
-    public void BuildCsvText_GbkNonRepresentableCharacters_AreLossyByDesign_ButEngineMarksWarning()
+    public void BuildCsvText_GbkNonRepresentableCharacters_ThrowUnderStrictGbk_AndEngineAbortsInsteadOfLossyFallback()
     {
-        // 纯 BuildCsvText 不做编码；字符如 emoji 在严格 GBK 下会抛 EncoderFallbackException（引擎捕获后降级为 '?' + 警告）。
+        // 纯 BuildCsvText 不做编码；字符如 emoji 在严格 GBK 下会抛 EncoderFallbackException。
+        // 引擎捕获该异常后返回 CSV_ENCODING_LOSS 并拒绝写文件（不再降级为 '?' + 警告），见 P0/P1 live 用例。
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         string text = HmiVariableExportRules.BuildCsvText(new[] { HmiVariableExportRules.MakeRow("A😀", "Bool", "1", 0, "BOOL", "") }, new DateTime(2027, 1, 1), Guid.Empty);
         Encoding strict = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
