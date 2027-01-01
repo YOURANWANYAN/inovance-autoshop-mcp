@@ -506,99 +506,62 @@ public sealed unsafe partial class AutoshopEngine
         return plan;
     }
 
-    // Applies the native template rewrite. Both templates are resolved and their vtables validated
-    // BEFORE any element memory is modified, so a mismatching build leaves the LD object untouched.
+    // Applies the native template conversion. Target template type is validated BEFORE any
+    // element memory is modified, so a mismatching build leaves the LD object untouched.
     private void ApplyConvertPlan(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut,
         NativeProjectSession session, bool isH530)
     {
         if (plan.Direction == "1d_to_2d")
-        {
             ApplyConvertPlan1dTo2d(pLd, env, plan, convertedOut, session, isH530);
-            return;
-        }
-        int instCount = plan.InstructionBlockCount;
-        int cmpCount = plan.CompareContactCount;
-        IntPtr instTemplate = IntPtr.Zero;
-        IntPtr compareTemplate = IntPtr.Zero;
+        else
+            ApplyConvertPlan2dTo1d(pLd, env, plan, convertedOut);
+    }
 
-        if (instCount > 0)
+    // Native 2D -> 1D, the mirror of the 1D -> 2D transplant: create a fresh 1D element with
+    // CreateLDElement(kind, 0), set its instruction text, copy the element placement / flags
+    // (0x04, 0x08, 0x28) and rewrite the cell geometry to 1D (width kept, height = 2), then point
+    // the element handle at the fresh object. Everything else (vtable, 2D operand cell array
+    // 0x5C..0x7F, embedded lists, helper pointers) stays with the fresh 1D template, so the saved
+    // LD only contains native 1D objects and the existing layout (element x/y, EXECUTE/STB boxes,
+    // network order) is left untouched. Operand descriptors are rebuilt natively from the text on
+    // load, so the old 2D descriptors are not copied over.
+    private void ApplyConvertPlan2dTo1d(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut)
+    {
+        var fnCreateLdElement = (delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10);
+        foreach (var item in plan.Items)
         {
-            instTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, LadderInstElementType, 0);
-            long vt = instTemplate == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(instTemplate).ToInt64() - env.EeBase;
-            if (instTemplate == IntPtr.Zero || vt != LadderInst1dVtableRva)
+            int kind = item.Kind == "compareContact" ? LadderCompareContactElementType : LadderInstElementType;
+            long wantVt = item.Kind == "compareContact" ? LadderCompareContactVtableRva : LadderInst1dVtableRva;
+            IntPtr fresh = fnCreateLdElement(pLd, kind, 0);
+            long vt = fresh == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(fresh).ToInt64() - env.EeBase;
+            if (fresh == IntPtr.Zero || vt != wantVt)
             {
-                throw new LadderInplaceException(
-                    "E_NATIVE_TEMPLATE_MISMATCH",
-                    $"一维指令模板类型校验失败（期望 vtable RVA 0x{LadderInst1dVtableRva:X}，实际 0x{vt:X}），已中止且未修改任何元素。");
+                throw new LadderInplaceException("E_NATIVE_TEMPLATE_MISMATCH",
+                    $"创建一维元素失败（kind={kind}, 期望 vtable 0x{wantVt:X}，实际 0x{vt:X}），已中止。");
             }
-        }
-        if (cmpCount > 0)
-        {
-            compareTemplate = ((delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10))(pLd, LadderCompareContactElementType, 0);
-            long vt = compareTemplate == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(compareTemplate).ToInt64() - env.EeBase;
-            if (compareTemplate == IntPtr.Zero || vt != LadderCompareContactVtableRva)
+            byte[] freshBytes = new byte[LadderElementSize];
+            byte[] oldBytes = new byte[LadderElementSize];
+            Marshal.Copy(fresh, freshBytes, 0, LadderElementSize);
+            Marshal.Copy(item.Ptr, oldBytes, 0, LadderElementSize);
+            // keep the fresh CString slot, then set the instruction text
+            Marshal.WriteInt32(fresh, LadderTextOffset, BitConverter.ToInt32(freshBytes, LadderTextOffset));
+            AssignCStringW((IntPtr)(fresh + LadderTextOffset), item.Text);
+            // element placement (0x04/0x08) and topology flag stay identical to the 2D block
+            Marshal.WriteInt32(fresh, 0x04, BitConverter.ToInt32(oldBytes, 0x04));
+            Marshal.WriteInt32(fresh, 0x08, BitConverter.ToInt32(oldBytes, 0x08));
+            Marshal.WriteInt32(fresh, 0x28, BitConverter.ToInt32(oldBytes, 0x28));
+            Marshal.WriteInt16(fresh, LadderGeometryOffset, (short)item.TargetWidth);
+            Marshal.WriteInt16(fresh, LadderGeometryOffset + 2, (short)Ladder1dHeight);
+            if (item.Handle == IntPtr.Zero)
+                throw new LadderInplaceException("E_ELEMENT_HANDLE_MISSING", $"元素 c{item.Conn}e{item.Elem} 缺少 handle，无法替换。");
+            Marshal.WriteIntPtr(item.Handle, 4, fresh);
+            convertedOut.Add(new
             {
-                throw new LadderInplaceException(
-                    "E_NATIVE_TEMPLATE_MISMATCH",
-                    $"比较触点模板类型校验失败（期望 vtable RVA 0x{LadderCompareContactVtableRva:X}，实际 0x{vt:X}），已中止且未修改任何元素。");
-            }
-        }
-
-        // +0x04 is the element ID, +0x1C packs width/height (rewritten to native 1D geometry below),
-        // +0x4C the instruction text pointer, etc.
-        int[] preservedOffsets = { 0x04, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, LadderTextOffset };
-
-        void Rewrite(IntPtr block, byte[] templateBytes, LadderConvertItem item)
-        {
-            byte[] blockBytes = new byte[LadderElementSize];
-            Marshal.Copy(block, blockBytes, 0, LadderElementSize);
-            Marshal.Copy(templateBytes, 0, block, LadderElementSize);
-            foreach (int off in preservedOffsets)
-                Marshal.WriteInt32(block, off, BitConverter.ToInt32(blockBytes, off));
-            // Native 1D geometry: writing back the 2D block's width/height left converted elements
-            // at 2D size (e.g. 5x6) while real 1D instructions are 2 rows tall, which made AutoShop
-            // compact the rows under a converted block into the EXECUTE/STB rectangle.
-            Marshal.WriteInt16(block, LadderGeometryOffset, (short)item.TargetWidth);
-            Marshal.WriteInt16(block, LadderGeometryOffset + 2, (short)item.TargetHeight);
-            // Preserve the source scalar/topology flags. In multi-contact or branched rungs these are
-            // not always 1/1 or 0; forcing constants breaks following elements and ConvLdToIl.
-            Marshal.WriteInt32(block, 0x08, BitConverter.ToInt32(blockBytes, 0x08));
-            Marshal.WriteInt32(block, 0x28, BitConverter.ToInt32(blockBytes, 0x28));
-        }
-
-        if (instCount > 0)
-        {
-            byte[] templateBytes = new byte[LadderElementSize];
-            Marshal.Copy(instTemplate, templateBytes, 0, LadderElementSize);
-            foreach (var item in plan.Items)
-            {
-                if (item.Kind != "instructionBlock") continue;
-                Rewrite(item.Ptr, templateBytes, item);
-                convertedOut.Add(new
-                {
-                    conn = item.Conn, elem = item.Elem, kind = item.Kind,
-                    oldVtRva = item.OldVtRva, newVtRva = "0x" + LadderInst1dVtableRva.ToString("X"),
-                    newType = LadderInstElementType, text = item.Text,
-                    width = item.TargetWidth, height = item.TargetHeight
-                });
-            }
-        }
-        if (cmpCount > 0)
-        {
-            byte[] templateBytes = new byte[LadderElementSize];
-            Marshal.Copy(compareTemplate, templateBytes, 0, LadderElementSize);
-            foreach (var item in plan.Items)
-            {
-                if (item.Kind != "compareContact") continue;
-                Rewrite(item.Ptr, templateBytes, item);
-                convertedOut.Add(new
-                {
-                    conn = item.Conn, elem = item.Elem, kind = item.Kind,
-                    oldVtRva = item.OldVtRva, newVtRva = "0x" + LadderCompareContactVtableRva.ToString("X"),
-                    newType = LadderCompareContactElementType, text = item.Text,
-                    width = item.TargetWidth, height = item.TargetHeight
-                });
-            }
+                conn = item.Conn, elem = item.Elem, kind = item.Kind,
+                oldVtRva = item.OldVtRva, newVtRva = "0x" + wantVt.ToString("X"),
+                newType = kind, text = item.Text,
+                width = item.TargetWidth, height = Ladder1dHeight
+            });
         }
     }
 
