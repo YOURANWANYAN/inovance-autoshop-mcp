@@ -139,8 +139,37 @@ public static class HmiVariableExportRules
         };
     }
 
-    public static string MakeAddress(bool isBool, uint bitAddr) =>
-        (isBool ? "UB " : "UW ") + bitAddr.ToString("X7", CultureInfo.InvariantCulture);
+    // EasyMonitor address column uses "UB|UW " + 7 uppercase hex digits; 0x10000000 and above
+    // would overflow the 7-digit width, so reject instead of silently emitting 8 digits.
+    public const uint MaxBitAddress = 0x0FFFFFFFu;
+
+    public static bool IsBitAddressInRange(uint bitAddr) => bitAddr <= MaxBitAddress;
+
+    public static string MakeAddress(bool isBool, uint bitAddr)
+    {
+        if (!IsBitAddressInRange(bitAddr))
+            throw new ArgumentOutOfRangeException(nameof(bitAddr), bitAddr,
+                $"Bit address 0x{bitAddr:X} exceeds the 7-hex-digit EasyMonitor limit 0x{MaxBitAddress:X}.");
+        return (isBool ? "UB " : "UW ") + bitAddr.ToString("X7", CultureInfo.InvariantCulture);
+    }
+
+    public readonly record struct HmiBitRange(string Label, uint Addr, long Bits);
+
+    // Finds the first overlapping pair among bit ranges (sorted by start address). Returns a
+    // diagnostic message, or null when every range is disjoint.
+    public static string? FindFirstBitRangeOverlap(IEnumerable<HmiBitRange> ranges)
+    {
+        var sorted = ranges.Where(r => r.Bits > 0).OrderBy(r => r.Addr).ToList();
+        for (int i = 1; i < sorted.Count; i++)
+        {
+            HmiBitRange prev = sorted[i - 1];
+            HmiBitRange cur = sorted[i];
+            long prevEnd = (long)prev.Addr + prev.Bits;
+            if (cur.Addr < prevEnd)
+                return $"Bit address overlap: {prev.Label} [0x{prev.Addr:X}..0x{prevEnd:X}) overlaps {cur.Label} [0x{cur.Addr:X}..0x{(long)cur.Addr + cur.Bits:X}).";
+        }
+        return null;
+    }
 
     // Native "导出为HMI变量" leaves the comment cell empty for every expanded element of a
     // primitive array member inside a struct (e.g. ST[0].afArray[1]); scalar struct members

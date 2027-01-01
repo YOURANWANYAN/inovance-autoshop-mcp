@@ -228,16 +228,39 @@ public class HmiVariableExportCompletenessTests
     [InlineData(true, 0x0000000u, "UB 0000000")]
     [InlineData(true, 0x2201BB0u, "UB 2201BB0")]
     [InlineData(false, 0x0603E80u, "UW 0603E80")]
-    [InlineData(false, 0x0FFFFFFu, "UW 0FFFFFF")]
-    [InlineData(true, 0x10000000u, "UB 10000000")] // 8 位十六进制边界：当前会溢出 7 位宽度（见方案 E 项风险）
+    [InlineData(false, 0x0FFFFFFFu, "UW FFFFFFF")]
     public void MakeAddress_FormattingContract(bool isBool, uint addr, string expected) =>
         Assert.Equal(expected, HmiVariableExportRules.MakeAddress(isBool, addr));
 
-    [Fact(Skip = "DEFECT HMI-D03: MakeAddress 用 X7 格式化，>=0x10000000 会输出 8 位地址，EasyMonitor 7 位地址列宽未验证；修复后启用")]
-    public void DefectD03_AddressAboveSevenHexDigits_MustNotEmitEightDigits()
+    // 修复 HMI-D05：地址列固定 7 位十六进制；>=0x10000000 不再静默输出 8 位，而是在规则层拒绝并由导出层转 FatalIssues。
+    [Fact]
+    public void DefectD05_AddressAboveSevenHexDigits_MustThrowNotEmitEightDigits()
     {
-        string a = HmiVariableExportRules.MakeAddress(false, 0x10000000u);
-        Assert.Fail("8 位地址被直接输出：" + a);
+        Assert.True(HmiVariableExportRules.IsBitAddressInRange(0x0FFFFFFFu));
+        Assert.False(HmiVariableExportRules.IsBitAddressInRange(0x10000000u));
+        Assert.Throws<ArgumentOutOfRangeException>(() => HmiVariableExportRules.MakeAddress(false, 0x10000000u));
+        Assert.Throws<ArgumentOutOfRangeException>(() => HmiVariableExportRules.MakeAddress(true, 0x10000000u));
+    }
+
+    // 修复 HMI-D04：逐叶地址范围重叠校验（含结构体成员）与边界/范围校验。
+    [Fact]
+    public void D04_LeafBitRangeOverlap_IsDetected()
+    {
+        var ranges = new[]
+        {
+            new HmiVariableExportRules.HmiBitRange("T.S[0].a", 0x1000, 16),
+            new HmiVariableExportRules.HmiBitRange("T.S[0].b", 0x1010, 16),
+            new HmiVariableExportRules.HmiBitRange("T.S[1].a", 0x1018, 16), // overlaps b at 0x1010..0x1020
+        };
+        string? overlap = HmiVariableExportRules.FindFirstBitRangeOverlap(ranges);
+        Assert.NotNull(overlap);
+        Assert.Contains("T.S[0].b", overlap);
+        Assert.Contains("T.S[1].a", overlap);
+        Assert.Null(HmiVariableExportRules.FindFirstBitRangeOverlap(new[]
+        {
+            new HmiVariableExportRules.HmiBitRange("T.S[0].a", 0x1000, 16),
+            new HmiVariableExportRules.HmiBitRange("T.S[0].b", 0x1010, 16),
+        }));
     }
 
     [Fact]

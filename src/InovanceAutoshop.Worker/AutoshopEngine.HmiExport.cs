@@ -65,6 +65,7 @@ public sealed unsafe partial class AutoshopEngine
         public string LastAddrSource = "none";
         public HashSet<string> NativeOnlyVars = new(StringComparer.OrdinalIgnoreCase);
         public List<(string Table, string Name, uint Addr, int Bits)> AllocRanges = new();
+        public List<(string Table, string Name, uint Addr, int Bits)> LeafAllocRanges = new();
         public List<(string Code, string Message)> FatalIssues = new();
     }
 
@@ -443,6 +444,12 @@ public sealed unsafe partial class AutoshopEngine
             st.FatalIssues.Add(("ADDR_MISSING", $"Bit address for {table}.{name} could not be resolved."));
             return;
         }
+        if (!HmiVariableExportRules.IsBitAddressInRange(baseAddr))
+        {
+            st.FatalIssues.Add(("ADDR_OUT_OF_RANGE",
+                $"Bit address 0x{baseAddr:X} for {table}.{name} exceeds the 7-hex-digit EasyMonitor limit 0x{HmiVariableExportRules.MaxBitAddress:X}."));
+            return;
+        }
 
         if (HmiVariableExportRules.IsEasyMonitorPrimitive(spec.BaseType))
         {
@@ -455,18 +462,25 @@ public sealed unsafe partial class AutoshopEngine
             }
             if (!spec.IsArray)
             {
-                rows.Add(HmiVariableExportRules.MakeRow(name, mapped.Value.EasyType, mapped.Value.Length, baseAddr, spec.BaseType, varComment));
+                ulong ownerEnd = (ulong)baseAddr + (ulong)elemBits;
+                if (!TryCheckLeafAddress(st, table, name, baseAddr, ownerEnd, out uint addr)) return;
+                rows.Add(HmiVariableExportRules.MakeRow(name, mapped.Value.EasyType, mapped.Value.Length, addr, spec.BaseType, varComment));
                 RecordAllocRange(st, table, name, baseAddr, elemBits);
+                RecordLeafRange(st, table, name, addr, elemBits);
                 return;
             }
             List<string> elemComments = HmiVariableExportRules.ParseArrayInitComments(initVal);
             int total = spec.ArrayLen;
-            RecordAllocRange(st, table, name, baseAddr, elemBits * total);
+            RecordAllocRange(st, table, name, baseAddr, (long)elemBits * total);
+            ulong ownerEndArray = (ulong)baseAddr + (ulong)elemBits * (ulong)total;
             for (int i = 0; i < total; i++)
             {
+                string nm = name + HmiVariableExportRules.FormatArrayIndex(i, spec.Dimensions);
+                ulong rawAddr = (ulong)baseAddr + (ulong)i * (ulong)elemBits;
+                if (!TryCheckLeafAddress(st, table, nm, rawAddr, ownerEndArray, out uint elemAddr)) continue;
                 string c = i < elemComments.Count ? elemComments[i] : "";
-                string idx = HmiVariableExportRules.FormatArrayIndex(i, spec.Dimensions);
-                rows.Add(HmiVariableExportRules.MakeRow(name + idx, mapped.Value.EasyType, mapped.Value.Length, baseAddr + (uint)(i * elemBits), spec.BaseType, c));
+                rows.Add(HmiVariableExportRules.MakeRow(nm, mapped.Value.EasyType, mapped.Value.Length, elemAddr, spec.BaseType, c));
+                RecordLeafRange(st, table, nm, elemAddr, elemBits);
             }
             return;
         }
@@ -485,16 +499,43 @@ public sealed unsafe partial class AutoshopEngine
             return;
         }
         int elements = spec.IsArray ? spec.ArrayLen : 1;
-        RecordAllocRange(st, table, name, baseAddr, structBits * elements);
+        RecordAllocRange(st, table, name, baseAddr, (long)structBits * elements);
         for (int i = 0; i < elements; i++)
         {
-            uint elemAddr = baseAddr + (uint)(i * structBits);
             string prefix = spec.IsArray ? name + HmiVariableExportRules.FormatArrayIndex(i, spec.Dimensions) : name;
-            FlattenStruct(st, def, elemAddr, prefix, 0, rows);
+            ulong rawElemAddr = (ulong)baseAddr + (ulong)i * (ulong)structBits;
+            if (rawElemAddr > HmiVariableExportRules.MaxBitAddress)
+            {
+                st.FatalIssues.Add(("ADDR_OUT_OF_RANGE",
+                    $"Bit address 0x{rawElemAddr:X} for {table}.{prefix} exceeds the 7-hex-digit EasyMonitor limit 0x{HmiVariableExportRules.MaxBitAddress:X}."));
+                break;
+            }
+            ulong elemEnd = rawElemAddr + (ulong)structBits;
+            FlattenStruct(st, table, def, (uint)rawElemAddr, elemEnd, prefix, 0, rows);
         }
     }
 
-    private void FlattenStruct(HmiExportState st, HmiStructDef def, uint baseAddr, string prefix, int depth, List<HmiCsvRow> rows)
+    private static bool TryCheckLeafAddress(HmiExportState st, string table, string name, ulong rawAddr, ulong ownerEndExclusive, out uint addr)
+    {
+        if (rawAddr > HmiVariableExportRules.MaxBitAddress)
+        {
+            st.FatalIssues.Add(("ADDR_OUT_OF_RANGE",
+                $"Bit address 0x{rawAddr:X} for {table}.{name} exceeds the 7-hex-digit EasyMonitor limit 0x{HmiVariableExportRules.MaxBitAddress:X}."));
+            addr = 0;
+            return false;
+        }
+        if (rawAddr >= ownerEndExclusive)
+        {
+            st.FatalIssues.Add(("ADDR_LAYOUT_OUT_OF_RANGE",
+                $"Computed leaf address 0x{rawAddr:X} for {table}.{name} lies outside its declared variable bit range end 0x{ownerEndExclusive:X}."));
+            addr = 0;
+            return false;
+        }
+        addr = (uint)rawAddr;
+        return true;
+    }
+
+    private void FlattenStruct(HmiExportState st, string table, HmiStructDef def, uint baseAddr, ulong ownerEndExclusive, string prefix, int depth, List<HmiCsvRow> rows)
     {
         if (depth > 16)
         {
@@ -534,9 +575,15 @@ public sealed unsafe partial class AutoshopEngine
                 int n = ms.IsArray ? ms.ArrayLen : 1;
                 for (int k = 0; k < n; k++)
                 {
-                    uint addr = baseAddr + (uint)(offset + k * elemBits);
                     string nm = ms.IsArray ? $"{prefix}.{m.Name}{HmiVariableExportRules.FormatArrayIndex(k, ms.Dimensions)}" : $"{prefix}.{m.Name}";
+                    ulong rawAddr = (ulong)baseAddr + (ulong)offset + (ulong)k * (ulong)elemBits;
+                    if (!TryCheckLeafAddress(st, table, nm, rawAddr, ownerEndExclusive, out uint addr))
+                    {
+                        if (st.FatalIssues.Count >= 20) break;
+                        continue;
+                    }
                     rows.Add(HmiVariableExportRules.MakeRow(nm, mapped.Value.EasyType, mapped.Value.Length, addr, ms.BaseType, HmiVariableExportRules.StructMemberComment(ms.IsArray, m.Comment)));
+                    RecordLeafRange(st, table, nm, addr, elemBits);
                 }
             }
             else
@@ -550,11 +597,24 @@ public sealed unsafe partial class AutoshopEngine
                 }
                 int n = ms.IsArray ? ms.ArrayLen : 1;
                 int subElemBits = GetScalarBitLen(st, ms.BaseType);
+                if (subElemBits <= 0)
+                {
+                    st.FatalIssues.Add(("UNKNOWN_STRUCT_SIZE", $"Struct type '{ms.BaseType}' ({def.Name}.{m.Name}) has no resolvable size at '{prefix}'."));
+                    offset += memberBits;
+                    continue;
+                }
                 for (int k = 0; k < n; k++)
                 {
-                    uint addr = baseAddr + (uint)(offset + k * subElemBits);
                     string nm = ms.IsArray ? $"{prefix}.{m.Name}{HmiVariableExportRules.FormatArrayIndex(k, ms.Dimensions)}" : $"{prefix}.{m.Name}";
-                    FlattenStruct(st, sub, addr, nm, depth + 1, rows);
+                    ulong rawSubAddr = (ulong)baseAddr + (ulong)offset + (ulong)k * (ulong)subElemBits;
+                    if (rawSubAddr >= ownerEndExclusive)
+                    {
+                        st.FatalIssues.Add(("ADDR_LAYOUT_OUT_OF_RANGE",
+                            $"Computed nested struct address 0x{rawSubAddr:X} for {table}.{nm} lies outside its declared variable bit range end 0x{ownerEndExclusive:X}."));
+                        break;
+                    }
+                    ulong subEnd = Math.Min(ownerEndExclusive, rawSubAddr + (ulong)subElemBits);
+                    FlattenStruct(st, table, sub, (uint)rawSubAddr, subEnd, nm, depth + 1, rows);
                 }
             }
             offset += memberBits;
@@ -762,11 +822,29 @@ public sealed unsafe partial class AutoshopEngine
 
     private sealed record HmiCompileCacheEntry(string Fingerprint, bool Ok, int ErrorCount, string Summary, DateTime CompiledUtc, long ElapsedMs);
 
-    private static void RecordAllocRange(HmiExportState st, string table, string name, uint baseAddr, long bits)
+    private static bool TryAddAllocRange(HmiExportState st, List<(string Table, string Name, uint Addr, int Bits)> target, string table, string name, uint baseAddr, long bits)
     {
-        if (bits <= 0 || bits > int.MaxValue) return;
-        st.AllocRanges.Add((table, name, baseAddr, (int)bits));
+        if (bits <= 0 || bits > int.MaxValue)
+        {
+            st.FatalIssues.Add(("ADDR_RANGE_INVALID", $"Invalid bit range length {bits} for {table}.{name}."));
+            return false;
+        }
+        ulong end = (ulong)baseAddr + (ulong)bits;
+        if (!HmiVariableExportRules.IsBitAddressInRange(baseAddr) || end > (ulong)HmiVariableExportRules.MaxBitAddress + 1UL)
+        {
+            st.FatalIssues.Add(("ADDR_OUT_OF_RANGE",
+                $"Bit range [0x{baseAddr:X}..0x{end:X}) for {table}.{name} exceeds the 7-hex-digit EasyMonitor limit 0x{HmiVariableExportRules.MaxBitAddress:X}."));
+            return false;
+        }
+        target.Add((table, name, baseAddr, (int)bits));
+        return true;
     }
+
+    private static void RecordAllocRange(HmiExportState st, string table, string name, uint baseAddr, long bits) =>
+        TryAddAllocRange(st, st.AllocRanges, table, name, baseAddr, bits);
+
+    private static void RecordLeafRange(HmiExportState st, string table, string name, uint baseAddr, long bits) =>
+        TryAddAllocRange(st, st.LeafAllocRanges, table, name, baseAddr, bits);
 
     private static void ValidateHmiState(HmiExportState st)
     {
@@ -782,22 +860,15 @@ public sealed unsafe partial class AutoshopEngine
             st.FatalIssues.Add(("ADDR_MAP_MISSING", "VarNameAndAddr.csv was not found in the project; addresses cannot be cross-checked against the saved address map."));
         }
 
-        // 2) Overlapping bit ranges among the exported base variables.
-        if (st.AllocRanges.Count > 1)
-        {
-            var sorted = st.AllocRanges.OrderBy(r => r.Addr).ToList();
-            for (int i = 1; i < sorted.Count && st.FatalIssues.Count < 20; i++)
-            {
-                var prev = sorted[i - 1];
-                var cur = sorted[i];
-                long prevEnd = (long)prev.Addr + prev.Bits;
-                if (cur.Addr < prevEnd)
-                {
-                    st.FatalIssues.Add(("ADDR_CONFLICT",
-                        $"Bit address overlap: {prev.Table}.{prev.Name} [0x{prev.Addr:X}..0x{prevEnd:X}) overlaps {cur.Table}.{cur.Name} [0x{cur.Addr:X}..0x{(long)cur.Addr + cur.Bits:X})."));
-                }
-            }
-        }
+        // 2) Overlapping bit ranges among top-level exported variables.
+        var topOverlap = HmiVariableExportRules.FindFirstBitRangeOverlap(
+            st.AllocRanges.Select(r => new HmiVariableExportRules.HmiBitRange($"{r.Table}.{r.Name}", r.Addr, r.Bits)));
+        if (topOverlap != null) st.FatalIssues.Add(("ADDR_CONFLICT", topOverlap));
+
+        // 3) Overlapping bit ranges among every emitted leaf row (struct members, nested structs and arrays).
+        var leafOverlap = HmiVariableExportRules.FindFirstBitRangeOverlap(
+            st.LeafAllocRanges.Select(r => new HmiVariableExportRules.HmiBitRange($"{r.Table}.{r.Name}", r.Addr, r.Bits)));
+        if (leafOverlap != null) st.FatalIssues.Add(("ADDR_CONFLICT", leafOverlap));
     }
 
     // SHA256 over the clone's exported material: project .hcp/.hcpp, folder.txt, every *.gvt and every *.stru.
