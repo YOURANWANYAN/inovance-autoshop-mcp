@@ -3178,8 +3178,7 @@ public sealed unsafe partial class AutoshopEngine
         return string.Join("\n", lines);
     }
 
-    private static string NormalizeCrLf(string s) =>
-        s.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n");
+    private static string NormalizeCrLf(string s) => StTextNormalization.NormalizeStCode(s);
 
     private static string FindExistingOrDefault(string dir, string defaultName)
     {
