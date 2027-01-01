@@ -30,7 +30,9 @@ Declaration rules for project creation:
 - `autoshop_create_project` (`writeMode=newProject`) only creates into a new or empty
   target; an existing project returns `OUTPUT_EXISTS` and writes nothing.
 - `autoshop_build_project` (`writeMode=buildOutput`) rebuilding an existing target requires
-  `confirm=true` (otherwise `CONFIRM_REQUIRED`); with `confirm=true` it backs up the existing
+  `confirm=true` by default (otherwise `CONFIRM_REQUIRED`; with worker env
+  `AUTOSHOP_LEGACY_COMPAT=1` an omitted `confirm` is accepted for pre-PR #2 callers while an
+  explicit `confirm=false` is still rejected); with `confirm=true` it backs up the existing
   project first and lists the replaced files under `overwrittenExistingProject`.
   For a `.hcpp` target the backup covers the archive file plus its `<stem>_project/` work
   directory, with the archive's directory recorded as the backup's `ProjectDir`, so
