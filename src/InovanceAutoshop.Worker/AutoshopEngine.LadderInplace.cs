@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -65,6 +65,7 @@ public sealed unsafe partial class AutoshopEngine
     private sealed class LadderElementRef
     {
         public IntPtr Ptr { get; init; }
+        public IntPtr Handle { get; init; }
         public int Conn { get; init; }
         public int Elem { get; init; }
         public long VtRva { get; init; }
@@ -91,6 +92,7 @@ public sealed unsafe partial class AutoshopEngine
         public string CodeSha256 { get; set; } = "";
         public string CodeHead { get; set; } = "";
         public string Signature { get; set; } = "";
+        public string DataSignature { get; set; } = "";
     }
 
     private sealed class LadderOverlapPair
@@ -112,7 +114,7 @@ public sealed unsafe partial class AutoshopEngine
         public int OverlapCount { get; set; }
         public List<LadderOverlapPair> Overlaps { get; set; } = new();
         public List<object>? Elements { get; set; }
-        public List<(string Vt, string Text, int W, int H)> ElementGeom { get; set; } = new();
+        public List<(string Vt, string Text, int W, int H, int Type)> ElementGeom { get; set; } = new();
     }
 
     private sealed class LadderConvertItem
@@ -125,10 +127,12 @@ public sealed unsafe partial class AutoshopEngine
         public int TargetWidth { get; set; }
         public int TargetHeight { get; set; }
         public IntPtr Ptr { get; set; }
+        public IntPtr Handle { get; set; }
     }
 
     private sealed class LadderConvertPlan
     {
+        public string Direction { get; set; } = "2d_to_1d";
         public List<LadderConvertItem> Items { get; } = new();
         public int InstructionBlockCount => Items.Count(i => i.Kind == "instructionBlock");
         public int CompareContactCount => Items.Count(i => i.Kind == "compareContact");
@@ -237,7 +241,7 @@ public sealed unsafe partial class AutoshopEngine
                     if (elem == IntPtr.Zero) continue;
                     long vtRva = Marshal.ReadIntPtr(elem).ToInt64() - env.EeBase;
                     int type = Marshal.ReadInt32(elem, LadderElementTypeOffset);
-                    result.Add(new LadderElementRef { Ptr = elem, Conn = connIdx, Elem = elemIdx, VtRva = vtRva, Type = type });
+                    result.Add(new LadderElementRef { Ptr = elem, Handle = elemHandle, Conn = connIdx, Elem = elemIdx, VtRva = vtRva, Type = type });
                     elemIdx++;
                 }
             }
@@ -295,7 +299,7 @@ public sealed unsafe partial class AutoshopEngine
             int f1c = Marshal.ReadInt16(e.Ptr, 0x1C);
             int f1e = Marshal.ReadInt16(e.Ptr, 0x1E);
             string text = ReadLadderElementText(e.Ptr);
-            snap.ElementGeom.Add((vtKey, text, f1c, f1e));
+            snap.ElementGeom.Add((vtKey, text, f1c, f1e, e.Type));
 
             if (includeElements)
             {
@@ -347,6 +351,11 @@ public sealed unsafe partial class AutoshopEngine
                     Signature = string.Join("|", new object[]
                     {
                         caption, vtKey, e.Type, f4, f8, f1c, f1e,
+                        wBits.ToString("X8"), hBits.ToString("X8"), code.Length, codeSha
+                    }),
+                    DataSignature = string.Join("|", new object[]
+                    {
+                        caption, vtKey, e.Type, f1c, f1e,
                         wBits.ToString("X8"), hBits.ToString("X8"), code.Length, codeSha
                     })
                 });
@@ -434,9 +443,38 @@ public sealed unsafe partial class AutoshopEngine
 
     // ---------------------------------------------------------------- conversion plan / apply
 
-    private LadderConvertPlan BuildConvertPlan(List<LadderElementRef> elems, LadderNativeEnv env)
+    private LadderConvertPlan BuildConvertPlan(List<LadderElementRef> elems, LadderNativeEnv env, string direction = "2d_to_1d")
     {
-        var plan = new LadderConvertPlan();
+        var plan = new LadderConvertPlan { Direction = direction };
+        if (direction == "1d_to_2d")
+        {
+            foreach (var e in elems)
+            {
+                if (e.VtRva != LadderCompareContactVtableRva && e.VtRva != LadderInst1dVtableRva) continue;
+                string text = ReadLadderElementText(e.Ptr);
+                if (string.IsNullOrWhiteSpace(text)) continue;
+                int origW = Math.Max(2, (int)Marshal.ReadInt16(e.Ptr, LadderGeometryOffset));
+                if (e.VtRva == LadderCompareContactVtableRva)
+                {
+                    plan.Items.Add(new LadderConvertItem
+                    {
+                        Conn = e.Conn, Elem = e.Elem, Kind = "compareContact",
+                        OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr, Handle = e.Handle,
+                        TargetWidth = origW, TargetHeight = 0
+                    });
+                }
+                else if (IsInlineConvertibleInstructionBlock(e.Ptr))
+                {
+                    plan.Items.Add(new LadderConvertItem
+                    {
+                        Conn = e.Conn, Elem = e.Elem, Kind = "instructionBlock",
+                        OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr, Handle = e.Handle,
+                        TargetWidth = origW, TargetHeight = 0
+                    });
+                }
+            }
+            return plan;
+        }
         foreach (var e in elems)
         {
             if (e.VtRva != LadderBlock2dVtableRva) continue;
@@ -451,7 +489,7 @@ public sealed unsafe partial class AutoshopEngine
                 plan.Items.Add(new LadderConvertItem
                 {
                     Conn = e.Conn, Elem = e.Elem, Kind = "compareContact",
-                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr,
+                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr, Handle = e.Handle,
                     TargetWidth = targetW, TargetHeight = Ladder1dHeight
                 });
             }
@@ -460,7 +498,7 @@ public sealed unsafe partial class AutoshopEngine
                 plan.Items.Add(new LadderConvertItem
                 {
                     Conn = e.Conn, Elem = e.Elem, Kind = "instructionBlock",
-                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr,
+                    OldVtRva = "0x" + e.VtRva.ToString("X"), Text = text, Ptr = e.Ptr, Handle = e.Handle,
                     TargetWidth = targetW, TargetHeight = Ladder1dHeight
                 });
             }
@@ -470,8 +508,14 @@ public sealed unsafe partial class AutoshopEngine
 
     // Applies the native template rewrite. Both templates are resolved and their vtables validated
     // BEFORE any element memory is modified, so a mismatching build leaves the LD object untouched.
-    private void ApplyConvertPlan(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut)
+    private void ApplyConvertPlan(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut,
+        NativeProjectSession session, bool isH530)
     {
+        if (plan.Direction == "1d_to_2d")
+        {
+            ApplyConvertPlan1dTo2d(pLd, env, plan, convertedOut, session, isH530);
+            return;
+        }
         int instCount = plan.InstructionBlockCount;
         int cmpCount = plan.CompareContactCount;
         IntPtr instTemplate = IntPtr.Zero;
@@ -555,6 +599,109 @@ public sealed unsafe partial class AutoshopEngine
                     width = item.TargetWidth, height = item.TargetHeight
                 });
             }
+        }
+    }
+
+    // Native 1D -> 2D conversion. AutoShop itself has no "1D -> 2D" command (its GUI only exposes
+    // "指令二维化" when inserting a new instruction), so the 2D CLDBlock for the same instruction is
+    // produced by AutoShop's own IL->LD converter in a scratch LDData, then its 2D block state is
+    // transplanted onto a fresh factory block (CreateLDElement(kind, 1)) that replaces the 1D
+    // element in the element handle. The scratch objects stay alive for the lifetime of the worker
+    // process because the block's helper-side pointers are referenced until BaseDataSave serializes
+    // the block; reopening the saved file rebuilds them natively.
+    private void ApplyConvertPlan1dTo2d(IntPtr pLd, LadderNativeEnv env, LadderConvertPlan plan, List<object> convertedOut,
+        NativeProjectSession session, bool isH530)
+    {
+        static string NormText(string s) => new string((s ?? "").Where(c => !char.IsWhiteSpace(c)).ToArray()).ToUpperInvariant();
+        var fnConvIlToLd = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr, int, int, int>)GetVSlot(session.Converter, 16);
+        var fnCreateLdElement = (delegate* unmanaged[Thiscall]<IntPtr, int, int, IntPtr>)GetVSlot(pLd, 10);
+        IntPtr freshTemplate = fnCreateLdElement(pLd, LadderInstElementType, 1);
+        if (freshTemplate == IntPtr.Zero || Marshal.ReadIntPtr(freshTemplate).ToInt64() - env.EeBase != LadderBlock2dVtableRva)
+        {
+            long vt = freshTemplate == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(freshTemplate).ToInt64() - env.EeBase;
+            throw new LadderInplaceException("E_NATIVE_TEMPLATE_MISMATCH",
+                $"二维块模板类型校验失败（期望 vtable RVA 0x{LadderBlock2dVtableRva:X}，实际 0x{vt:X}），已中止且未修改任何元素。");
+        }
+
+        _fnSetCheckVar(isH530 ? 1 : 0);
+        _fnClearAllErr();
+
+        // helper block cache: key => scratch LDData whose 2D block is the donor for this instruction text
+        var helperBlocks = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+        IntPtr FindDonor(int kind, string text)
+        {
+            string il = kind == LadderCompareContactElementType
+                ? (text.StartsWith("LD", StringComparison.OrdinalIgnoreCase) ? $"{text}\nOUT Y0" : $"LD M8000\n{text}\nOUT Y0")
+                : $"LD M8000\n{text}";
+            string key = kind.ToString(CultureInfo.InvariantCulture) + "|" + NormText(text);
+            if (!helperBlocks.TryGetValue(key, out IntPtr pHelper))
+            {
+                IntPtr pIl = CreateILData();
+                pHelper = CreateLDData();
+                TextDataSetText(pIl, NormalizeIlForArchitecture(il, isH530));
+                int ok = fnConvIlToLd(session.Converter, pIl, pHelper, 0, 0);
+                if (ok == 0)
+                    throw new LadderInplaceException("E_2D_HELPER_FAILED",
+                        $"无法为指令 '{text}' 生成二维块（ConvIlToLd 失败：{il.Replace("\n", " / ")}），已中止。");
+                helperBlocks[key] = pHelper;
+            }
+            IntPtr fallback = IntPtr.Zero;
+            foreach (var h in EnumerateLadderElements(pHelper, env, out _))
+            {
+                if (h.VtRva != LadderBlock2dVtableRva || h.Type != kind) continue;
+                if (fallback == IntPtr.Zero) fallback = h.Ptr;
+                string ht = ReadLadderElementText(h.Ptr);
+                if (string.Equals(ht, text, StringComparison.OrdinalIgnoreCase) || NormText(ht) == NormText(text))
+                    return h.Ptr;
+            }
+            if (fallback == IntPtr.Zero)
+                throw new LadderInplaceException("E_2D_HELPER_FAILED", $"指令 '{text}' 的二维块生成器未产出 2D 块（kind={kind}），已中止。");
+            return fallback;
+        }
+
+        // Byte ranges copied from the donor 2D block onto the fresh block:
+        //  0x2C..0x43: instruction descriptor pointers / operand ids built by the converter
+        //  0x5C..0x7F: operand cell array pointer + 2D cell layout counts
+        // Everything else (vtable, element id/flags 0x04/0x08/0x28, CString slot 0x4C, embedded list
+        // header 0x58, embedded vtables 0x88.., private helper ptr 0xA8) stays with the fresh object.
+        foreach (var item in plan.Items)
+        {
+            int kind = item.Kind == "compareContact" ? LadderCompareContactElementType : LadderInstElementType;
+            IntPtr donor = FindDonor(kind, item.Text);
+            IntPtr fresh = fnCreateLdElement(pLd, kind, 1);
+            if (fresh == IntPtr.Zero || Marshal.ReadIntPtr(fresh).ToInt64() - env.EeBase != LadderBlock2dVtableRva)
+            {
+                long vt = fresh == IntPtr.Zero ? -1 : Marshal.ReadIntPtr(fresh).ToInt64() - env.EeBase;
+                throw new LadderInplaceException("E_NATIVE_TEMPLATE_MISMATCH",
+                    $"创建二维块失败（kind={kind}, vtable 0x{vt:X}），已中止。");
+            }
+            byte[] donorBytes = new byte[LadderElementSize];
+            byte[] freshBytes = new byte[LadderElementSize];
+            byte[] oldBytes = new byte[LadderElementSize];
+            Marshal.Copy(donor, donorBytes, 0, LadderElementSize);
+            Marshal.Copy(fresh, freshBytes, 0, LadderElementSize);
+            Marshal.Copy(item.Ptr, oldBytes, 0, LadderElementSize);
+            Marshal.Copy(donorBytes, 0x2C, IntPtr.Add(fresh, 0x2C), 0x18);
+            Marshal.Copy(donorBytes, 0x5C, IntPtr.Add(fresh, 0x5C), 0x24);
+            // restore fresh CString slot, then set the instruction text
+            Marshal.WriteInt32(fresh, LadderTextOffset, BitConverter.ToInt32(freshBytes, LadderTextOffset));
+            AssignCStringW((IntPtr)(fresh + LadderTextOffset), item.Text);
+            // keep element id / scalar flags / topology flag and the original cell width from the 1D element
+            Marshal.WriteInt32(fresh, 0x04, BitConverter.ToInt32(oldBytes, 0x04));
+            Marshal.WriteInt32(fresh, 0x08, BitConverter.ToInt32(oldBytes, 0x08));
+            Marshal.WriteInt32(fresh, 0x28, BitConverter.ToInt32(oldBytes, 0x28));
+            Marshal.WriteInt16(fresh, LadderGeometryOffset, (short)item.TargetWidth);
+            if (item.Handle == IntPtr.Zero)
+                throw new LadderInplaceException("E_ELEMENT_HANDLE_MISSING", $"元素 c{item.Conn}e{item.Elem} 缺少 handle，无法替换。");
+            Marshal.WriteIntPtr(item.Handle, 4, fresh);
+            convertedOut.Add(new
+            {
+                conn = item.Conn, elem = item.Elem, kind = item.Kind,
+                oldVtRva = item.OldVtRva, newVtRva = "0x" + LadderBlock2dVtableRva.ToString("X"),
+                newType = kind, text = item.Text,
+                width = (int)Marshal.ReadInt16(fresh, LadderGeometryOffset),
+                height = (int)Marshal.ReadInt16(fresh, LadderGeometryOffset + 2)
+            });
         }
     }
 
@@ -716,6 +863,21 @@ public sealed unsafe partial class AutoshopEngine
         bool? packOverride = GetNullableBool(args, "packHcpp");
         bool visualVerify = GetBool(args, "visualVerify", false);
         string visualScroll = NormalizeCaptureScroll(GetStr(args, "visualScroll"));
+        string directionRaw = (GetStr(args, "direction") ?? "2d_to_1d").Trim().ToLowerInvariant();
+        string direction = directionRaw switch
+        {
+            "2d_to_1d" or "to1d" or "2d1d" => "2d_to_1d",
+            "1d_to_2d" or "to2d" or "1d2d" => "1d_to_2d",
+            _ => ""
+        };
+        if (direction.Length == 0)
+        {
+            return new
+            {
+                ok = false, action = LadderInplaceAction, errorCode = "E_ARGS",
+                error = $"不支持的 direction '{directionRaw}'。", hint = "direction 仅支持 '2d_to_1d'（默认，二维块转一维指令/比较触点）或 '1d_to_2d'（一维指令/比较触点转二维块）。"
+            };
+        }
 
         var pouNames = new List<string>();
         string? single = GetStr(args, "pouName");
@@ -762,7 +924,7 @@ public sealed unsafe partial class AutoshopEngine
             foreach (string pouName in pouNames)
             {
                 results.Add(ProcessInplacePou(ws, doc, isH530, session, env, pouName, dryRun,
-                    allowUnhealthyBaseline, includeElements, backupRoot, stamp));
+                    allowUnhealthyBaseline, includeElements, backupRoot, stamp, direction));
             }
         }
         finally
@@ -887,6 +1049,7 @@ public sealed unsafe partial class AutoshopEngine
         {
             ok = allOk,
             action = LadderInplaceAction,
+            direction,
             dryRun,
             projectPath,
             hcpPath = ws.HcpPath,
@@ -934,14 +1097,14 @@ public sealed unsafe partial class AutoshopEngine
     private object ProcessInplacePou(
         ProjectWorkspaceContext ws, XDocument doc, bool isH530, NativeProjectSession session,
         LadderNativeEnv env, string pouName, bool dryRun, bool allowUnhealthyBaseline,
-        bool includeElements, string backupRoot, string stamp)
+        bool includeElements, string backupRoot, string stamp, string direction)
     {
         object Fail(string code, string message, object? baseline = null, object? plan = null, object? verification = null,
             object? before = null, object? after = null, bool rolledBack = false, object? backup = null, string? hint = null)
         {
             return new
             {
-                ok = false, pouName, status = "failed", dryRun, errorCode = code, error = message,
+                ok = false, pouName, direction, status = "failed", dryRun, errorCode = code, error = message,
                 hint = hint ?? LadderHintFor(code),
                 baseline, plan, verification, before, after, rolledBack, backup
             };
@@ -980,7 +1143,7 @@ public sealed unsafe partial class AutoshopEngine
                 return Fail("E_OPEN_FAILED", $"BaseDataOpen 打开失败：{fullPath}");
             beforeSnap = BuildLadderSnapshot(pLd, env, beforeIl, includeElements);
             List<LadderElementRef> elems = EnumerateLadderElements(pLd, env, out _);
-            plan = BuildConvertPlan(elems, env);
+            plan = BuildConvertPlan(elems, env, direction);
         }
         catch (LadderInplaceException ex)
         {
@@ -1004,6 +1167,7 @@ public sealed unsafe partial class AutoshopEngine
         };
         object planDto = new
         {
+            direction,
             convertibleTotal = plan.Items.Count,
             instructionBlocks = plan.InstructionBlockCount,
             compareContacts = plan.CompareContactCount,
@@ -1022,7 +1186,7 @@ public sealed unsafe partial class AutoshopEngine
         {
             return new
             {
-                ok = true, pouName = rec.Caption, fileName = rec.FileName, ldPath = fullPath, status = "noop", dryRun,
+                ok = true, pouName = rec.Caption, direction, fileName = rec.FileName, ldPath = fullPath, status = "noop", dryRun,
                 baseline = baselineDto, plan = planDto, before = beforeDto,
                 changed = false, saved = false, reopened = false, rolledBack = false
             };
@@ -1032,7 +1196,7 @@ public sealed unsafe partial class AutoshopEngine
         {
             return new
             {
-                ok = true, pouName = rec.Caption, fileName = rec.FileName, ldPath = fullPath, status = "would_convert", dryRun,
+                ok = true, pouName = rec.Caption, direction, fileName = rec.FileName, ldPath = fullPath, status = "would_convert", dryRun,
                 baseline = baselineDto, plan = planDto, before = beforeDto,
                 changed = false, saved = false, reopened = false, rolledBack = false
             };
@@ -1058,11 +1222,11 @@ public sealed unsafe partial class AutoshopEngine
             return Fail("E_OPEN_FAILED", $"BaseDataOpen 打开失败：{fullPath}", baseline: baselineDto, plan: planDto, before: beforeDto, backup: backupDto);
 
         List<LadderElementRef> mutElems = EnumerateLadderElements(pMut, env, out _);
-        LadderConvertPlan mutPlan = BuildConvertPlan(mutElems, env);
+        LadderConvertPlan mutPlan = BuildConvertPlan(mutElems, env, direction);
         var convertedDetails = new List<object>();
         try
         {
-            ApplyConvertPlan(pMut, env, mutPlan, convertedDetails);
+            ApplyConvertPlan(pMut, env, mutPlan, convertedDetails, session, isH530);
         }
         catch (LadderInplaceException ex)
         {
@@ -1111,6 +1275,7 @@ public sealed unsafe partial class AutoshopEngine
         // STB signature equality (caption, vtable/type, x/y/width/height, display floats, code sha256)
         bool stbsEqual = beforeSnap.Stbs.Count == afterSnap.Stbs.Count;
         var stbDiff = new List<string>();
+        var stbMoved = new List<string>();
         if (stbsEqual)
         {
             for (int i = 0; i < beforeSnap.Stbs.Count; i++)
@@ -1118,49 +1283,90 @@ public sealed unsafe partial class AutoshopEngine
                 var b = beforeSnap.Stbs[i];
                 var a = afterSnap.Stbs.FirstOrDefault(x => x.Caption == b.Caption);
                 if (a == null) { stbsEqual = false; stbDiff.Add($"{b.Caption}: missing after"); continue; }
-                if (b.Signature != a.Signature) { stbsEqual = false; stbDiff.Add($"{b.Caption}: before[{b.Signature}] != after[{a.Signature}]"); }
+                if (direction == "1d_to_2d")
+                {
+                    // 1D -> 2D grows rows into native 2D block height, so AutoShop's own save re-lays out
+                    // the horizontal position of neighbouring EXECUTE/STB boxes. Geometry may move but the
+                    // STB data (caption, vtable/type, size, display floats, code) must stay identical.
+                    if (b.DataSignature != a.DataSignature) { stbsEqual = false; stbDiff.Add($"{b.Caption}: before[{b.DataSignature}] != after[{a.DataSignature}]"); }
+                    else if (b.Signature != a.Signature) stbMoved.Add($"{b.Caption}: ({b.PosX},{b.PosY}) -> ({a.PosX},{a.PosY})");
+                }
+                else if (b.Signature != a.Signature) { stbsEqual = false; stbDiff.Add($"{b.Caption}: before[{b.Signature}] != after[{a.Signature}]"); }
             }
         }
         else
         {
             stbDiff.Add($"stb count {beforeSnap.Stbs.Count} -> {afterSnap.Stbs.Count}");
         }
-        checks.Add(("stbsEqual", stbsEqual, stbDiff.Count == 0 ? $"{beforeSnap.Stbs.Count} STB identical" : string.Join("; ", stbDiff)));
+        checks.Add(("stbsEqual", stbsEqual, stbDiff.Count == 0
+            ? $"{beforeSnap.Stbs.Count} STB identical" + (stbMoved.Count > 0 ? " (native layout moved: " + string.Join("; ", stbMoved) + ")" : "")
+            : string.Join("; ", stbDiff)));
 
         bool stbsNonEmptyAfter = afterSnap.Stbs.All(s => s.Found && s.CodeLen > 0) || afterSnap.Stbs.Count == 0;
         checks.Add(("stbsNonEmpty", stbsNonEmptyAfter, $"{afterSnap.Stbs.Count(s => s.CodeLen == 0)} empty"));
-        checks.Add(("twoDResidualZero", afterSnap.TwoDBlocks == 0, $"{beforeSnap.TwoDBlocks} -> {afterSnap.TwoDBlocks}"));
-        bool noOverlapRegression = afterSnap.OverlapCount <= beforeSnap.OverlapCount;
-        checks.Add(("rectOverlapNotWorse", noOverlapRegression, $"{beforeSnap.OverlapCount} -> {afterSnap.OverlapCount}"));
-
-        // expected converted counts: each planned item must now live in its target template
-        int expectInstAfter = beforeSnap.VtCounts.TryGetValue("0x" + LadderInst1dVtableRva.ToString("X"), out int instBefore) ? instBefore + plan.InstructionBlockCount : plan.InstructionBlockCount;
-        int expectCmpAfter = beforeSnap.VtCounts.TryGetValue("0x" + LadderCompareContactVtableRva.ToString("X"), out int cmpBefore) ? cmpBefore + plan.CompareContactCount : plan.CompareContactCount;
-        int actualInstAfter = afterSnap.VtCounts.TryGetValue("0x" + LadderInst1dVtableRva.ToString("X"), out int ia) ? ia : 0;
-        int actualCmpAfter = afterSnap.VtCounts.TryGetValue("0x" + LadderCompareContactVtableRva.ToString("X"), out int ca) ? ca : 0;
-        checks.Add(("instructionTemplateCount", actualInstAfter == expectInstAfter, $"{actualInstAfter} (expected {expectInstAfter})"));
-        checks.Add(("compareTemplateCount", actualCmpAfter == expectCmpAfter, $"{actualCmpAfter} (expected {expectCmpAfter})"));
-
-        // Converted elements must reopen with native 1D geometry (height 2, width from the native
-        // operand-cell rule capped at the block's own footprint), not the 2D block size they replaced.
-        // Connector indices can be renumbered on save, so match by instruction text instead of conn/elem.
-        var geomBad = new List<string>();
         string instVt = "0x" + LadderInst1dVtableRva.ToString("X");
         string cmpVt = "0x" + LadderCompareContactVtableRva.ToString("X");
-        foreach (var grp in plan.Items.GroupBy(i => i.Text ?? ""))
+        string blockVt = "0x" + LadderBlock2dVtableRva.ToString("X");
+        int instBefore = beforeSnap.VtCounts.TryGetValue(instVt, out int ib) ? ib : 0;
+        int cmpBefore = beforeSnap.VtCounts.TryGetValue(cmpVt, out int cb) ? cb : 0;
+        int actualInstAfter = afterSnap.VtCounts.TryGetValue(instVt, out int ia) ? ia : 0;
+        int actualCmpAfter = afterSnap.VtCounts.TryGetValue(cmpVt, out int ca) ? ca : 0;
+        int expectedTwoDAfter = beforeSnap.TwoDBlocks;
+        if (direction == "2d_to_1d")
         {
-            int need = grp.Count();
-            int tw = grp.First().TargetWidth;
-            int th = grp.First().TargetHeight;
-            int got = afterSnap.ElementGeom.Count(x =>
-                x.Text == grp.Key && (x.Vt == instVt || x.Vt == cmpVt) && x.W == tw && x.H == th);
-            if (got < need)
-                geomBad.Add($"'{ShortPreview(grp.Key, 24)}' {got}/{need} (want {tw}x{th})");
+            checks.Add(("twoDResidualZero", afterSnap.TwoDBlocks == 0, $"{beforeSnap.TwoDBlocks} -> {afterSnap.TwoDBlocks}"));
+            bool noOverlapRegression = afterSnap.OverlapCount <= beforeSnap.OverlapCount;
+            checks.Add(("rectOverlapNotWorse", noOverlapRegression, $"{beforeSnap.OverlapCount} -> {afterSnap.OverlapCount}"));
+
+            // expected converted counts: each planned item must now live in its target template
+            int expectInstAfter = instBefore + plan.InstructionBlockCount;
+            int expectCmpAfter = cmpBefore + plan.CompareContactCount;
+            checks.Add(("instructionTemplateCount", actualInstAfter == expectInstAfter, $"{actualInstAfter} (expected {expectInstAfter})"));
+            checks.Add(("compareTemplateCount", actualCmpAfter == expectCmpAfter, $"{actualCmpAfter} (expected {expectCmpAfter})"));
+
+            // Converted elements must reopen with native 1D geometry (height 2, width from the native
+            // operand-cell rule capped at the block's own footprint), not the 2D block size they replaced.
+            // Connector indices can be renumbered on save, so match by instruction text instead of conn/elem.
+            var geomBad = new List<string>();
+            foreach (var grp in plan.Items.GroupBy(i => i.Text ?? ""))
+            {
+                int need = grp.Count();
+                int tw = grp.First().TargetWidth;
+                int th = grp.First().TargetHeight;
+                int got = afterSnap.ElementGeom.Count(x =>
+                    x.Text == grp.Key && (x.Vt == instVt || x.Vt == cmpVt) && x.W == tw && x.H == th);
+                if (got < need)
+                    geomBad.Add($"'{ShortPreview(grp.Key, 24)}' {got}/{need} (want {tw}x{th})");
+            }
+            foreach (var x in afterSnap.ElementGeom.Where(x => (x.Vt == instVt || x.Vt == cmpVt) && x.H != Ladder1dHeight))
+                geomBad.Add($"{x.Vt} {x.W}x{x.H} '{ShortPreview(x.Text, 24)}'");
+            checks.Add(("convertedGeometry1d", geomBad.Count == 0,
+                geomBad.Count == 0 ? $"{plan.Items.Count} converted element(s) at native 1D geometry" : string.Join("; ", geomBad)));
         }
-        foreach (var x in afterSnap.ElementGeom.Where(x => (x.Vt == instVt || x.Vt == cmpVt) && x.H != Ladder1dHeight))
-            geomBad.Add($"{x.Vt} {x.W}x{x.H} '{ShortPreview(x.Text, 24)}'");
-        checks.Add(("convertedGeometry1d", geomBad.Count == 0,
-            geomBad.Count == 0 ? $"{plan.Items.Count} converted element(s) at native 1D geometry" : string.Join("; ", geomBad)));
+        else
+        {
+            // 1D -> 2D: each planned element must now be a native 2D block, 1D template counts must drop
+            // accordingly, and the new blocks must reopen with real 2D geometry (height >= 4 rows).
+            expectedTwoDAfter = beforeSnap.TwoDBlocks + plan.Items.Count;
+            checks.Add(("twoDBlocksExpected", afterSnap.TwoDBlocks == expectedTwoDAfter,
+                $"{beforeSnap.TwoDBlocks} -> {afterSnap.TwoDBlocks} (expected {expectedTwoDAfter})"));
+            int expectInstAfter = instBefore - plan.InstructionBlockCount;
+            int expectCmpAfter = cmpBefore - plan.CompareContactCount;
+            checks.Add(("instruction1dCountDecreased", actualInstAfter == expectInstAfter, $"{actualInstAfter} (expected {expectInstAfter})"));
+            checks.Add(("compare1dCountDecreased", actualCmpAfter == expectCmpAfter, $"{actualCmpAfter} (expected {expectCmpAfter})"));
+            var geomBad = new List<string>();
+            foreach (var grp in plan.Items.GroupBy(i => (i.Kind, i.Text ?? "")))
+            {
+                int need = grp.Count();
+                int wantType = grp.Key.Kind == "compareContact" ? LadderCompareContactElementType : LadderInstElementType;
+                int had = beforeSnap.ElementGeom.Count(x => x.Vt == blockVt && x.Type == wantType && x.Text == grp.Key.Item2);
+                int got = afterSnap.ElementGeom.Count(x => x.Vt == blockVt && x.Type == wantType && x.Text == grp.Key.Item2 && x.W >= 2 && x.H >= 4);
+                if (got < had + need)
+                    geomBad.Add($"'{ShortPreview(grp.Key.Item2, 24)}' {got}/{had + need} (2D type {wantType}, h>=4)");
+            }
+            checks.Add(("convertedGeometry2d", geomBad.Count == 0,
+                geomBad.Count == 0 ? $"{plan.Items.Count} converted element(s) at native 2D geometry" : string.Join("; ", geomBad)));
+        }
 
         bool verifyOk = checks.All(c => c.pass);
         // Test-only fault injection: proves the post-save verification rollback path end to end.
@@ -1173,10 +1379,15 @@ public sealed unsafe partial class AutoshopEngine
         object verificationDto = new
         {
             passed = verifyOk,
+            direction,
             ilEqual = checks[0].pass,
             stbsEqual,
             stbsNonEmptyAfter,
+            stbPositionsMoved = stbMoved,
             twoDResidualAfter = afterSnap.TwoDBlocks,
+            twoDBlocksBefore = beforeSnap.TwoDBlocks,
+            twoDBlocksAfter = afterSnap.TwoDBlocks,
+            twoDBlocksExpected = expectedTwoDAfter,
             compareContactCountAfter = actualCmpAfter,
             instructionCountAfter = actualInstAfter,
             rectOverlapPairsBefore = beforeSnap.OverlapCount,
@@ -1198,6 +1409,7 @@ public sealed unsafe partial class AutoshopEngine
         {
             ok = true,
             pouName = rec.Caption,
+            direction,
             fileName = rec.FileName,
             ldPath = fullPath,
             status = "converted",

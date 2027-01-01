@@ -258,6 +258,7 @@ public class GuiCaptureTests
         var cprops = conv!.InputSchema["properties"]!.AsObject();
         Assert.True(cprops.ContainsKey("visualVerify"));
         Assert.True(cprops.ContainsKey("visualScroll"));
+        Assert.True(cprops.ContainsKey("direction"));
     }
 
     private static string BuildRepoMcpExe()

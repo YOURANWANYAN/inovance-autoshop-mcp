@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace InovanceAutoshop.McpServer;
@@ -470,6 +470,7 @@ public static class McpToolCatalog
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Absolute path to the .hcpp, .hcp project or project directory."),
+                    ["direction"] = Prop("string", "Conversion direction: '2d_to_1d' (default) rewrites native 2D instruction blocks / comparator contacts into AutoShop's 1D templates; '1d_to_2d' turns 1D instruction / comparator-contact elements into native 2D blocks (CLDBlock state taken from AutoShop's own IL->LD converter, row kept, text/identity/order preserved). IL and EXECUTE/STB blocks stay byte-identical in both directions and are verified after save+reopen."),
                     ["pouName"] = Prop("string", "Single Ladder POU to convert (e.g. 'SBR_060_自动D')."),
                     ["pouNames"] = new JsonObject
                     {
