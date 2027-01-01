@@ -40,7 +40,17 @@ public sealed partial class AutoshopEngine
         if (File.Exists(pathCheck.FullPath) && !overwrite)
             return (false, ProjectToolCodes.OutputExists,
                 $"OUTPUT_EXISTS: output file already exists: {pathCheck.FullPath}. Pass overwrite=true to replace it.", pathCheck.FullPath);
-        return (true, ProjectToolCodes.Ok, null, pathCheck.FullPath);
+
+        // Canonicalize to the link/junction-resolved real path so duplicate-target detection and
+        // later writes compare the same underlying file even when reached via different lexical
+        // paths (e.g. two shots through a junction alias and the real directory).
+        string canonical = pathCheck.FullPath;
+        string? real = PathEscapeRules.TryRealPath(canonical);
+        if (real != null) canonical = real;
+        if (!canonical.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            return (false, ProjectToolCodes.InvalidArgument,
+                $"INVALID_ARGUMENT: outputPng must be a .png file (resolved target '{canonical}' is not .png): {trimmed}", canonical);
+        return (true, ProjectToolCodes.Ok, null, canonical);
     }
 
     internal static string NormalizeCaptureScroll(string? raw)

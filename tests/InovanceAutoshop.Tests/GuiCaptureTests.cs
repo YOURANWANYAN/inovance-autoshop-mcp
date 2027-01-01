@@ -287,6 +287,23 @@ public class GuiCaptureTests
             {
                 Assert.Equal("OUTPUT_INSIDE_SOURCE", AutoshopEngine.CheckCaptureOutputPath(Path.Combine(junc, "evil.png"), src, true).Code);
             }
+
+            // NTFS alternate data stream targets are rejected (both the capture policy and the
+            // generic report/verify output policy).
+            string adsTarget = Path.Combine(outside, "shot.png") + ":ads";
+            Assert.Equal("UNSUPPORTED_PATH", AutoshopEngine.CheckCaptureOutputPath(adsTarget, src, true).Code);
+            Assert.Equal("UNSUPPORTED_PATH", ProjectPaths.CheckOutputPath(adsTarget, src, null, false).Code);
+
+            // Two lexical paths that reach the same real file through a junction alias
+            // canonicalize to the same real path, so duplicate-target detection catches aliases.
+            string aliasDir = Path.Combine(outside, "alias_dir");
+            if (TryCreateJunction(aliasDir, outside))
+            {
+                var viaReal = AutoshopEngine.CheckCaptureOutputPath(Path.Combine(outside, "alias.png"), src, overwrite: true);
+                var viaJunc = AutoshopEngine.CheckCaptureOutputPath(Path.Combine(aliasDir, "alias.png"), src, overwrite: true);
+                Assert.True(viaReal.Ok && viaJunc.Ok, $"{viaReal.Error} / {viaJunc.Error}");
+                Assert.Equal(viaReal.FullPath, viaJunc.FullPath);
+            }
         }
         finally
         {

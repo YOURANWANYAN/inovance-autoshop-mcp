@@ -242,6 +242,13 @@ public static class ProjectPaths
             return (false, ProjectToolCodes.InvalidArgument, $"INVALID_ARGUMENT: outputPath is not a valid path ({ex.Message}): {trimmed}", trimmed);
         }
 
+        // Reject NTFS alternate data streams (a second colon after the drive letter): a stream
+        // target is not a standalone file, exists() checks do not see it, and distinct stream
+        // names would defeat duplicate-target and overwrite detection.
+        if (full.IndexOf(':', 2) >= 0)
+            return (false, ProjectToolCodes.UnsupportedPath,
+                $"UNSUPPORTED_PATH: NTFS alternate data stream paths are not supported: {trimmed}", trimmed);
+
         // Resolve junctions/symlinks: a path that is lexically outside but really resolves inside the
         // source (or baseline) must not bypass the output policy.
         string? realFull = PathEscapeRules.TryRealPath(full);
