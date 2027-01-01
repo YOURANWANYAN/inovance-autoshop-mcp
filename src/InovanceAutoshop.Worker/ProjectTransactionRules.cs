@@ -59,6 +59,43 @@ public sealed class ToolErrorException : Exception
     public ToolErrorException(string code, string message) : base(message) { Code = code; }
 }
 
+// Opt-in backward compatibility for callers written against main before PR #2.
+// With AUTOSHOP_LEGACY_COMPAT set to 1/true/yes/on (default off), the four tools that already
+// existed on main (delete_variables, delete_pou, rename_pou, build_project on an existing target)
+// accept an omitted `confirm` as confirmed. An explicit confirm=false is still rejected, and every
+// tool introduced by PR #2 (convert_ladder_inplace, restore_backup, destructive apply_edit) keeps
+// requiring confirm=true. compile_project and ST model series registration are not affected.
+public static class LegacyCompatPolicy
+{
+    public const string EnvVar = "AUTOSHOP_LEGACY_COMPAT";
+
+    private static readonly string[] ConfirmExemptTools =
+    {
+        "delete_variables", "delete_pou", "rename_pou", "build_project"
+    };
+
+    public static bool IsConfirmCompatEnabled() =>
+        ParseEnabled(Environment.GetEnvironmentVariable(EnvVar));
+
+    public static bool ParseEnabled(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string value = raw.Trim().ToLowerInvariant();
+        return value is "1" or "true" or "yes" or "on";
+    }
+
+    public static bool IsLegacyConfirmExempt(string? tool) =>
+        !string.IsNullOrEmpty(tool) &&
+        ConfirmExemptTools.Contains(tool, StringComparer.OrdinalIgnoreCase);
+
+    // explicitConfirm is null when the caller omitted `confirm`; otherwise it is the parsed value.
+    public static bool ResolveConfirm(string? tool, bool? explicitConfirm, bool compatEnabled)
+    {
+        if (explicitConfirm.HasValue) return explicitConfirm.Value;
+        return compatEnabled && IsLegacyConfirmExempt(tool);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Machine-readable write metadata per tool (task book §3.4)
 // ---------------------------------------------------------------------------

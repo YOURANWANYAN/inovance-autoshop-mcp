@@ -557,7 +557,8 @@ public sealed unsafe partial class AutoshopEngine
             string rawProject = GetStr(args, "projectPath") ?? "";
             TransactionProjectScope scope = TransactionScopeRules.Resolve(rawProject);
             bool dryRun = GetBool(args, "dryRun", defaultValue: false);
-            bool confirm = GetBool(args, "confirm", defaultValue: false);
+            bool confirm = LegacyCompatPolicy.ResolveConfirm(
+                tool, GetNullableBool(args, "confirm"), LegacyCompatPolicy.IsConfirmCompatEnabled());
             bool verify = GetBool(args, "verify", defaultValue: true);
 
             if (meta.RequiresConfirm && !confirm && !dryRun)

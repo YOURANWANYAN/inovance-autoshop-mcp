@@ -48,6 +48,34 @@ public class ProjectTransactionUnitTests
     }
 
     [Fact]
+    public void LegacyCompatPolicy_ConfirmResolution_OnlyExemptsPreExistingMainTools()
+    {
+        foreach (string truthy in new[] { "1", "true", " TRUE ", "yes", "on" })
+            Assert.True(LegacyCompatPolicy.ParseEnabled(truthy), truthy);
+        foreach (string? falsy in new[] { null, "", "  ", "0", "false", "no", "off", "maybe" })
+            Assert.False(LegacyCompatPolicy.ParseEnabled(falsy), falsy ?? "<null>");
+
+        string[] legacyTools = { "delete_variables", "delete_pou", "rename_pou", "build_project" };
+        foreach (string tool in legacyTools)
+        {
+            Assert.True(LegacyCompatPolicy.IsLegacyConfirmExempt(tool));
+            Assert.False(LegacyCompatPolicy.ResolveConfirm(tool, null, compatEnabled: false), tool + " default-off omitted");
+            Assert.True(LegacyCompatPolicy.ResolveConfirm(tool, null, compatEnabled: true), tool + " legacy omitted");
+            Assert.False(LegacyCompatPolicy.ResolveConfirm(tool, false, compatEnabled: true), tool + " explicit false");
+            Assert.True(LegacyCompatPolicy.ResolveConfirm(tool, true, compatEnabled: false), tool + " explicit true");
+        }
+
+        foreach (string tool in new[] { "convert_ladder_inplace", "restore_backup", "apply_edit", "upsert_st_pou", "compile_project", "" })
+        {
+            Assert.False(LegacyCompatPolicy.IsLegacyConfirmExempt(tool), tool);
+            Assert.False(LegacyCompatPolicy.ResolveConfirm(tool, null, compatEnabled: true), tool + " stays strict");
+        }
+
+        Assert.True(LegacyCompatPolicy.IsLegacyConfirmExempt("DELETE_POU"));
+        Assert.True(LegacyCompatPolicy.IsLegacyConfirmExempt("Build_Project"));
+    }
+
+    [Fact]
     public void ScopeRules_ResolveHcpDirectoryAndHcppScopes()
     {
         string root = TempRoot("scope");

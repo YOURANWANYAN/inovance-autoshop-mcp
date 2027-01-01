@@ -1646,7 +1646,8 @@ public sealed unsafe partial class AutoshopEngine
         string description = GetStr(args, "description") ?? "";
         bool? packOverride = GetNullableBool(args, "packHcpp");
         bool compile = GetBool(args, "compile", defaultValue: true);
-        bool confirm = GetBool(args, "confirm", defaultValue: false);
+        bool confirm = LegacyCompatPolicy.ResolveConfirm(
+            "build_project", GetNullableBool(args, "confirm"), LegacyCompatPolicy.IsConfirmCompatEnabled());
 
         // Task book §3.4(4): build_project rebuilds its target from scratch (writeMode=buildOutput).
         // An existing target is never overwritten silently: confirm=true is required and a full backup

@@ -720,7 +720,7 @@ public static class McpToolCatalog
                 {
                     ["projectPath"] = Prop("string", "Target .hcpp or .hcp output path. An existing project is rebuilt only with confirm=true; otherwise the call fails with CONFIRM_REQUIRED and writes nothing."),
                     ["model"] = Prop("string", "Target PLC model (e.g. 'H5U', 'Easy521', 'Easy320', 'H3U-3232MT', 'H2U-XP')."),
-                    ["confirm"] = Prop("boolean", "Required true when the target already contains an existing project (writeMode=buildOutput rebuilds from scratch). A full backup is created before overwriting and the replaced files are returned."),
+                    ["confirm"] = Prop("boolean", "Required true when the target already contains an existing project (writeMode=buildOutput rebuilds from scratch). A full backup is created before overwriting and the replaced files are returned. Legacy compatibility: with worker env AUTOSHOP_LEGACY_COMPAT=1 an omitted confirm is accepted for an existing target; explicit confirm=false is still rejected."),
                     ["backupRoot"] = Prop("string", "Optional backup root OUTSIDE the target project directory for the pre-build overwrite backup (default: %LOCALAPPDATA%\\InovanceAutoshopMcp\\backups)."),
                     ["description"] = Prop("string", "Optional engineering project description."),
                     ["libraries"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of .flib file paths to import." },
@@ -810,7 +810,7 @@ public static class McpToolCatalog
                 t.InputSchema["x-allowedArtifactGlobs"] = new JsonArray();
                 t.InputSchema["x-requiresConfirm"] = confirmRequired.Contains(t.Name, StringComparer.OrdinalIgnoreCase);
                 props["dryRun"] = Prop("boolean", "Transactional preview: run the tool on a private staging copy, return the predicted change set/fingerprint and leave the source project untouched (default: false).");
-                props["confirm"] = Prop("boolean", "Required true for destructive tools (delete_variables, delete_pou, rename_pou, convert_ladder_inplace); otherwise the call fails with CONFIRM_REQUIRED and changes nothing.");
+                props["confirm"] = Prop("boolean", "Required true for destructive tools (delete_variables, delete_pou, rename_pou, convert_ladder_inplace); otherwise the call fails with CONFIRM_REQUIRED and changes nothing. Legacy compatibility: with worker env AUTOSHOP_LEGACY_COMPAT=1 an omitted confirm is accepted for delete_variables/delete_pou/rename_pou only (explicit confirm=false is still rejected; convert_ladder_inplace remains strict).");
                 props["backupRoot"] = Prop("string", "Optional backup root OUTSIDE the source project directory (default: %LOCALAPPDATA%\\InovanceAutoshopMcp\\backups). Backs up the full project before commit; returns backupId/backupPath.");
                 props["verify"] = Prop("boolean", "Run an isolated readback verification of the staged project before commit (default: true). A failed readback aborts with VERIFICATION_FAILED and the source project stays unchanged.");
             }
