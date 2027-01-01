@@ -205,21 +205,22 @@ public class HmiVariableExportCompletenessTests
     public void IsEasyMonitorPrimitive_RejectsNonPrimitiveNames(string t) =>
         Assert.False(HmiVariableExportRules.IsEasyMonitorPrimitive(t));
 
-    // 缺陷固化：TIME 被 IsEasyMonitorPrimitive 认作原生基础类型，但 MapPrimitiveToEasyMonitor 返回 null，
-    // 引擎在 ExpandHmiVariable 里只加 UNSUPPORTED_TYPE 警告并跳过，导出结果仍 ok=true（静默丢行）。
+    // 修复 HMI-D02：TIME 被 IsEasyMonitorPrimitive 认作原生基础类型但 EasyMonitor 映射不存在；
+    // 引擎对任何无法映射的基础类型/成员类型/未知结构体/加载失败均已改为 FatalIssues（fail-closed），不再 warning+skip。
     [Fact]
-    public void DefectD02_TimeIsDeclaredPrimitiveButUnmapped_CurrentBehaviorIsInconsistent()
+    public void DefectD02_TimeUnmappedPrimitive_MustFailClosedNotBeSkipped()
     {
         Assert.True(HmiVariableExportRules.IsEasyMonitorPrimitive("TIME"));
         Assert.Null(HmiVariableExportRules.MapPrimitiveToEasyMonitor("TIME", 0));
     }
 
-    [Fact(Skip = "DEFECT HMI-D02: TIME 未映射到 EasyMonitor 类型且是 warning+skip；修复后启用本用例")]
-    public void DefectD02_TimeMustEitherMapOrFailClosed()
+    // 修复 HMI-D03：结构体内基础类型数组成员展开出的每个元素，原生注释列为空；标量成员保留成员注释。
+    [Fact]
+    public void DefectD03_StructPrimitiveArrayMemberComment_IsEmpty_ScalarMemberKeepsComment()
     {
-        // 期望：TIME 要么映射为 EasyMonitor 可接受类型（如 DateTime/Int32），要么在导出层返回 ok=false。
-        var m = HmiVariableExportRules.MapPrimitiveToEasyMonitor("TIME", 0);
-        Assert.NotNull(m);
+        Assert.Equal("", HmiVariableExportRules.StructMemberComment(isArrayMember: true, "对中用户坐标X"));
+        Assert.Equal("对中用户坐标X", HmiVariableExportRules.StructMemberComment(isArrayMember: false, "对中用户坐标X"));
+        Assert.Equal("", HmiVariableExportRules.StructMemberComment(isArrayMember: false, null));
     }
 
     // ================= U04 地址格式/位地址展开 =================

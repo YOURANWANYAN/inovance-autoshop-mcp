@@ -142,6 +142,12 @@ public static class HmiVariableExportRules
     public static string MakeAddress(bool isBool, uint bitAddr) =>
         (isBool ? "UB " : "UW ") + bitAddr.ToString("X7", CultureInfo.InvariantCulture);
 
+    // Native "导出为HMI变量" leaves the comment cell empty for every expanded element of a
+    // primitive array member inside a struct (e.g. ST[0].afArray[1]); scalar struct members
+    // keep the member comment. Verified against the AutoShop V4.12 native export baseline.
+    public static string StructMemberComment(bool isArrayMember, string? memberComment) =>
+        isArrayMember ? "" : (memberComment ?? "");
+
     public static HmiCsvRow MakeRow(string name, string easyType, string length, uint bitAddr, string baseType, string? comment)
     {
         bool isBool = baseType.Equals("BOOL", StringComparison.OrdinalIgnoreCase);

@@ -20,16 +20,17 @@ namespace InovanceAutoshop.Worker;
 //   - GBK (no BOM), CRLF, 13 comma-separated columns, header block + one blank line + column row.
 //   - Every variable leaf (array elements and struct members expanded recursively) is one row.
 //   - Address column is "<UB|UW> <7-digit uppercase hex>" where the numeric value is the variable's
-//     PLC bit address as assigned by IH530SysResMgr::AllocUDVarAddr (same value GetVarAddrByName
-//     returns and VarNameAndAddr.csv lists as 0X...). Bool leaves use "UB"; every other leaf uses "UW".
+//     live PLC bit address as returned by IH530SysResMgr::GetVarAddrByName in the loaded session
+//     (same value the native GUI export uses). VarNameAndAddr.csv is only a cross-check for
+//     unallocated variables, never the primary address source, because it can be stale on disk.
 //   - Array element stride is the native element bit length (GetDataTypeBitLen of the element type):
 //     BOOL 1 bit, INT 16 bits, DINT/REAL 32 bits, struct bit length for struct arrays.
 //   - Struct layout (validated against the reference export): BOOL scalar members are packed at the
 //     current bit offset; every non-BOOL member (and every array) starts on a 16-bit boundary.
 //   - Element comments for top-level primitive arrays come from the variable's init-value text
-//     ("value\x07comment" entries; "N()" denotes N empty entries); struct member leaves use the
-//     member's own comment from the struct definition (raw, including AutoShop control markers).
-//     Plain scalar variables use the variable comment.
+//     ("value\x07comment" entries; "N()" denotes N empty entries); scalar struct member leaves use
+//     the member's own comment, while array-typed struct member leaves have an empty comment
+//     (matching the native export). Plain scalar variables use the variable comment.
 //   - Connection is empty (internal connection); 采集周期=100ms, 采集模式=1, 变量组Id=1, and
 //     上限/下限/初始值 are empty for every row, matching the native export.
 public sealed unsafe partial class AutoshopEngine
@@ -278,7 +279,7 @@ public sealed unsafe partial class AutoshopEngine
             FnGetTypeBitLen = GetProcAddress(_hIm, "?GetDataTypeBitLen@IH530SysResMgr@@SAIV?$CStringT@_WV?$StrTraitMFC_DLL@_WV?$ChTraitsCRT@_W@ATL@@@@@ATL@@@Z")
         };
         if (state.FnGetAddrByName == IntPtr.Zero)
-            state.Warnings.Add("Native GetVarAddrByName export not found; falling back to VarNameAndAddr.csv for addresses.");
+            state.FatalIssues.Add(("ADDR_RESOLVER_MISSING", "Native GetVarAddrByName export was not found; live session variable addresses cannot be resolved safely."));
         if (state.FnGetTypeBitLen == IntPtr.Zero)
             state.Warnings.Add("Native GetDataTypeBitLen export not found; using built-in primitive sizes only.");
         state.Warnings.Add(
@@ -409,7 +410,7 @@ public sealed unsafe partial class AutoshopEngine
         IntPtr pGvt = _fnLoadVarTbl(MakeByValCStringW(tableName));
         if (pGvt == IntPtr.Zero)
         {
-            st.Warnings.Add($"Variable table '{tableName}' could not be loaded; skipped.");
+            st.FatalIssues.Add(("TABLE_LOAD_FAILED", $"Variable table '{tableName}' could not be loaded."));
             return;
         }
         IntPtr pInfo = pGvt + 0x34;
@@ -432,14 +433,14 @@ public sealed unsafe partial class AutoshopEngine
         HmiTypeSpec spec = HmiVariableExportRules.ParseTypeSpec(typeStr);
         if (!spec.Valid)
         {
-            WarnOnce(st, $"UNSUPPORTED_TYPE:{typeStr}", $"Unsupported or multi-dimensional type '{typeStr}' on {table}.{name}; skipped.");
+            st.FatalIssues.Add(("UNSUPPORTED_TYPE", $"Unsupported or multi-dimensional type '{typeStr}' on {table}.{name}."));
             return;
         }
 
         uint baseAddr = GetVariableBitAddress(st, name);
         if (baseAddr == uint.MaxValue)
         {
-            WarnOnce(st, "ADDR_MISSING:" + name, $"Bit address for {table}.{name} could not be resolved; skipped.");
+            st.FatalIssues.Add(("ADDR_MISSING", $"Bit address for {table}.{name} could not be resolved."));
             return;
         }
 
@@ -449,7 +450,7 @@ public sealed unsafe partial class AutoshopEngine
             var mapped = HmiVariableExportRules.MapPrimitiveToEasyMonitor(spec.BaseType, elemBits);
             if (mapped == null)
             {
-                WarnOnce(st, $"UNSUPPORTED_TYPE:{typeStr}", $"Unsupported primitive type '{typeStr}' on {table}.{name}; skipped.");
+                st.FatalIssues.Add(("UNSUPPORTED_TYPE", $"Unsupported primitive type '{typeStr}' on {table}.{name}."));
                 return;
             }
             if (!spec.IsArray)
@@ -474,13 +475,13 @@ public sealed unsafe partial class AutoshopEngine
         HmiStructDef? def = GetStructDef(st, spec.BaseType);
         if (def == null || def.Members.Count == 0)
         {
-            WarnOnce(st, $"UNKNOWN_STRUCT:{spec.BaseType}", $"Struct type '{spec.BaseType}' on {table}.{name} could not be resolved; skipped.");
+            st.FatalIssues.Add(("UNKNOWN_STRUCT", $"Struct type '{spec.BaseType}' on {table}.{name} could not be resolved."));
             return;
         }
         int structBits = GetScalarBitLen(st, spec.BaseType);
         if (structBits <= 0)
         {
-            WarnOnce(st, $"UNKNOWN_STRUCT_SIZE:{spec.BaseType}", $"Struct type '{spec.BaseType}' on {table}.{name} has no resolvable size; skipped.");
+            st.FatalIssues.Add(("UNKNOWN_STRUCT_SIZE", $"Struct type '{spec.BaseType}' on {table}.{name} has no resolvable size."));
             return;
         }
         int elements = spec.IsArray ? spec.ArrayLen : 1;
@@ -497,7 +498,7 @@ public sealed unsafe partial class AutoshopEngine
     {
         if (depth > 16)
         {
-            WarnOnce(st, "STRUCT_DEPTH:" + def.Name, $"Struct nesting too deep at '{prefix}' ({def.Name}); skipped.");
+            st.FatalIssues.Add(("STRUCT_DEPTH", $"Struct nesting too deep at '{prefix}' ({def.Name})."));
             return;
         }
         int offset = 0;
@@ -526,7 +527,7 @@ public sealed unsafe partial class AutoshopEngine
                 var mapped = HmiVariableExportRules.MapPrimitiveToEasyMonitor(ms.BaseType, elemBits);
                 if (mapped == null)
                 {
-                    WarnOnce(st, $"MEMBER_TYPE:{m.Type}", $"Unsupported member type '{m.Type}' ({def.Name}.{m.Name}); skipped.");
+                    st.FatalIssues.Add(("MEMBER_TYPE", $"Unsupported member type '{m.Type}' ({def.Name}.{m.Name}) at '{prefix}'."));
                     offset += memberBits;
                     continue;
                 }
@@ -535,7 +536,7 @@ public sealed unsafe partial class AutoshopEngine
                 {
                     uint addr = baseAddr + (uint)(offset + k * elemBits);
                     string nm = ms.IsArray ? $"{prefix}.{m.Name}{HmiVariableExportRules.FormatArrayIndex(k, ms.Dimensions)}" : $"{prefix}.{m.Name}";
-                    rows.Add(HmiVariableExportRules.MakeRow(nm, mapped.Value.EasyType, mapped.Value.Length, addr, ms.BaseType, m.Comment));
+                    rows.Add(HmiVariableExportRules.MakeRow(nm, mapped.Value.EasyType, mapped.Value.Length, addr, ms.BaseType, HmiVariableExportRules.StructMemberComment(ms.IsArray, m.Comment)));
                 }
             }
             else
@@ -543,7 +544,7 @@ public sealed unsafe partial class AutoshopEngine
                 HmiStructDef? sub = GetStructDef(st, ms.BaseType);
                 if (sub == null || sub.Members.Count == 0)
                 {
-                    WarnOnce(st, $"UNKNOWN_STRUCT:{ms.BaseType}", $"Struct type '{ms.BaseType}' ({def.Name}.{m.Name}) could not be resolved; skipped.");
+                    st.FatalIssues.Add(("UNKNOWN_STRUCT", $"Struct type '{ms.BaseType}' ({def.Name}.{m.Name}) could not be resolved at '{prefix}'."));
                     offset += memberBits;
                     continue;
                 }
@@ -590,23 +591,19 @@ public sealed unsafe partial class AutoshopEngine
             catch { /* best-effort fallback */ }
         }
         st.LastAddrSource = "none";
-        if (st.AddrMapFallback.TryGetValue(name, out uint mapped))
+        // Native session lookup is the single source of truth: the live AutoShop IDE allocates addresses
+        // in memory on project load, and its native "导出为HMI变量" uses that live map; VarNameAndAddr.csv
+        // can be stale (e.g. H_复位/H_手动/H_功能集成 address drift after project open).
+        if (st.FnGetAddrByName == IntPtr.Zero) return uint.MaxValue;
+        uint addr = 0;
+        int rc = ((delegate* unmanaged[Cdecl]<uint*, IntPtr, int>)st.FnGetAddrByName)(&addr, MakeByValCStringW(name));
+        if (rc != 0)
         {
-            st.LastAddrSource = "csv";
-            return mapped;
-        }
-        if (st.FnGetAddrByName != IntPtr.Zero)
-        {
-            uint addr = 0;
-            int rc = ((delegate* unmanaged[Cdecl]<uint*, IntPtr, int>)st.FnGetAddrByName)(&addr, MakeByValCStringW(name));
-            if (rc != 0)
-            {
-                st.LastAddrSource = "native";
-                // A variable without an entry in the GUI address map was allocated inside this headless session
-                // (first-fit over unregistered system-variable holes), so its address is not trustworthy.
-                if (st.CsvLoaded && !st.CsvVarNames.Contains(name)) st.NativeOnlyVars.Add(name);
-                return addr;
-            }
+            st.LastAddrSource = "native";
+            // A variable without an entry in the GUI address map was allocated inside this headless session
+            // (first-fit over unregistered system-variable holes), so its address is not trustworthy.
+            if (st.CsvLoaded && !st.CsvVarNames.Contains(name)) st.NativeOnlyVars.Add(name);
+            return addr;
         }
         return uint.MaxValue;
     }
@@ -782,7 +779,7 @@ public sealed unsafe partial class AutoshopEngine
         }
         else if (!st.CsvLoaded)
         {
-            st.Warnings.Add("ADDR_MAP_MISSING: VarNameAndAddr.csv was not found in the project; every address comes from the headless session and cannot be cross-checked against the GUI map.");
+            st.FatalIssues.Add(("ADDR_MAP_MISSING", "VarNameAndAddr.csv was not found in the project; addresses cannot be cross-checked against the saved address map."));
         }
 
         // 2) Overlapping bit ranges among the exported base variables.
