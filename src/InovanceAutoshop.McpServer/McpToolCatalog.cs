@@ -283,7 +283,7 @@ public static class McpToolCatalog
             new(
                 "autoshop_upsert_structs",
                 "upsert_structs",
-                "Create or update custom IEC STRUCT data types (.stru) in an H5U / Easy500 / Easy300 / ITU7000 project. Supports primitives, nested STRUCTs, ENUMs, and 1D-3D arrays (accepts both 'ARRAY[0..9] OF REAL' and native 'REAL[10]').",
+                "Create or update custom IEC STRUCT data types (.stru) in an H5U / Easy500 / Easy300 / ITU7000 project. Supports primitives, nested STRUCTs, ENUMs, and 1D-3D arrays (accepts both 'ARRAY[0..9] OF REAL' and native 'REAL[10]'). Member 'initValue' is not supported by the AutoShop .stru format: non-empty values are ignored and listed in top-level 'warnings' with code STRUCT_MEMBER_INIT_VALUE_IGNORED; set initial values on variables/FB instances instead.",
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Absolute path to the .hcpp or .hcp project."),
@@ -307,7 +307,7 @@ public static class McpToolCatalog
                                         {
                                             ["name"] = Prop("string", "Member field name."),
                                             ["dataType"] = Prop("string", "IEC type (BOOL, INT, DINT, WORD, DWORD, REAL, LREAL, STRING, ENUM, nested STRUCT, or 1D-3D array like 'ARRAY[0..7] OF REAL' / 'REAL[8]')."),
-                                            ["initValue"] = Prop("string", "Optional initial value (e.g. '0', '0.0')."),
+                                            ["initValue"] = Prop("string", "Accepted for compatibility but ignored for STRUCT members: AutoShop .stru has no member default-value field, so non-empty values are not persisted and are reported in top-level 'warnings' as STRUCT_MEMBER_INIT_VALUE_IGNORED. Set initial values on variables/FB instances instead."),
                                             ["comment"] = Prop("string", "Optional member engineering comment.")
                                         },
                                         ["required"] = new JsonArray("name", "dataType")
@@ -728,7 +728,7 @@ public static class McpToolCatalog
                     ["motionAxes"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of Motion Control axes (same schema as autoshop_configure_motion_axes)." },
                     ["etherCatCycleUs"] = Prop("integer", "Optional EtherCAT/motion task cycle in microseconds (default 2000)."),
                     ["enums"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of ENUM definitions (same schema as autoshop_upsert_enums)." },
-                    ["structs"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of STRUCT definitions (same schema as autoshop_upsert_structs)." },
+                    ["structs"] = new JsonObject { ["type"] = "array", ["description"] = "Optional array of STRUCT definitions (same schema as autoshop_upsert_structs; member 'initValue' is not persisted in AutoShop .stru and is ignored — set initial values on variables/FB instances instead)." },
                     ["variableTables"] = new JsonObject
                     {
                         ["type"] = "array",

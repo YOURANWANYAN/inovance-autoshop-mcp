@@ -162,7 +162,7 @@ inovance-autoshop-mcp cli autoshop_restore_backup @examples/transaction/restore_
 | **Hardware & Motion** | `autoshop_configure_hardware` | Configure Ethernet IP / Modbus-TCP, COM0/COM1 RTU, `GL20-*` expansion modules, and optional axes |
 | | `autoshop_configure_motion_axes` | Configure Pulse / EtherCAT / Virtual motion axes in `EtherCat.dat` + `.hcp` `MaxMCID` |
 | **IEC Data Types & Variables** | `autoshop_upsert_enums` | Create or update IEC `ENUM` types (`.enum`, `FileType=89`) |
-| | `autoshop_upsert_structs` | Create or update IEC `STRUCT` types (`.stru`, including 1D–3D arrays & ENUMs) |
+| | `autoshop_upsert_structs` | Create or update IEC `STRUCT` types (`.stru`, including 1D–3D arrays & ENUMs). Member `initValue` is accepted for compatibility but not persisted by the AutoShop `.stru` format: non-empty values are ignored and each is listed in top-level `warnings` as `STRUCT_MEMBER_INIT_VALUE_IGNORED` (with struct/member name). Set initial values on variables/FB instances via `autoshop_upsert_variables` instead |
 | | `autoshop_upsert_variables` | Upsert multi-GVT global variables (`RETAIN`, arrays, FB instances, soft-element aliases) or H123U `VarList.gdt` symbols |
 | | `autoshop_delete_variables` | Delete variables / FB instances (H530) or device symbols (H123U) |
 | | `autoshop_read_variable_data_values` | Read offline variable-table data values (数据值1~4) from the project's internal per-table CSV cache; never reads online PLC values or changes initial values |

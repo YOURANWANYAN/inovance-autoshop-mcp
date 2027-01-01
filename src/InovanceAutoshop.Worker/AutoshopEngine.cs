@@ -869,6 +869,9 @@ public sealed unsafe partial class AutoshopEngine
 
         using var session = OpenProjectSession(ws, doc, isH530: true);
         var savedNames = new List<string>();
+        // AutoShop 4.12 .stru has no member default-value field: any non-empty member initValue is
+        // accepted for caller compatibility but not persisted; report each ignored value in warnings.
+        List<string> ignoredInitValueWarnings = StructMemberInitValuePolicy.CollectWarnings(structsElem);
 
         foreach (JsonElement stItem in structsElem.EnumerateArray())
         {
@@ -887,9 +890,9 @@ public sealed unsafe partial class AutoshopEngine
             {
                 string mName = RequireStr(m, "name");
                 string mType = NormalizeInovanceDataType(GetStr(m, "dataType") ?? "INT");
-                string initVal = NormalizeBoolInitValue(mType, GetStr(m, "initValue") ?? "");
+                // Pass an empty initVal: the native .stru writer has no field for a member default.
                 string comment = GetStr(m, "comment") ?? "";
-                AddUdMember(pStru, idx++, mName, mType, fbVarKind: -1, initVal, comment);
+                AddUdMember(pStru, idx++, mName, mType, fbVarKind: -1, initVal: "", comment);
             }
 
             // 不调用 IH530SysResMgr::OnAddUDType：在已有 UD 类型（结构体）的工程上该 native 调用
@@ -913,7 +916,8 @@ public sealed unsafe partial class AutoshopEngine
             hcpPath = ws.HcpPath,
             hcppPath = packed?.HcppPath,
             upsertedStructCount = savedNames.Count,
-            structs = savedNames
+            structs = savedNames,
+            warnings = ignoredInitValueWarnings
         };
     }
 
