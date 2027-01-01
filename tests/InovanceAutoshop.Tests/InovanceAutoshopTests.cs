@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -139,6 +140,74 @@ public class CodecAndConfigUnitTests
             if (Directory.Exists(tmpDir))
                 Directory.Delete(tmpDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public void ReadAxesFromProject_Utf8ChineseAxisName_DecodesCorrectly()
+    {
+        const string axisName = "AXIS_0左捆扎机";
+        string tmpDir = CreateAxisNameDat(Encoding.UTF8.GetBytes(axisName));
+        try
+        {
+            var axes = HardwareAndMotionConfig.ReadAxesFromProject(tmpDir);
+
+            Assert.Single(axes);
+            Assert.Equal(axisName, axes[0].Name);
+            Assert.Equal("EtherCAT", axes[0].AxisType);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ReadAxesFromProject_GbkChineseAxisName_FallsBackWhenUtf8IsInvalid()
+    {
+        const string axisName = "AXIS_0左捆扎机";
+        byte[] gbkNameBytes = HcppContainer.GbkEncoding.GetBytes(axisName);
+
+        // The legacy GBK bytes for this Chinese axis name are not valid UTF-8; this keeps
+        // the decoder fallback path explicit instead of relying on replacement characters.
+        Assert.Throws<DecoderFallbackException>(() => new UTF8Encoding(false, true).GetString(gbkNameBytes));
+
+        string tmpDir = CreateAxisNameDat(gbkNameBytes);
+        try
+        {
+            var axes = HardwareAndMotionConfig.ReadAxesFromProject(tmpDir);
+
+            Assert.Single(axes);
+            Assert.Equal(axisName, axes[0].Name);
+            Assert.Equal("EtherCAT", axes[0].AxisType);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    private static string CreateAxisNameDat(byte[] encodedName)
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "inovance_test_axis_name_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+
+        using var ms = new MemoryStream();
+        WriteAxisTlv(ms, 0x70000000, BitConverter.GetBytes(1)); // axis table count = 1
+        WriteAxisTlv(ms, 0x80000000, BitConverter.GetBytes(0)); // axis record start
+        WriteAxisTlv(ms, 0x80000108, BitConverter.GetBytes(1)); // real EtherCAT axis
+        WriteAxisTlv(ms, 0x80000129, encodedName); // native axis name
+        File.WriteAllBytes(Path.Combine(tmpDir, "EtherCat.dat"), ms.ToArray());
+
+        return tmpDir;
+    }
+
+    private static void WriteAxisTlv(Stream stream, uint tag, byte[] value)
+    {
+        Span<byte> header = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(header[..4], tag);
+        BinaryPrimitives.WriteInt32LittleEndian(header[4..], value.Length);
+        stream.Write(header);
+        stream.Write(value);
     }
 
     [Fact]
