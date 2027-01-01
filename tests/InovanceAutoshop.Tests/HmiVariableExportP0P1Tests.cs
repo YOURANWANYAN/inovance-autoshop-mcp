@@ -285,6 +285,14 @@ public class HmiVariableExportP0P1LiveTests
                 new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x22503C0\"}" });
             AssertFatal(Json(rConflict.Stdout), "ADDR_CONFLICT", conflictOut, conflictOutDir);
 
+            // P0-2d: unsupported struct-like type (POINTER) on a variable -> UNKNOWN_STRUCT, no output.
+            string ptrHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_pointer");
+            string ptrOutDir = NewOutDir(tempRoot, "pointer");
+            string ptrOut = Path.Combine(ptrOutDir, "pointer.csv");
+            var rPtr = RunCli("autoshop_export_hmi_variables", ExportArgs(ptrHcp, ptrOut, "never"),
+                new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_TYPE_OVERRIDE"] = "{\"i16\":\"POINTER\"}" });
+            AssertFatal(Json(rPtr.Stdout), "UNKNOWN_STRUCT", ptrOut, ptrOutDir);
+
             // P0-3: engine-level address > 7 hex digits -> ADDR_OUT_OF_RANGE, no output.
             string oorHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_oor");
             string oorOutDir = NewOutDir(tempRoot, "oor");
@@ -292,6 +300,14 @@ public class HmiVariableExportP0P1LiveTests
             var rOor = RunCli("autoshop_export_hmi_variables", ExportArgs(oorHcp, oorOut, "never"),
                 new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x10000000\"}" });
             AssertFatal(Json(rOor.Stdout), "ADDR_OUT_OF_RANGE", oorOut, oorOutDir);
+
+            // P0-3: engine-level leaf computed outside its declared struct bit range -> ADDR_LAYOUT_OUT_OF_RANGE, no output.
+            string layoutHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_layout");
+            string layoutOutDir = NewOutDir(tempRoot, "layout");
+            string layoutOut = Path.Combine(layoutOutDir, "layout.csv");
+            var rLayout = RunCli("autoshop_export_hmi_variables", ExportArgs(layoutHcp, layoutOut, "never"),
+                new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_BITLEN_OVERRIDE"] = "{\"ST_HmiProbe\":\"16\"}" });
+            AssertFatal(Json(rLayout.Stdout), "ADDR_LAYOUT_OUT_OF_RANGE", layoutOut, layoutOutDir);
 
             // P1-4: output failure atomicity -- locked existing target must fail, preserve old bytes, leave no tmp residue.
             string atomicHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_atomic");

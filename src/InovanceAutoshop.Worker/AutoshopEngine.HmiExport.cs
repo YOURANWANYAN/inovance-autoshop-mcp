@@ -67,8 +67,10 @@ public sealed unsafe partial class AutoshopEngine
         public List<(string Table, string Name, uint Addr, int Bits)> AllocRanges = new();
         public List<(string Table, string Name, uint Addr, int Bits)> LeafAllocRanges = new();
         public List<(string Code, string Message)> FatalIssues = new();
-        // Test-only address injection (INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE); must stay unset in production.
+        // Test-only injection hooks (INOVANCE_MCP_HMI_TEST_*); must stay unset in production.
         public Dictionary<string, uint>? TestAddrOverride;
+        public Dictionary<string, string>? TestTypeOverride;
+        public Dictionary<string, int>? TestBitLenOverride;
     }
 
     private object HandleExportHmiVariables(JsonElement args)
@@ -429,6 +431,28 @@ public sealed unsafe partial class AutoshopEngine
             }
             string name = RawVarInfoStr(pVi, 1);
             string typeStr = RawVarInfoStr(pVi, 19);
+            if (st.TestTypeOverride == null)
+            {
+                st.TestTypeOverride = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                string? rawTypeOverride = Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_TYPE_OVERRIDE");
+                if (!string.IsNullOrWhiteSpace(rawTypeOverride))
+                {
+                    try
+                    {
+                        using JsonDocument td = JsonDocument.Parse(rawTypeOverride);
+                        if (td.RootElement.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (JsonProperty prop in td.RootElement.EnumerateObject())
+                            {
+                                string? nt = prop.Value.GetString();
+                                if (!string.IsNullOrWhiteSpace(nt)) st.TestTypeOverride[prop.Name] = nt.Trim();
+                            }
+                        }
+                    }
+                    catch { /* test-only override: malformed value is ignored */ }
+                }
+            }
+            if (st.TestTypeOverride.TryGetValue(name, out string? forcedType)) typeStr = forcedType;
             string comment = RawVarInfoStr(pVi, 3);
             string initVal = RawVarInfoStr(pVi, 5);
             var nameIssue = HmiVariableExportRules.ValidateTableEntry(tableName, i, pointerPresent: true, name);
@@ -727,6 +751,29 @@ public sealed unsafe partial class AutoshopEngine
             if (len == 0 && sm.Success)
                 len = int.Parse(sm.Groups[1].Value, CultureInfo.InvariantCulture) * (u.StartsWith("W", StringComparison.Ordinal) ? 16 : 8);
         }
+        if (st.TestBitLenOverride == null)
+        {
+            st.TestBitLenOverride = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            string? rawLenOverride = Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_BITLEN_OVERRIDE");
+            if (!string.IsNullOrWhiteSpace(rawLenOverride))
+            {
+                try
+                {
+                    using JsonDocument ld = JsonDocument.Parse(rawLenOverride);
+                    if (ld.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (JsonProperty prop in ld.RootElement.EnumerateObject())
+                        {
+                            string sv = prop.Value.ValueKind == JsonValueKind.String ? prop.Value.GetString() ?? "" : prop.Value.ToString();
+                            if (int.TryParse(sv, NumberStyles.Integer, CultureInfo.InvariantCulture, out int forcedLen) && forcedLen > 0)
+                                st.TestBitLenOverride[prop.Name] = forcedLen;
+                        }
+                    }
+                }
+                catch { /* test-only override: malformed value is ignored */ }
+            }
+        }
+        if (st.TestBitLenOverride.TryGetValue(baseType, out int forcedBitLen)) len = forcedBitLen;
         st.BitLenCache[baseType] = len;
         return len;
     }
