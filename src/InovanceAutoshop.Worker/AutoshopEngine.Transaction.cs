@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Xml.Linq;
 
 namespace InovanceAutoshop.Worker;
 
@@ -207,6 +208,84 @@ public sealed unsafe partial class AutoshopEngine
         finally
         {
             StagingWorkspace.DeleteRoot(verifyRoot);
+        }
+    }
+
+    // Managed-only readback for convert_ladder_inplace. The isolated conversion child already
+    // verifies each converted POU after save+reopen (IL/STB/geometry). The generic readback above
+    // opens a native project session in the long-lived parent worker, which leaks native memory and
+    // handles on every call (measured +25..35 MB / +9 handles per call on 4.12.0.3); keep the parent
+    // check managed-only (hcp XML + required files present on disk) so repeated conversions stay flat.
+    private TxVerificationOutcome VerifyStagedConvertProjectManaged(
+        TransactionProjectScope scope, string stagingRoot, string stagingDir, List<string> warnings)
+    {
+        var outcome = new TxVerificationOutcome { Performed = true, Passed = false, Method = "managed-readback" };
+        string? tempExtract = null;
+        try
+        {
+            string hcpRel = scope.StagedHcpRelativePath();
+            string hcpPath = Path.Combine(stagingDir, hcpRel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(hcpPath) && scope.Kind == "hcpp")
+            {
+                string archive = Path.Combine(stagingDir, scope.HcppFileName);
+                if (!File.Exists(archive))
+                {
+                    outcome.Reason = $"managed-readback: staged archive not found: {scope.HcppFileName}";
+                    return outcome;
+                }
+                tempExtract = Path.Combine(stagingRoot, "verify-managed-" + Guid.NewGuid().ToString("N")[..8]);
+                HcppContainer.Unpack(archive, tempExtract, out string? mainHcp, out _, out _);
+                if (!string.IsNullOrEmpty(mainHcp) && File.Exists(mainHcp))
+                {
+                    hcpPath = mainHcp;
+                }
+                else
+                {
+                    string? anyHcp = Directory.Exists(tempExtract)
+                        ? Directory.GetFiles(tempExtract, "*.hcp", SearchOption.TopDirectoryOnly).FirstOrDefault()
+                        : null;
+                    if (anyHcp != null) hcpPath = anyHcp;
+                }
+            }
+            if (!File.Exists(hcpPath))
+            {
+                outcome.Reason = $"managed-readback: staged project file not found: {hcpRel}";
+                return outcome;
+            }
+            string projectDir = Path.GetDirectoryName(hcpPath) ?? stagingDir;
+            XDocument doc = HcpProjectXml.LoadHcp(hcpPath);
+            var fileRecords = HcpProjectXml.GetFileRecords(doc);
+            string[] requiredExts = { ".LD", ".ST", ".FB", ".FC", ".stru", ".enum", ".gvt", ".fbi", ".fci" };
+            var missing = new List<string>();
+            foreach (HcpFileRecord rec in fileRecords)
+            {
+                string ext = Path.GetExtension(rec.FileName);
+                if (requiredExts.Contains(ext, StringComparer.OrdinalIgnoreCase) &&
+                    !File.Exists(Path.Combine(projectDir, rec.FileName)))
+                {
+                    missing.Add(rec.FileName);
+                }
+            }
+            outcome.Details["hcpFileRecordCount"] = fileRecords.Count;
+            outcome.Details["missingRequiredFiles"] = missing;
+            outcome.Details["nativeSessionUsed"] = false;
+            outcome.Passed = missing.Count == 0;
+            if (!outcome.Passed)
+                outcome.Reason = $"managed-readback failed: {missing.Count} missing required file(s)";
+            return outcome;
+        }
+        catch (Exception ex)
+        {
+            outcome.Passed = false;
+            outcome.Reason = "managed-readback failed: " + ex.Message;
+            return outcome;
+        }
+        finally
+        {
+            if (tempExtract != null)
+            {
+                try { StagingWorkspace.DeleteRoot(tempExtract); } catch { }
+            }
         }
     }
 
@@ -668,7 +747,9 @@ public sealed unsafe partial class AutoshopEngine
                     TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
                     if (verify)
                     {
-                        ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
+                        ver = tool == "convert_ladder_inplace"
+                            ? VerifyStagedConvertProjectManaged(scope, stagingRoot, stagingDir, warnings)
+                            : VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
                         if (!ver.Passed) return TxVerificationFailed(tool, ver, cls);
                     }
 
