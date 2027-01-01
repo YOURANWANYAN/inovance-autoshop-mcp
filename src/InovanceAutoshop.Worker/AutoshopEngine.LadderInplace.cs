@@ -1204,18 +1204,22 @@ public sealed unsafe partial class AutoshopEngine
         // Optional hidden-desktop GUI capture of each converted POU (post-conversion, on an isolated
         // temp copy of the project). Capture failures never fail the conversion itself.
         List<object>? visualCaptures = null;
+        object? visualVerifyLimit = null;
         if (!dryRun && visualVerify && convertedCount > 0)
         {
             visualCaptures = new List<object>();
             try
             {
                 var vTasks = new List<GuiCaptureTask>();
+                int convertedForCapture = 0;
                 foreach (var r in results)
                 {
                     var t = r.GetType();
                     bool rok = (bool)(t.GetProperty("ok")?.GetValue(r) ?? false);
                     string st = (string)(t.GetProperty("status")?.GetValue(r) ?? "");
                     if (!rok || st != "converted") continue;
+                    convertedForCapture++;
+                    if (vTasks.Count >= 20) continue; // same per-call cap as capture_ladder
                     string name = pouNameFromResult(t, r);
                     vTasks.Add(new GuiCaptureTask
                     {
@@ -1224,6 +1228,18 @@ public sealed unsafe partial class AutoshopEngine
                         OutPng = DefaultCapturePngPath(ws.ProjectName, name),
                         UseDefaultOutPng = true
                     });
+                }
+                if (convertedForCapture > vTasks.Count)
+                {
+                    int omitted = convertedForCapture - vTasks.Count;
+                    visualVerifyLimit = new
+                    {
+                        maxShots = 20,
+                        requested = convertedForCapture,
+                        scheduled = vTasks.Count,
+                        omitted,
+                        warning = $"visualVerify captures at most 20 converted POUs per call; {omitted} additional converted POU(s) were not captured."
+                    };
                 }
                 if (vTasks.Count > 0)
                 {
@@ -1263,6 +1279,7 @@ public sealed unsafe partial class AutoshopEngine
             hcpPath = ws.HcpPath,
             hcppPath = packed,
             visualCaptures,
+            visualVerifyLimit,
             environment = new
             {
                 autoShopVersion = env.AutoShopVersion,

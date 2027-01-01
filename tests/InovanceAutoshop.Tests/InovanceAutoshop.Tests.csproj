@@ -28,7 +28,10 @@
     <Compile Include="..\..\src\InovanceAutoshop.Worker\StTextNormalization.cs" Link="Shared\StTextNormalization.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\CompileArtifactPolicy.cs" Link="Shared\CompileArtifactPolicy.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\AutoshopEngine.GuiCapturePng.cs" Link="Shared\AutoshopEngine.GuiCapturePng.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\CaptureDialogObserver.cs" Link="Shared\CaptureDialogObserver.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\CaptureDesktopGuard.cs" Link="Shared\CaptureDesktopGuard.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\StructMemberInitValuePolicy.cs" Link="Shared\StructMemberInitValuePolicy.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.McpServer\McpToolCatalog.cs" Link="Shared\McpToolCatalog.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.McpServer\WorkerClient.cs" Link="Shared\WorkerClient.cs" />
   </ItemGroup>
 </Project>

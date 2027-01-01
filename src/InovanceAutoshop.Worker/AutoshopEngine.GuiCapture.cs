@@ -184,8 +184,22 @@ public sealed unsafe partial class AutoshopEngine
         public IntPtr hbmpItem;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct USEROBJECTFLAGS
+    {
+        public int fInherit;
+        public int fReserved;
+        public int dwFlags;
+    }
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateDesktopW(string lpszDesktop, IntPtr hDevice, IntPtr pDevmode, int dwFlags, uint dwDesiredAccess, IntPtr lpsaSecurity);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, out USEROBJECTFLAGS pvInfo, int nLength, out int lpnLengthNeeded);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool CloseDesktop(IntPtr hDesktop);
     [DllImport("user32.dll")]
@@ -468,54 +482,8 @@ public sealed unsafe partial class AutoshopEngine
         return a + "; " + b;
     }
 
-    // Tracks unexpected #32770 dialogs while waiting on AutoShop. Acknowledgement-only dialogs are
-    // closed (WM_CLOSE) and recorded; a dialog that offers a real choice is recorded as Blocking
-    // and the caller fails fast with E_BLOCKING_DIALOG instead of dismissing it silently.
-    private sealed class GuiDialogState
-    {
-        public readonly List<string> Closed = new();
-        public string? Blocking;
-
-        public void Observe(IntPtr desktop, IntPtr main)
-        {
-            if (Blocking != null || main == IntPtr.Zero) return;
-            try
-            {
-                if (IsWindowEnabled(main)) return;
-                EnumDesktopWindows(desktop, (h, l) =>
-                {
-                    if (Blocking != null) return false;
-                    if (!IsWindowVisible(h) || !WindowClass(h).Equals("#32770", StringComparison.OrdinalIgnoreCase)) return true;
-                    string title = WindowText(h).Trim();
-                    string body = FirstChildText(h);
-                    var buttons = new List<(int Id, string Text)>();
-                    EnumChildWindows(h, (c, l2) =>
-                    {
-                        if (IsWindowVisible(c) && WindowClass(c).Equals("Button", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string t = WindowText(c).Trim();
-                            if (t.Length > 0) buttons.Add((GetDlgCtrlID(c), t));
-                        }
-                        return true;
-                    }, IntPtr.Zero);
-                    string label = (title.Length > 0 ? title : "(untitled dialog)")
-                        + (body.Length > 0 ? ": " + body : "")
-                        + (buttons.Count > 0 ? " [" + string.Join(" / ", buttons.Select(b => b.Text)) + "]" : "");
-                    if (ClassifyCaptureDialog(buttons) == CaptureDialogAction.AutoClose)
-                    {
-                        if (!Closed.Contains(label)) Closed.Add(label);
-                        PostMessageW(h, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
-                    }
-                    else
-                    {
-                        Blocking = label;
-                    }
-                    return true;
-                }, IntPtr.Zero);
-            }
-            catch { }
-        }
-    }
+    // Tracks unexpected #32770 dialogs while waiting on AutoShop (implementation moved to
+    // CaptureDialogObserver.cs so unit tests can link it with a synthetic dialog fixture).
 
     // Reads a tree item caption from the AutoShop process via TVM_GETITEMW using a small buffer
     // allocated inside that process (TVM_* messages do not marshal pointers across processes).
@@ -620,6 +588,8 @@ public sealed unsafe partial class AutoshopEngine
         public bool Launch(string exe, string hcpCopy, string workDir, int timeoutSeconds)
         {
             var clock = Stopwatch.StartNew();
+            if (!CheckDesktopPreflight())
+                return false;
             string deskName = "InovanceCapture_" + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "_" + Guid.NewGuid().ToString("N")[..6];
             Desktop = CreateDesktopW(deskName, IntPtr.Zero, IntPtr.Zero, 0, DESKTOP_ALL_ACCESS, IntPtr.Zero);
             if (Desktop == IntPtr.Zero)
@@ -685,8 +655,37 @@ public sealed unsafe partial class AutoshopEngine
                 return false;
             }
             Tree = tree;
-            TextReader = new TreeItemTextReader(Pi.dwProcessId);
+            TextReader = CaptureDesktopGuard.DisableTreeTextReader(Environment.GetEnvironmentVariable(CaptureDesktopGuard.DisableTreeTextEnvVar))
+                ? null
+                : new TreeItemTextReader(Pi.dwProcessId);
             return true;
+        }
+
+        // Fail fast before CreateDesktop on non-interactive contexts (service / session 0 /
+        // invisible window station) instead of letting the failure surface later as a launch
+        // timeout or a misleading error.
+        private bool CheckDesktopPreflight()
+        {
+            try
+            {
+                if (!ProcessIdToSessionId((uint)Environment.ProcessId, out uint sessionId))
+                    return true; // cannot determine: CreateDesktop stays the source of truth
+                bool wsVisible = true;
+                IntPtr hws = GetProcessWindowStation();
+                if (hws != IntPtr.Zero &&
+                    GetUserObjectInformationW(hws, 1 /* UOI_FLAGS */, out USEROBJECTFLAGS flags, Marshal.SizeOf<USEROBJECTFLAGS>(), out _))
+                {
+                    wsVisible = (flags.dwFlags & 0x0001 /* WSF_VISIBLE */) != 0;
+                }
+                string? err = CaptureDesktopGuard.Evaluate(sessionId, wsVisible);
+                if (err == null) return true;
+                FatalError = err;
+                return false;
+            }
+            catch
+            {
+                return true;
+            }
         }
 
         public void Dispose()
@@ -1287,6 +1286,8 @@ public sealed unsafe partial class AutoshopEngine
                     run.FailureScreenshotPath = TrySaveFailureScreenshot(session.Main, projectStem);
                 return MarkAllFailed(tasks, run, run.FatalError ?? "E_LAUNCH_FAILED");
             }
+            if (session.TextReader is not { Available: true })
+                run.Warnings.Add("tree caption reader unavailable; using legacy type-ahead / caption-blind fallback opener");
 
             var windowClock = Stopwatch.StartNew();
             string? sizeWarning = ApplyCaptureWindowSize(session, winW, winH);
@@ -1837,6 +1838,8 @@ public sealed unsafe partial class AutoshopEngine
                     elapsedMs = sw.ElapsedMilliseconds
                 };
             }
+            if (session.TextReader is not { Available: true })
+                warnings.Add("tree caption reader unavailable; treeItemCaptions are null");
             WaitUntil(() => IsWindowEnabled(session.Main), 2000, 25);
             var topWindows = new List<object>();
             EnumDesktopWindows(session.Desktop, (h, l) => { topWindows.Add(DescribeWindow(h)); return true; }, IntPtr.Zero);
