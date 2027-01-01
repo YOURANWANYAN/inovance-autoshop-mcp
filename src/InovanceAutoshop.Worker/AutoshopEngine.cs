@@ -593,8 +593,19 @@ public sealed unsafe partial class AutoshopEngine
         else if (!model.IsH530Architecture && !File.Exists(devPath))
             File.WriteAllBytes(devPath, DefaultH123UDeviceTableBytes);
 
-        IntPtr pMonObj = ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)GetVSlot(_elemMgr, 25))(_elemMgr);
-        if (pMonObj != IntPtr.Zero) BaseDataSave(pMonObj, monPath);
+        if (model.IsH530Architecture)
+        {
+            // H530 monitor tables use the CH530ElemMonItem serialization. Slot 25 of the element
+            // manager only produces the legacy H123U CElemMonItem object, which makes AutoShop
+            // fail/crash when the default monitor table (变量监控表 -> MAIN) is opened, so write
+            // the native H530 empty-table payload instead.
+            File.WriteAllBytes(monPath, ProjectDefaultAssets.H530DefaultMainMon);
+        }
+        else
+        {
+            IntPtr pMonObj = ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)GetVSlot(_elemMgr, 25))(_elemMgr);
+            if (pMonObj != IntPtr.Zero) BaseDataSave(pMonObj, monPath);
+        }
         IntPtr pPortObj = ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)GetVSlot(_elemMgr, 22))(_elemMgr);
         if (pPortObj != IntPtr.Zero) BaseDataSave(pPortObj, portPath);
 

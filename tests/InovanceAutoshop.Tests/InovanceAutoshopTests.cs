@@ -532,3 +532,35 @@ public class EndToEndMcpAndCompilerTests
         }
     }
 }
+
+public class ProjectDefaultAssetsTests
+{
+    [Fact]
+    public void H530DefaultMainMon_IsNativeH530MonitorTablePayload()
+    {
+        byte[] mon = InovanceAutoshop.Worker.ProjectDefaultAssets.H530DefaultMainMon;
+        Assert.Equal(554, mon.Length);
+        Assert.Equal("AutoShop", Encoding.ASCII.GetString(mon, 0, 8));
+        Assert.Contains("CH530ElemMonItem", Encoding.ASCII.GetString(mon));
+        Assert.DoesNotContain("CElemMonItem", Encoding.ASCII.GetString(mon));
+        // 5 serialized CH530ElemMonItem rows, each carrying the H530ElemMonItem name in UTF-16LE.
+        byte[] rowName = Encoding.Unicode.GetBytes("H530ElemMonItem");
+        int count = 0, idx = 0;
+        while ((idx = IndexOf(mon, rowName, idx)) >= 0) { count++; idx += rowName.Length; }
+        Assert.Equal(5, count);
+    }
+
+    private static int IndexOf(byte[] haystack, byte[] needle, int start)
+    {
+        for (int i = start; i <= haystack.Length - needle.Length; i++)
+        {
+            bool ok = true;
+            for (int j = 0; j < needle.Length; j++)
+            {
+                if (haystack[i + j] != needle[j]) { ok = false; break; }
+            }
+            if (ok) return i;
+        }
+        return -1;
+    }
+}

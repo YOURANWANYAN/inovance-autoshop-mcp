@@ -17,6 +17,7 @@
   <ItemGroup>
     <!-- Include pure managed codec/config/catalog files directly for platform-neutral unit tests -->
     <Compile Include="..\..\src\InovanceAutoshop.Worker\HcpProjectXml.cs" Link="Shared\HcpProjectXml.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\ProjectDefaultAssets.cs" Link="Shared\ProjectDefaultAssets.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\HcppContainer.cs" Link="Shared\HcppContainer.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\HardwareAndMotionConfig.cs" Link="Shared\HardwareAndMotionConfig.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\InstructionAndHmiCatalog.cs" Link="Shared\InstructionAndHmiCatalog.cs" />
