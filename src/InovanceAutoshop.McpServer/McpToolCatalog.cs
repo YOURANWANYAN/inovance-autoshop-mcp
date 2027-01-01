@@ -551,7 +551,7 @@ public static class McpToolCatalog
             new(
                 "autoshop_upsert_st_pou",
                 "upsert_st_pou",
-                "Create or update a Structured Text Subroutine (.ST, pouKind='SBR'), ST Interrupt POU (.ST, pouKind='INT'), custom Function Block (.FB, pouKind='FB'), or custom Function (.FC, pouKind='FC') with formal parameters on H5U / Easy500 / Easy300 / ITU7000 projects.",
+                "Create or update a Structured Text Subroutine (.ST, pouKind='SBR'), ST Interrupt POU (.ST, pouKind='INT'), custom Function Block (.FB, pouKind='FB'), or custom Function (.FC, pouKind='FC') with formal parameters on H5U / Easy500 / Easy300 / ITU7000 projects. Creating a POU whose name already exists as another POU (for example an SBR and FB with the same name) is rejected before commit with code POU_NAME_CONFLICT. Updating MAIN on a clean project reuses the existing main node, preserves ProgType=0, replaces MAIN.LD with MAIN.ST and removes the old main file. Response includes POU file before/after SHA256, hcpNode metadata and (for MAIN conversion) replacedFile/replacedFileBeforeSha256 for field diagnostics.",
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Absolute path to the .hcpp or .hcp project."),
@@ -561,7 +561,7 @@ public static class McpToolCatalog
                     ["interruptEvent"] = Prop("string", "When pouKind='INT': interrupt event name (e.g. 'TIMED_1'..'TIMED_4', 'X0'..'X3')."),
                     ["eventId"] = Prop("integer", "Optional explicit numeric interrupt event ID."),
                     ["timerMs"] = Prop("integer", "Timed interrupt period in milliseconds when pouKind='INT'."),
-                    ["replaceParameters"] = Prop("boolean", "Existing FB/FC only: explicitly allow replacing the entire parameter and local variable table (default: false). Omit parameters to preserve the existing table."),
+                    ["replaceParameters"] = Prop("boolean", "Existing FB/FC only: explicitly allow replacing the entire parameter and local variable table (default: false). Omit parameters to preserve the existing table; passing parameters without replaceParameters=true returns REPLACE_PARAMETERS_REQUIRED and leaves the project unchanged."),
                     ["parameters"] = new JsonObject
                     {
                         ["type"] = "array",
@@ -685,7 +685,7 @@ public static class McpToolCatalog
             new(
                 "autoshop_review_project",
                 "review_project",
-                "Read-only static review of an AutoShop project returning ruleId, severity, location (POU / variable table / file), line or address, source snippet and explanation. Rules: MULTI_WRITE (duplicate coils / multiple drivers), UNDEFINED_VARIABLE, UNDEFINED_FB, UNDEFINED_MEMBER, CALL_ARG_MISMATCH (argument count/order vs FB/FC interface), AXIS_MISMATCH / AXIS_OUT_OF_RANGE (MC_* Axis operand), VAR_ADDR_DUPLICATE / VAR_ADDR_OVERLAP, FOLDER_MISMATCH (folder.txt vs .gvt ownership), HMI_UNEXPECTED_TABLE, EXPANSION_DUPLICATE / EXPANSION_ADDR_CONFLICT (struct/array expansion). Static review cannot replace native compilation and on-site PLC verification; nothing is auto-fixed and the project is never modified.",
+                "Read-only static review of an AutoShop project returning ruleId, severity, location (POU / variable table / file), line or address, source snippet and explanation. Rules: MULTI_WRITE (duplicate coils / multiple drivers), UNDEFINED_VARIABLE, UNDEFINED_FB, UNDEFINED_MEMBER, CALL_ARG_MISMATCH (argument count/order vs FB/FC interface), AXIS_MISMATCH / AXIS_OUT_OF_RANGE (MC_* Axis operand), VAR_ADDR_DUPLICATE / VAR_ADDR_OVERLAP, FOLDER_MISMATCH (folder.txt vs .gvt ownership), HMI_UNEXPECTED_TABLE, EXPANSION_DUPLICATE / EXPANSION_ADDR_CONFLICT (struct/array expansion), POU_NAME_DUPLICATE (same executable POU caption used by multiple file nodes), POU_NODE_INVALID (.hcp POU node FileType/ProgType/POUID mismatch or missing/duplicate main program node). Static review cannot replace native compilation and on-site PLC verification; nothing is auto-fixed and the project is never modified.",
                 Schema(new JsonObject
                 {
                     ["projectPath"] = Prop("string", "Path to the project to review: project directory, .hcp file, or .hcpp archive."),

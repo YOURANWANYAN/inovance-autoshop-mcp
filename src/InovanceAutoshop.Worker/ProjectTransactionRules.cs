@@ -26,6 +26,9 @@ public static class TransactionCodes
     public const string InvalidArgument = "INVALID_ARGUMENT";
     public const string UnsupportedPath = "UNSUPPORTED_PATH";
     public const string ProjectLocked = "PROJECT_LOCKED";
+    public const string ProjectInUse = "PROJECT_IN_USE_BY_AUTOSHOP";
+    public const string PouNameConflict = "POU_NAME_CONFLICT";
+    public const string ReplaceParametersRequired = "REPLACE_PARAMETERS_REQUIRED";
     public const string PlanNotFound = "PLAN_NOT_FOUND";
     public const string PlanExpired = "PLAN_EXPIRED";
     public const string PlanStale = "PLAN_STALE";
@@ -546,8 +549,29 @@ public sealed class ProjectWriteLock : IDisposable
 
     public static TimeSpan DefaultStaleAfter => TimeSpan.FromMinutes(10);
 
-    public static ProjectWriteLock? TryAcquire(string locksDir, string projectRootDir, string owner, out string? error, TimeSpan? staleAfter = null)
+    public static ProjectWriteLock? TryAcquire(string locksDir, string projectRootDir, string owner, out string? error, TimeSpan? staleAfter = null) =>
+        TryAcquireEx(locksDir, projectRootDir, owner, probeFiles: null, out error, out _, staleAfter);
+
+    // Same as TryAcquire, but also probes project files (.hcp/.hcpp) for an external exclusive lock
+    // (for example AutoShop IDE holding the project open) and reports a machine-readable errorCode.
+    public static ProjectWriteLock? TryAcquireEx(
+        string locksDir,
+        string projectRootDir,
+        string owner,
+        IEnumerable<string>? probeFiles,
+        out string? error,
+        out string? errorCode,
+        TimeSpan? staleAfter = null)
     {
+        error = null;
+        errorCode = null;
+        if (TryDetectExternalLock(probeFiles, out string? lockedFile))
+        {
+            errorCode = TransactionCodes.ProjectInUse;
+            error = $"PROJECT_IN_USE_BY_AUTOSHOP: project file '{lockedFile}' is exclusively locked by another process (AutoShop IDE is likely open on this project). Close the project in AutoShop and retry; no source file was modified.";
+            return null;
+        }
+
         string locksRoot = Path.GetFullPath(locksDir);
         Directory.CreateDirectory(locksRoot);
         string projectKey = ProjectPaths.Normalize(projectRootDir);
@@ -600,17 +624,49 @@ public sealed class ProjectWriteLock : IDisposable
                     Thread.Sleep(30);
                     continue;
                 }
+                errorCode = TransactionCodes.ProjectLocked;
                 error = $"PROJECT_LOCKED: project '{projectKey}' is locked by another write transaction (lock file: {path}). Retry after it finishes; stale locks older than {stale.TotalMinutes:0} minutes are cleaned automatically.";
                 return null;
             }
             catch (UnauthorizedAccessException ex)
             {
+                errorCode = TransactionCodes.ProjectLocked;
                 error = $"PROJECT_LOCKED: cannot acquire write lock '{path}': {ex.Message}";
                 return null;
             }
         }
+        errorCode = TransactionCodes.ProjectLocked;
         error = $"PROJECT_LOCKED: could not acquire write lock for '{projectKey}'.";
         return null;
+    }
+
+    private static bool TryDetectExternalLock(IEnumerable<string>? probeFiles, out string? lockedFile)
+    {
+        lockedFile = null;
+        if (probeFiles == null) return false;
+        foreach (string raw in probeFiles.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            string path;
+            try { path = Path.GetFullPath(raw); }
+            catch { continue; }
+            if (!File.Exists(path)) continue;
+            try
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (FileNotFoundException) { continue; }
+            catch (DirectoryNotFoundException) { continue; }
+            catch (IOException) when (File.Exists(path))
+            {
+                lockedFile = path;
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Permission problems are not IDE locks; let the normal write path report them.
+            }
+        }
+        return false;
     }
 
     public void Dispose()

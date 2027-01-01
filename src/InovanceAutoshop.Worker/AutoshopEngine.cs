@@ -1354,6 +1354,15 @@ public sealed unsafe partial class AutoshopEngine
         using var session = OpenProjectSession(ws, doc, isH530: true);
         string stFile = stem + ".ST";
         string stPath = Path.Combine(ws.ProjectDir, stFile);
+        string? beforeSha256 = ComputePouFileSha256OrNull(stPath);
+        HcpFileRecord? priorMain = pouKind == "SBR"
+            ? HcpProjectXml.GetFileRecords(doc).FirstOrDefault(r => r.ProgType == 0 &&
+                string.Equals(r.Caption, "MAIN", StringComparison.OrdinalIgnoreCase))
+            : null;
+        string? priorMainSha256 = priorMain != null &&
+            !string.Equals(priorMain.FileName, stFile, StringComparison.OrdinalIgnoreCase)
+            ? ComputePouFileSha256OrNull(Path.Combine(ws.ProjectDir, priorMain.FileName))
+            : null;
         IntPtr pSt = CreateSTData();
         TextDataSetText(pSt, code);
         if (!BaseDataSave(pSt, stPath))
@@ -1375,6 +1384,18 @@ public sealed unsafe partial class AutoshopEngine
             rec = HcpProjectXml.UpsertFileNode(doc, fileType: 80, progType: 1, caption: stem, fileName: stFile);
         }
 
+        string? replacedFile = null;
+        string? replacedFileBeforeSha256 = null;
+        if (!isInt && rec.ProgType == 0 && priorMain != null &&
+            !string.Equals(priorMain.FileName, stFile, StringComparison.OrdinalIgnoreCase))
+        {
+            string oldMainPath = Path.Combine(ws.ProjectDir, priorMain.FileName);
+            if (File.Exists(oldMainPath))
+                File.Delete(oldMainPath);
+            replacedFile = priorMain.FileName;
+            replacedFileBeforeSha256 = priorMainSha256;
+        }
+
         HcpProjectXml.SaveHcp(doc, ws.HcpPath);
         HcppPackSummary? packedSt = ws.CommitIfNeeded();
 
@@ -1383,12 +1404,26 @@ public sealed unsafe partial class AutoshopEngine
             ok = true,
             pouName = stem,
             pouKind = isInt ? "INT" : "SBR",
+            isMainProgram = !isInt && rec.ProgType == 0,
             interruptEventId = resolvedIntEventId,
             timerMs = resolvedTimerMs,
             fileName = stFile,
             filePath = stPath,
             pouId = rec.PouId,
             sizeBytes = new FileInfo(stPath).Length,
+            pouFileBeforeSha256 = beforeSha256,
+            pouFileAfterSha256 = ComputePouFileSha256OrNull(stPath),
+            replacedFile,
+            replacedFileBeforeSha256 = replacedFileBeforeSha256,
+            hcpNode = new
+            {
+                id = rec.Id,
+                fileType = rec.FileType,
+                progType = rec.ProgType,
+                caption = rec.Caption,
+                fileName = rec.FileName,
+                pouId = rec.PouId
+            },
             hcpPath = ws.HcpPath,
             hcppPath = packedSt?.HcppPath
         };

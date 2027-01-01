@@ -159,6 +159,7 @@ public sealed unsafe partial class AutoshopEngine
         var onDiskSet = new HashSet<string>(model.FilesOnDisk, StringComparer.OrdinalIgnoreCase);
 
         var fileRecords = HcpProjectXml.GetFileRecords(doc);
+        model.HcpFileRecords = fileRecords;
         string[] requiredExts = { ".LD", ".ST", ".FB", ".FC", ".stru", ".enum", ".gvt", ".fbi", ".fci" };
         foreach (HcpFileRecord rec in fileRecords)
         {

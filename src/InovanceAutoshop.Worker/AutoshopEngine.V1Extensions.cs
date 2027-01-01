@@ -924,7 +924,9 @@ public sealed unsafe partial class AutoshopEngine
         if (hasParamsArr)
         {
             if (exists && !allowReplaceParameters)
-                throw new IOException($"现有 {pouKind} '{stem}' 的参数/局部变量表默认保留；如确需按 parameters 重建，请显式传 replaceParameters=true");
+                throw new ToolErrorException(
+                    TransactionCodes.ReplaceParametersRequired,
+                    $"REPLACE_PARAMETERS_REQUIRED: existing {pouKind} '{stem}' keeps its parameter/local variable table by default; pass replaceParameters=true explicitly to rebuild it from 'parameters'.");
             ClearUdMembers(pUd);
             var pArrSafe = parametersArr.GetValueOrDefault();
             foreach (JsonElement p in pArrSafe.EnumerateArray())
@@ -998,6 +1000,7 @@ public sealed unsafe partial class AutoshopEngine
             TextDataSetText(pTxt, NormalizeCrLf(stCode ?? ""));
         }
 
+        string? beforeSha256 = ComputePouFileSha256OrNull(fullPath);
         if (!BaseDataSave(pUd, fullPath))
             throw new InvalidOperationException($"Failed to save {pouKind} file '{fullPath}'.");
 
@@ -1011,7 +1014,7 @@ public sealed unsafe partial class AutoshopEngine
 
         int fileType = isFc ? (isLd ? 46 : 82) : (isLd ? 45 : 81);
         int progType = isFc ? 8 : 7;
-        HcpProjectXml.UpsertFileNode(doc, fileType: fileType, progType: progType, caption: stem, fileName: fileName, explicitPouId: -1);
+        HcpFileRecord nodeRec = HcpProjectXml.UpsertFileNode(doc, fileType: fileType, progType: progType, caption: stem, fileName: fileName, explicitPouId: -1);
         HcpProjectXml.SaveHcp(doc, ws.HcpPath);
         HcppPackSummary? packed = ws.CommitIfNeeded();
 
@@ -1027,9 +1030,27 @@ public sealed unsafe partial class AutoshopEngine
             parameterCount = idx,
             parametersPreserved,
             decompiledIl,
+            pouFileBeforeSha256 = beforeSha256,
+            pouFileAfterSha256 = ComputePouFileSha256OrNull(fullPath),
+            hcpNode = new
+            {
+                id = nodeRec.Id,
+                fileType = nodeRec.FileType,
+                progType = nodeRec.ProgType,
+                caption = nodeRec.Caption,
+                fileName = nodeRec.FileName,
+                pouId = nodeRec.PouId
+            },
             hcpPath = ws.HcpPath,
             hcppPath = packed?.HcppPath
         };
+    }
+
+    private static string? ComputePouFileSha256OrNull(string path)
+    {
+        if (!File.Exists(path)) return null;
+        byte[] bytes = File.ReadAllBytes(path);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
     }
 
     private object ReadH530UdDetails(NativeProjectSession session, string name, bool isFc, bool includeCode)

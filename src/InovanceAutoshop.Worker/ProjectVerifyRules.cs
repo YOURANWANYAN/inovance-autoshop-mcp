@@ -503,6 +503,7 @@ public sealed class ProjectModel
     public List<string> FilesOnDisk { get; set; } = new();
     public List<string> MissingRequiredFiles { get; set; } = new();
     public List<string> ReadFailures { get; set; } = new();
+    public List<HcpFileRecord> HcpFileRecords { get; set; } = new();
 }
 
 // ============================================================================
@@ -991,12 +992,15 @@ public static class ReviewRuleIds
     public const string HmiUnexpectedTable = "HMI_UNEXPECTED_TABLE";
     public const string ExpansionDuplicate = "EXPANSION_DUPLICATE";
     public const string ExpansionAddrConflict = "EXPANSION_ADDR_CONFLICT";
+    public const string PouNameDuplicate = "POU_NAME_DUPLICATE";
+    public const string PouNodeInvalid = "POU_NODE_INVALID";
 
     public static readonly string[] All =
     {
         MultiWrite, UndefinedVariable, UndefinedFb, UndefinedMember, CallArgMismatch,
         AxisMismatch, AxisOutOfRange, VarAddrDuplicate, VarAddrOverlap,
-        FolderMismatch, HmiUnexpectedTable, ExpansionDuplicate, ExpansionAddrConflict
+        FolderMismatch, HmiUnexpectedTable, ExpansionDuplicate, ExpansionAddrConflict,
+        PouNameDuplicate, PouNodeInvalid
     };
 }
 
@@ -1226,7 +1230,97 @@ public static class ProjectReviewRules
         if (On(ReviewRuleIds.HmiUnexpectedTable)) CheckHmiFolders(model, findings);
         if (On(ReviewRuleIds.ExpansionDuplicate) || On(ReviewRuleIds.ExpansionAddrConflict))
             CheckExpansion(model, findings, On(ReviewRuleIds.ExpansionDuplicate), On(ReviewRuleIds.ExpansionAddrConflict));
+        if (On(ReviewRuleIds.PouNameDuplicate)) CheckPouNameDuplicates(model, findings);
+        if (On(ReviewRuleIds.PouNodeInvalid)) CheckPouNodeIntegrity(model, findings);
         return findings;
+    }
+
+    private static void CheckPouNameDuplicates(ProjectModel model, List<ReviewFinding> findings)
+    {
+        if (model.HcpFileRecords.Count == 0) return;
+        var groups = model.HcpFileRecords
+            .Where(HcpProjectXml.IsPouFileRecord)
+            .Where(r => !string.IsNullOrWhiteSpace(r.Caption))
+            .GroupBy(r => r.Caption.Trim(), StringComparer.OrdinalIgnoreCase);
+        foreach (var group in groups)
+        {
+            var items = group.ToList();
+            if (items.Count < 2) continue;
+            findings.Add(new ReviewFinding
+            {
+                RuleId = ReviewRuleIds.PouNameDuplicate,
+                Severity = "error",
+                Location = $"POU {group.Key}",
+                File = string.Join(", ", items.Select(i => i.FileName)),
+                Message = $"POU name '{group.Key}' is used by {items.Count} executable program nodes ({string.Join(", ", items.Select(i => $"{i.FileName}[FileType={i.FileType},ProgType={i.ProgType}]"))}); AutoShop compilation/preprocessing can fail on duplicate POU names."
+            });
+        }
+    }
+
+    private static void CheckPouNodeIntegrity(ProjectModel model, List<ReviewFinding> findings)
+    {
+        var records = model.HcpFileRecords.Where(HcpProjectXml.IsPouFileRecord).ToList();
+        if (records.Count == 0) return;
+        var mainNodes = records.Where(r => r.ProgType == 0).ToList();
+        if (mainNodes.Count == 0)
+        {
+            findings.Add(new ReviewFinding
+            {
+                RuleId = ReviewRuleIds.PouNodeInvalid,
+                Severity = "error",
+                Location = "POU nodes",
+                File = "",
+                Message = "No main program node (ProgType=0) was found in .hcp POU records; AutoShop compilation may report an empty main program (E0066)."
+            });
+        }
+        else if (mainNodes.Count > 1)
+        {
+            findings.Add(new ReviewFinding
+            {
+                RuleId = ReviewRuleIds.PouNodeInvalid,
+                Severity = "error",
+                Location = "POU nodes",
+                File = string.Join(", ", mainNodes.Select(m => m.FileName)),
+                Message = $"Multiple main program nodes (ProgType=0) were found: {string.Join(", ", mainNodes.Select(m => m.FileName))}; keep exactly one main program node."
+            });
+        }
+        foreach (HcpFileRecord rec in records)
+        {
+            string ext = Path.GetExtension(rec.FileName).ToLowerInvariant();
+            var problems = new List<string>();
+            if (rec.ProgType == 0 && rec.PouId != 0)
+                problems.Add($"main program ProgType=0 must use POUID=0 (found {rec.PouId})");
+            switch (ext)
+            {
+                case ".ld":
+                    if (rec.FileType != 1) problems.Add($"FileType={rec.FileType} does not match .LD (expected 1)");
+                    if (rec.ProgType is not (0 or 1 or 2)) problems.Add($"ProgType={rec.ProgType} does not match .LD (expected 0/1/2)");
+                    break;
+                case ".st":
+                    if (rec.FileType != 80) problems.Add($"FileType={rec.FileType} does not match .ST (expected 80)");
+                    if (rec.ProgType is not (0 or 1 or 2)) problems.Add($"ProgType={rec.ProgType} does not match .ST (expected 0/1/2)");
+                    break;
+                case ".fb":
+                    if (rec.FileType is not (45 or 81)) problems.Add($"FileType={rec.FileType} does not match .FB (expected 45 or 81)");
+                    if (rec.ProgType != 7) problems.Add($"ProgType={rec.ProgType} does not match .FB (expected 7)");
+                    if (rec.PouId != -1) problems.Add($"user FB must use POUID=-1 (found {rec.PouId})");
+                    break;
+                case ".fc":
+                    if (rec.FileType is not (46 or 82)) problems.Add($"FileType={rec.FileType} does not match .FC (expected 46 or 82)");
+                    if (rec.ProgType != 8) problems.Add($"ProgType={rec.ProgType} does not match .FC (expected 8)");
+                    if (rec.PouId != -1) problems.Add($"user FC must use POUID=-1 (found {rec.PouId})");
+                    break;
+            }
+            if (problems.Count == 0) continue;
+            findings.Add(new ReviewFinding
+            {
+                RuleId = ReviewRuleIds.PouNodeInvalid,
+                Severity = "error",
+                Location = $"POU {rec.Caption}",
+                File = rec.FileName,
+                Message = $"Invalid .hcp POU node metadata ({rec.FileName}): {string.Join("; ", problems)}. AutoShop IDE may crash or fail preprocessing when opening/compiling such a node."
+            });
+        }
     }
 
     // ---- MULTI_WRITE: duplicate coils / multiple drivers for the same output in Ladder IL ----

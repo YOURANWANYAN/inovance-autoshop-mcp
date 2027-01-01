@@ -264,6 +264,17 @@ public static class HcpProjectXml
         return list;
     }
 
+    public static bool IsPouFileName(string? fileName)
+    {
+        string ext = Path.GetExtension(fileName ?? "").ToLowerInvariant();
+        return ext is ".ld" or ".st" or ".fb" or ".fc";
+    }
+
+    public static bool IsPouFileRecord(HcpFileRecord rec) =>
+        !string.IsNullOrWhiteSpace(rec.Caption) &&
+        IsPouFileName(rec.FileName) &&
+        rec.FileType is 1 or 45 or 46 or 80 or 81 or 82;
+
     public static HcpFileRecord UpsertFileNode(
         XDocument doc,
         int fileType,
@@ -275,13 +286,31 @@ public static class HcpProjectXml
         int? timerMs = null)
     {
         XElement root = doc.Root ?? throw new InvalidOperationException("Invalid .hcp XML root.");
+        caption ??= "";
+        fileName ??= "";
         string ts = FormatTimestamp();
+        string requestedStem = Path.GetFileNameWithoutExtension(fileName);
+        bool isMainRequest = string.Equals(caption.Trim(), "MAIN", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(requestedStem, "MAIN", StringComparison.OrdinalIgnoreCase);
 
         XElement? existing = root.Elements("file").FirstOrDefault(e =>
             string.Equals(e.Element("FileName")?.Value?.Trim(), fileName, StringComparison.OrdinalIgnoreCase) ||
             (ParseInt(e.Element("FileType")?.Value, -1) == fileType &&
              !string.IsNullOrEmpty(caption) &&
-             string.Equals(e.Element("Caption")?.Value?.Trim(), caption, StringComparison.OrdinalIgnoreCase)));
+             string.Equals(e.Element("Caption")?.Value?.Trim(), caption, StringComparison.OrdinalIgnoreCase)) ||
+            // 主程序节点可能以 MAIN.LD(FileType=1) 存在；按主程序身份匹配，避免再追加第二个 MAIN.ST。
+            (isMainRequest && ParseInt(e.Element("ProgType")?.Value, 3) == 0));
+
+        if (existing == null && IsPouFileName(fileName) && !string.IsNullOrWhiteSpace(caption))
+        {
+            HcpFileRecord? conflict = GetFileRecords(doc).FirstOrDefault(r =>
+                IsPouFileRecord(r) &&
+                string.Equals(r.Caption.Trim(), caption.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (conflict != null)
+                throw new ToolErrorException(
+                    TransactionCodes.PouNameConflict,
+                    $"POU_NAME_CONFLICT: POU '{caption.Trim()}' already exists as '{conflict.FileName}' (FileType={conflict.FileType}, ProgType={conflict.ProgType}); refusing to create a duplicate POU named '{fileName}'.");
+        }
 
         if (existing != null)
         {

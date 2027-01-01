@@ -551,6 +551,25 @@ public sealed unsafe partial class AutoshopEngine
     // Direct write tool wrapper: handler(args) -> run on staging -> commit
     // ------------------------------------------------------------------
 
+    private static string[] TxLockProbeFiles(TransactionProjectScope scope)
+    {
+        var probe = new List<string>();
+        if (!string.IsNullOrWhiteSpace(scope.InputPath) && File.Exists(scope.InputPath))
+            probe.Add(scope.InputPath);
+        if (scope.Kind != "hcpp" && !string.IsNullOrWhiteSpace(scope.HcpFileName))
+        {
+            string hcp = Path.Combine(scope.RootDir, scope.HcpFileName);
+            if (File.Exists(hcp)) probe.Add(hcp);
+        }
+        else if (scope.Kind == "hcpp")
+        {
+            string relHcp = scope.StagedHcpRelativePath().Replace('/', Path.DirectorySeparatorChar);
+            string hcp = Path.Combine(scope.RootDir, relHcp);
+            if (File.Exists(hcp)) probe.Add(hcp);
+        }
+        return probe.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
     private object RunTransactionalWrite(string tool, JsonElement args, Func<JsonElement, object> handler)
     {
         var store = new TransactionStore();
@@ -569,9 +588,9 @@ public sealed unsafe partial class AutoshopEngine
                     $"CONFIRM_REQUIRED: '{tool}' is a destructive write tool (deletes/overwrites project content). Re-run with confirm=true, or use dryRun=true to preview without changing the source project.");
 
             string backupRoot = store.ResolveBackupRoot(GetStr(args, "backupRoot"), scope.RootDir);
-            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquire(store.LocksDir, scope.RootDir, "write:" + tool, out string? lockError);
+            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquireEx(store.LocksDir, scope.RootDir, "write:" + tool, TxLockProbeFiles(scope), out string? lockError, out string? lockErrorCode);
             if (writeLock == null)
-                throw new TransactionException(TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED: project is locked by another write transaction.");
+                throw new TransactionException(lockErrorCode ?? TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED: project is locked by another write transaction.");
 
             try
             {
@@ -589,6 +608,18 @@ public sealed unsafe partial class AutoshopEngine
                     {
                         object inner = handler(stagedArgs);
                         resultNode = TxToNode(inner);
+                    }
+                    catch (ToolErrorException tee)
+                    {
+                        return TxError(tee.Code, tee.Message, tool,
+                            new
+                            {
+                                applied = false,
+                                sourceUntouched = true,
+                                rolledBack = true,
+                                rollbackFailed = false,
+                                baselineFingerprint = baseline.Fingerprint
+                            });
                     }
                     catch (Exception ex)
                     {
@@ -817,9 +848,9 @@ public sealed unsafe partial class AutoshopEngine
                 throw new TransactionException(TransactionCodes.InvalidArgument, "INVALID_ARGUMENT: ttlMinutes must be between 1 and 1440.");
 
             string backupRoot = store.ResolveBackupRoot(GetStr(args, "backupRoot"), scope.RootDir);
-            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquire(store.LocksDir, scope.RootDir, "prepare_edit", out string? lockError);
+            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquireEx(store.LocksDir, scope.RootDir, "prepare_edit", TxLockProbeFiles(scope), out string? lockError, out string? lockErrorCode);
             if (writeLock == null)
-                throw new TransactionException(TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
+                throw new TransactionException(lockErrorCode ?? TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
 
             try
             {
@@ -1000,9 +1031,9 @@ public sealed unsafe partial class AutoshopEngine
                 !string.Equals(manifest.ProjectFingerprint, plan.BaseFingerprint, StringComparison.OrdinalIgnoreCase))
                 throw new TransactionException(TransactionCodes.BackupMismatch, "BACKUP_MISMATCH: the plan backup does not match the plan baseline/project.");
 
-            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquire(store.LocksDir, scope.RootDir, "apply:" + planId, out string? lockError);
+            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquireEx(store.LocksDir, scope.RootDir, "apply:" + planId, TxLockProbeFiles(scope), out string? lockError, out string? lockErrorCode);
             if (writeLock == null)
-                throw new TransactionException(TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
+                throw new TransactionException(lockErrorCode ?? TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
 
             try
             {
@@ -1235,9 +1266,9 @@ public sealed unsafe partial class AutoshopEngine
                 throw new TransactionException(TransactionCodes.BackupInsideSource,
                     $"BACKUP_INSIDE_SOURCE: backup root '{backupParentRoot}' is inside the source project directory.");
 
-            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquire(store.LocksDir, scope.RootDir, "restore:" + backupId, out string? lockError);
+            ProjectWriteLock? writeLock = ProjectWriteLock.TryAcquireEx(store.LocksDir, scope.RootDir, "restore:" + backupId, TxLockProbeFiles(scope), out string? lockError, out string? lockErrorCode);
             if (writeLock == null)
-                throw new TransactionException(TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
+                throw new TransactionException(lockErrorCode ?? TransactionCodes.ProjectLocked, lockError ?? "PROJECT_LOCKED");
 
             try
             {
