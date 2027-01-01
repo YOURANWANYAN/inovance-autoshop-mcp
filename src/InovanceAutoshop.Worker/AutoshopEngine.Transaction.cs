@@ -458,12 +458,17 @@ public sealed unsafe partial class AutoshopEngine
     }
 
     // Readback (optional, default) + native compile (optional, default off) on staged copies.
-    private TxVerificationOutcome TxVerifyWithOptions(TransactionProjectScope scope, string stagingRoot, string stagingDir, bool verify, bool compile, List<string> warnings)
+    // Plans that consist only of convert_ladder_inplace operations use the managed-only readback
+    // (the isolated conversion child already verified each converted POU) so the long-lived worker
+    // does not open a native project session for plan prepare/apply either.
+    private TxVerificationOutcome TxVerifyWithOptions(TransactionProjectScope scope, string stagingRoot, string stagingDir, bool verify, bool compile, List<string> warnings, bool useManagedConvertReadback = false)
     {
         TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
         if (verify)
         {
-            ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
+            ver = useManagedConvertReadback
+                ? VerifyStagedConvertProjectManaged(scope, stagingRoot, stagingDir, warnings)
+                : VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
             if (!ver.Passed) return ver;
         }
         if (compile)
@@ -958,10 +963,16 @@ public sealed unsafe partial class AutoshopEngine
                     if (cls.HasUnexpected) return TxUnexpected(toolName, cls, baseline, scope);
 
                     var warnings = new List<string>();
-                    TxVerificationOutcome ver = TxVerifyWithOptions(scope, stagingRoot, stagingDir, verify, compile, warnings);
+                    TxVerificationOutcome ver = TxVerifyWithOptions(scope, stagingRoot, stagingDir, verify, compile, warnings, TransactionRules.PlanUsesManagedConvertReadback(planOps));
                     if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
 
-                    TxSemanticDiffOutcome sem = ComputeStagedSemanticDiff(scope, stagingRoot, stagingDir, warnings);
+                    TxSemanticDiffOutcome sem = TransactionRules.PlanUsesManagedConvertReadback(planOps)
+                        ? new TxSemanticDiffOutcome
+                        {
+                            Available = false,
+                            Reason = "skipped for convert-only plan: the isolated conversion child already verified each POU; native semantic diff is not opened in the long-lived worker to avoid native session leaks"
+                        }
+                        : ComputeStagedSemanticDiff(scope, stagingRoot, stagingDir, warnings);
 
                     bool destructiveTool = planOps.Any(o => WriteToolCatalog.Get(o.Tool).RequiresConfirm);
                     bool removedFile = cls.SourceChanged.Any(c => c.ChangeType == "removed");
@@ -1159,7 +1170,7 @@ public sealed unsafe partial class AutoshopEngine
                     // different bytes on every run; the planned file set/change types must match, byte drift is reported.
                     if (cmp.Mismatched.Count > 0)
                         warnings.Add($"PLAN_HASH_DRIFT: {cmp.Mismatched.Count} planned file(s) were regenerated with different bytes than the prepare preview ({string.Join(", ", cmp.Mismatched.Select(c => c.RelativePath).Take(8))}); the committed file set matches the plan.");
-                    TxVerificationOutcome ver = TxVerifyWithOptions(scope, stagingRoot, stagingDir, plan.Verify, plan.Compile, warnings);
+                    TxVerificationOutcome ver = TxVerifyWithOptions(scope, stagingRoot, stagingDir, plan.Verify, plan.Compile, warnings, TransactionRules.PlanUsesManagedConvertReadback(plan.Operations));
                     if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
 
                     CommitResult commit = TransactionCommitter.Commit(scope, stagingDir, scope.RootDir, manifest.BackupPath!, baseline, diff, null);

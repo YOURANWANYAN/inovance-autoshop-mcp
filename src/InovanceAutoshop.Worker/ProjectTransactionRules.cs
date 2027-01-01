@@ -184,6 +184,12 @@ public static class TransactionRules
 {
     public static bool GlobMatch(string glob, string relPath) => HmiOutputPolicy.GlobMatch(glob, relPath);
 
+    // Plans that consist only of convert_ladder_inplace operations can use the managed-only
+    // readback on the long-lived worker (the isolated conversion child already verified each POU).
+    public static bool PlanUsesManagedConvertReadback(IReadOnlyCollection<PlanOperation>? operations) =>
+        operations != null && operations.Count > 0 &&
+        operations.All(o => string.Equals(o.Tool, "convert_ladder_inplace", StringComparison.Ordinal));
+
     // Patterns without '/' match the file name at any depth; patterns with '/' match the relative path.
     public static bool MatchesAny(IEnumerable<string> globs, string relPath)
     {

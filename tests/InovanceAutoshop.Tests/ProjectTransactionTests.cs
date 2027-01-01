@@ -541,4 +541,29 @@ public class ProjectTransactionUnitTests
         }
         finally { try { Directory.Delete(root, true); } catch { } }
     }
+
+    [Fact]
+    public void PlanUsesManagedConvertReadback_OnlyWhenAllOperationsAreConvert()
+    {
+        Assert.False(TransactionRules.PlanUsesManagedConvertReadback(null));
+        Assert.False(TransactionRules.PlanUsesManagedConvertReadback(new List<PlanOperation>()));
+        Assert.False(TransactionRules.PlanUsesManagedConvertReadback(new List<PlanOperation>
+        {
+            new() { Tool = "upsert_st_pou" }
+        }));
+        Assert.True(TransactionRules.PlanUsesManagedConvertReadback(new List<PlanOperation>
+        {
+            new() { Tool = "convert_ladder_inplace" }
+        }));
+        Assert.True(TransactionRules.PlanUsesManagedConvertReadback(new List<PlanOperation>
+        {
+            new() { Tool = "convert_ladder_inplace" },
+            new() { Tool = "convert_ladder_inplace" }
+        }));
+        Assert.False(TransactionRules.PlanUsesManagedConvertReadback(new List<PlanOperation>
+        {
+            new() { Tool = "convert_ladder_inplace" },
+            new() { Tool = "upsert_st_pou" }
+        }));
+    }
 }
