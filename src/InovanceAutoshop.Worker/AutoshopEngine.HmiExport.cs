@@ -14,7 +14,8 @@ using static InovanceAutoshop.Worker.NativeInterop;
 namespace InovanceAutoshop.Worker;
 
 // Headless, read-only export of a variable folder from an H530 (.gvt) project into
-// AutoShop's native "导出为HMI变量" EasyMonitor CSV format.
+// AutoShop's native "导出为HMI变量" CSV format (protocol header selected from the project series:
+// H5uTcpMonitor for H5U / EasyMonitor for Easy/H6U).
 //
 // Format reference: AutoShop V4.12 "导出为HMI变量" native export (structure validated, anonymized comparison only):
 //   - GBK (no BOM), CRLF, 13 comma-separated columns, header block + one blank line + column row.
@@ -331,8 +332,9 @@ public sealed unsafe partial class AutoshopEngine
             state.FatalIssues.Add(("ADDR_RESOLVER_MISSING", "Native GetVarAddrByName export was not found; live session variable addresses cannot be resolved safely."));
         if (state.FnGetTypeBitLen == IntPtr.Zero)
             state.Warnings.Add("Native GetDataTypeBitLen export not found; using built-in primitive sizes only.");
+        string protocolName = HmiVariableExportRules.ResolveProtocolName(doc);
         state.Warnings.Add(
-            "FIXED_DEFAULTS: the EasyMonitor header GUID is generated per export; 变量组Id=\"1\", 采集周期=\"100ms\", 采集模式=\"1\", 数组计数=\"1\" and empty 连接/上限/下限/初始值 are fixed constants of this exporter, not values derived from the project.");
+            $"FIXED_DEFAULTS: the {protocolName} header GUID is generated per export; 变量组Id=\"1\", 采集周期=\"100ms\", 采集模式=\"1\", 数组计数=\"1\" and empty 连接/上限/下限/初始值 are fixed constants of this exporter, not values derived from the project.");
 
         var rows = new List<HmiCsvRow>();
         var tableStats = new List<object>();
@@ -362,7 +364,7 @@ public sealed unsafe partial class AutoshopEngine
 
         // Build CSV text (GBK, CRLF). Any character not representable in GBK would be written as '?'
         // and silently corrupt names/comments imported by the HMI, so the export is aborted instead.
-        string csvText = HmiVariableExportRules.BuildCsvText(rows, DateTime.Now, Guid.NewGuid());
+        string csvText = HmiVariableExportRules.BuildCsvText(rows, DateTime.Now, Guid.NewGuid(), protocolName);
         byte[] bytes;
         try
         {

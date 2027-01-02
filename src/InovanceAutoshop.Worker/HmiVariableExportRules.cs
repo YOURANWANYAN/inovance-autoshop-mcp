@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 
 namespace InovanceAutoshop.Worker;
 
@@ -24,7 +25,7 @@ public sealed record HmiTypeSpec(string BaseType, int[] Dimensions, bool Valid)
 
 public sealed record HmiCsvRow(string Name, string DataType, string Length, string Address, string Comment);
 
-// Pure, managed rules for AutoShop's native "导出为HMI变量" (EasyMonitor CSV) format.
+// Pure, managed rules for AutoShop's native "导出为HMI变量" CSV format (protocol-specific header).
 // Kept free of native interop so they can be unit-tested without AutoShop installed.
 public static class HmiVariableExportRules
 {
@@ -358,12 +359,30 @@ public static class HmiVariableExportRules
         }
     }
 
-    public static string BuildCsvText(IEnumerable<HmiCsvRow> rows, DateTime timestamp, Guid guid)
+    /// <summary>
+    /// Selects AutoShop's protocol token in the native CSV line 3 header. Native AutoShop exports
+    /// H5U-series projects as <c>#AutoShop:H5uTcpMonitor{GUID}</c> and Easy/H6U-series projects as
+    /// <c>#AutoShop:EasyMonitor{GUID}</c>; InoTouchPad matches this token against the configured
+    /// project connection during import, so a wrong token leaves the "选择设备" list empty and
+    /// blocks the import.
+    /// </summary>
+    public static string ResolveProtocolName(XDocument hcpDoc)
     {
+        string modal = hcpDoc.Root?.Element("GCMModal")?.Value?.Trim() ?? "";
+        string hardware = hcpDoc.Root?.Element("HardwareFile")?.Value?.Trim() ?? "";
+        if (modal.StartsWith("H5U", StringComparison.OrdinalIgnoreCase) ||
+            hardware.StartsWith("H5U", StringComparison.OrdinalIgnoreCase))
+            return "H5uTcpMonitor";
+        return "EasyMonitor";
+    }
+
+    public static string BuildCsvText(IEnumerable<HmiCsvRow> rows, DateTime timestamp, Guid guid, string protocolName = "EasyMonitor")
+    {
+        if (string.IsNullOrWhiteSpace(protocolName)) protocolName = "EasyMonitor";
         var sb = new StringBuilder(1024);
         sb.Append(HeaderType).Append("\r\n");
         sb.Append('#').Append(timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("\r\n");
-        sb.Append("#AutoShop:EasyMonitor{").Append(guid.ToString().ToUpperInvariant()).Append("}\r\n");
+        sb.Append("#AutoShop:").Append(protocolName).Append('{').Append(guid.ToString().ToUpperInvariant()).Append("}\r\n");
         foreach (string line in ColumnDocLines) sb.Append(line).Append("\r\n");
         sb.Append("\r\n");
         sb.Append(ColumnRow).Append("\r\n");

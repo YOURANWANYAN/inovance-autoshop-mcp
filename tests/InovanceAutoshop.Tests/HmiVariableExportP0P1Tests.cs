@@ -224,8 +224,12 @@ public class HmiVariableExportP0P1LiveTests
             Assert.True(root.GetProperty("ok").GetBoolean(), r.Stdout);
             Assert.Equal(62, root.GetProperty("rowCount").GetInt32());
             Assert.Equal(new[] { "MainVar" }, root.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray());
-            string[] ownRows = DataRows(ReadStrictGbkLines(ownCsv));
-            string[] nativeRows = DataRows(ReadStrictGbkLines(nativeCsv));
+            string[] ownLines = ReadStrictGbkLines(ownCsv);
+            string[] nativeLines = ReadStrictGbkLines(nativeCsv);
+            Assert.StartsWith("#AutoShop:H5uTcpMonitor{", ownLines[2]);
+            Assert.Equal(nativeLines[2].Split('{')[0], ownLines[2].Split('{')[0]);
+            string[] ownRows = DataRows(ownLines);
+            string[] nativeRows = DataRows(nativeLines);
             Assert.Equal(62, ownRows.Length);
             Assert.Equal(nativeRows, ownRows); // exact line equality including address/type/length/comment/order
             var after = SnapshotProject(baseDir);

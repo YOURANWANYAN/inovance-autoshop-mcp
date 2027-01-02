@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using InovanceAutoshop.Worker;
 using Xunit;
 
@@ -327,6 +328,28 @@ public class HmiVariableExportCompletenessTests
         Assert.Equal(4 + HmiVariableExportRules.ColumnDocLines.Length + 2, text.Split("\r\n").Length); // trailing empty
         Assert.DoesNotContain("\n", text.Replace("\r\n", ""));
         Assert.EndsWith(HmiVariableExportRules.ColumnRow + "\r\n", text);
+    }
+
+    [Theory]
+    [InlineData("H5U", "H5U.dll", "H5uTcpMonitor")]
+    [InlineData("H5U-A8", "H5U-A8.dll", "H5uTcpMonitor")]
+    [InlineData("H5U", "", "H5uTcpMonitor")]
+    [InlineData("", "H5U.dll", "H5uTcpMonitor")]
+    [InlineData("H6U", "H6U.dll", "EasyMonitor")]
+    [InlineData("H6UA8", "H6UA8.dll", "EasyMonitor")]
+    [InlineData("E321-40", "E321-40.dll", "EasyMonitor")]
+    public void ResolveProtocolName_MatchesNativeH5uVsEasyProtocolHeader(string modal, string hardware, string expected)
+    {
+        var doc = XDocument.Parse($"<project><GCMModal>{modal}</GCMModal><HardwareFile>{hardware}</HardwareFile></project>");
+        Assert.Equal(expected, HmiVariableExportRules.ResolveProtocolName(doc));
+    }
+
+    [Fact]
+    public void BuildCsvText_H5UProtocolToken_WritesH5uTcpMonitorLine3()
+    {
+        var guid = Guid.Parse("2fa87e72-5e8f-4f8c-a44b-ef87544035d0");
+        string text = HmiVariableExportRules.BuildCsvText(Array.Empty<HmiCsvRow>(), new DateTime(2027, 1, 1, 12, 34, 56), guid, "H5uTcpMonitor");
+        Assert.StartsWith("#变量导出文件（汇川）\r\n#2027-01-01 12:34:56\r\n#AutoShop:H5uTcpMonitor{2FA87E72-5E8F-4F8C-A44B-EF87544035D0}\r\n", text);
     }
 
     [Fact]
