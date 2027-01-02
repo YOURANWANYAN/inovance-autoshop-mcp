@@ -488,6 +488,32 @@ public class ModbusMappingTests
     }
 
     [Fact]
+    public void WriteReviewCsv_EmptyLocalsSet_TreatedAsNoFilter_WritesAllMappingRows()
+    {
+        var rows = new List<byte>();
+        AddRow(rows, true, "a", 1, 0, 2, "1000", 0, 1, "D100", [1, 1, 255, 0]);
+        AddRow(rows, false, "b", 1, 0, 2, "1000", 0, 1, "D1000", [1, 1, 255, 0]);
+        var config = BuildConfig(1);
+        AddConnection(config, 2, 0x0A000001, 502, 1500, "", "A", [1, 0], rows);
+        var connections = Resolved(config);
+
+        string root = Path.Combine(Path.GetTempPath(), "modbus_locals_empty_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        string outPath = Path.Combine(root, "review.csv");
+        var baseline = new ModbusBaseline("proj", outPath, "hcp", "cfg", new Dictionary<string, string>());
+
+        // Caller omitted `locals`: the handler forwards an empty (non-null) set. It must not filter everything out.
+        var (_, connectionRows, dataRows) = ModbusReportWriter.WriteReviewCsv(
+            outPath, baseline, connections, new HashSet<string>());
+
+        string text = Encoding.UTF8.GetString(File.ReadAllBytes(outPath)[3..]);
+        string[] lines = text.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(1, connectionRows);
+        Assert.Equal(2, dataRows);
+        Assert.Equal(4, lines.Length); // header + connection row + 2 mapping rows
+    }
+
+    [Fact]
     public void EmptyCycle_NoUnresolved_AndBelowLimitOnTcp()
     {
         var rows = new List<byte>();

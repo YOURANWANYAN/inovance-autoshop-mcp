@@ -96,6 +96,10 @@ public static class ModbusReportWriter
         IReadOnlyList<ModbusConnectionSnapshot> connections,
         IReadOnlySet<string>? locals = null)
     {
+        // No filter and an empty filter mean the same thing: write every mapping row.
+        // Passing a non-null empty set here would match nothing and silently drop all mapping rows.
+        if (locals is { Count: 0 }) locals = null;
+
         var lines = new List<string> { Join(ReviewColumns.Select(EscapeCsvCell)) };
         int connectionRows = 0;
         int dataRows = 0;

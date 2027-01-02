@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Collections.Generic;
 using System.Linq;
 using InovanceAutoshop.Worker;
@@ -500,5 +501,38 @@ public class LadderStructureTests
         {
             if (!string.IsNullOrEmpty(tmpArg) && File.Exists(tmpArg)) File.Delete(tmpArg);
         }
+    }
+
+    [Fact]
+    public void DetachChildNode_ClonesChildSummaryNodes_SoParentCanAttachThem()
+    {
+        var child = new JsonObject
+        {
+            ["environment"] = new JsonObject { ["os"] = "Windows" },
+            ["findings"] = new JsonArray(new JsonObject { ["code"] = "F1" }),
+            ["unverified"] = new JsonArray("logic_semantics_not_verified")
+        };
+
+        var environment = LdStructureParentMerge.DetachChildNode(child, "environment");
+        var findings = LdStructureParentMerge.DetachChildNode(child, "findings");
+        var unverified = LdStructureParentMerge.DetachChildNode(child, "unverified");
+
+        // Regression: attaching a node still owned by childResult throws "The node already has a parent."
+        var parent = new JsonObject
+        {
+            ["environment"] = environment,
+            ["findings"] = findings,
+            ["unverified"] = unverified
+        };
+
+        Assert.Equal("Windows", parent["environment"]!["os"]!.GetValue<string>());
+        Assert.Single((JsonArray)parent["findings"]!);
+        Assert.Single((JsonArray)parent["unverified"]!);
+
+        // Clones stay isolated from the child result in both directions.
+        ((JsonArray)parent["findings"]!).Add(new JsonObject { ["code"] = "parent-only" });
+        Assert.Single((JsonArray)child["findings"]!);
+        Assert.NotNull(child["findings"]!.Parent);
+        Assert.Null(LdStructureParentMerge.DetachChildNode(child, "missing"));
     }
 }

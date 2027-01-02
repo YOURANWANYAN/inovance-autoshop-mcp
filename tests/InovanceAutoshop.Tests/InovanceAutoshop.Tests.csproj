@@ -42,6 +42,7 @@
     <Compile Include="..\..\src\InovanceAutoshop.Worker\EtherCat\EtherCatDiagnosticService.cs" Link="Shared\EtherCat\EtherCatDiagnosticService.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LadderStructureErrorCodes.cs" Link="Shared\LadderStructure\LadderStructureErrorCodes.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LdStructureJson.cs" Link="Shared\LadderStructure\LdStructureJson.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LdStructureParentMerge.cs" Link="Shared\LadderStructure\LdStructureParentMerge.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LadderStructureModels.cs" Link="Shared\LadderStructure\LadderStructureModels.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LdPouClassifier.cs" Link="Shared\LadderStructure\LdPouClassifier.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LdPouMatcher.cs" Link="Shared\LadderStructure\LdPouMatcher.cs" />
