@@ -361,13 +361,14 @@ public class ModbusMappingTests
         string outPath = Path.Combine(root, "review.csv");
         var baseline = new ModbusBaseline("proj", outPath, "hcp", "cfg", new Dictionary<string, string>());
 
-        var (sha, dataRows) = ModbusReportWriter.WriteReviewCsv(outPath, baseline, connections);
+        var (sha, connectionRows, dataRows) = ModbusReportWriter.WriteReviewCsv(outPath, baseline, connections);
         byte[] raw = File.ReadAllBytes(outPath);
         Assert.Equal([0xEF, 0xBB, 0xBF], raw[..3]);
         string text = Encoding.UTF8.GetString(raw[3..]);
         string[] lines = text.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(ModbusReportWriter.ReviewColumns.Count, lines[0].Split(',').Length);
-        Assert.Equal(2, dataRows); // one connection record + one mapping record
+        Assert.Equal(1, connectionRows); // one connection record
+        Assert.Equal(1, dataRows); // one mapping record only
         Assert.Contains("'=SUM(A1)", text);
         Assert.NotEmpty(sha);
     }
@@ -410,5 +411,219 @@ public class ModbusMappingTests
         var check = ModbusReportWriter.ValidateOutputPath(outPath, Path.GetTempPath(), overwrite: true);
         Assert.False(check.Ok);
         Assert.Equal(ModbusErrorCodes.InvalidArgument, check.Code);
+    }
+
+    [Fact]
+    public void Endpoint_Duplicate_OnlyIpPortNonZero()
+    {
+        var rows1 = new List<byte>();
+        AddRow(rows1, true, "a", 1, 0, 2, "1000", 0, 1, "D10", [1, 1, 255, 0]);
+        var rows2 = new List<byte>();
+        AddRow(rows2, false, "b", 1, 0, 2, "1000", 0, 1, "D11", [1, 1, 255, 0]);
+        var config = BuildConfig(2);
+        AddConnection(config, 1, 0x0A000001, 502, 1500, "", "NameA", [1, 0], rows1);
+        AddConnection(config, 1, 0x0A000001, 502, 1500, "", "NameB", [2, 0], rows2);
+
+        var findings = ModbusMappingValidator.Validate(Resolved(config), null);
+        Assert.Contains(findings, f => f.Code == "duplicate_endpoint");
+    }
+
+    [Fact]
+    public void Endpoint_SameNameDifferentIpOrPort_NotDuplicate()
+    {
+        var rows1 = new List<byte>();
+        AddRow(rows1, true, "a", 1, 0, 2, "1000", 0, 1, "D10", [1, 1, 255, 0]);
+        var rows2 = new List<byte>();
+        AddRow(rows2, false, "b", 1, 0, 2, "1000", 0, 1, "D11", [1, 1, 255, 0]);
+        var rows3 = new List<byte>();
+        AddRow(rows3, false, "c", 1, 0, 2, "1000", 0, 1, "D12", [1, 1, 255, 0]);
+        var config = BuildConfig(3);
+        AddConnection(config, 1, 0x0A000001, 502, 1500, "", "NameA", [1, 0], rows1);
+        AddConnection(config, 1, 0x0A000002, 502, 1500, "", "NameA", [2, 0], rows2);
+        AddConnection(config, 1, 0x0A000001, 503, 1500, "", "NameB", [3, 0], rows3);
+
+        var findings = ModbusMappingValidator.Validate(Resolved(config), null);
+        Assert.DoesNotContain(findings, f => f.Code == "duplicate_endpoint");
+    }
+
+    [Fact]
+    public void Endpoint_Port0_Ignored()
+    {
+        var rows1 = new List<byte>();
+        AddRow(rows1, true, "a", 1, 0, 2, "1000", 0, 1, "D10", [1, 1, 255, 0]);
+        var rows2 = new List<byte>();
+        AddRow(rows2, false, "b", 1, 0, 2, "1000", 0, 1, "D11", [1, 1, 255, 0]);
+        var config = BuildConfig(2);
+        AddConnection(config, 1, 0x0A000001, 0, 1500, "", "A", [1, 0], rows1);
+        AddConnection(config, 1, 0x0A000001, 0, 1500, "", "B", [2, 0], rows2);
+
+        var findings = ModbusMappingValidator.Validate(Resolved(config), null);
+        Assert.DoesNotContain(findings, f => f.Code == "duplicate_endpoint");
+    }
+
+    [Fact]
+    public void Locals_ExactMatch_KeepsConnectionRowAndRawCount()
+    {
+        var rows = new List<byte>();
+        AddRow(rows, true, "a", 1, 0, 2, "1000", 0, 1, "D100", [1, 1, 255, 0]);
+        AddRow(rows, false, "b", 1, 0, 2, "1000", 0, 1, "D1000", [1, 1, 255, 0]);
+        var config = BuildConfig(1);
+        AddConnection(config, 2, 0x0A000001, 502, 1500, "", "A", [1, 0], rows);
+        var connections = Resolved(config);
+
+        string root = Path.Combine(Path.GetTempPath(), "modbus_locals_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        string outPath = Path.Combine(root, "review.csv");
+        var baseline = new ModbusBaseline("proj", outPath, "hcp", "cfg", new Dictionary<string, string>());
+        var keys = new HashSet<string> { "D100" };
+
+        var (_, connectionRows, dataRows) = ModbusReportWriter.WriteReviewCsv(outPath, baseline, connections, keys);
+        string text = Encoding.UTF8.GetString(File.ReadAllBytes(outPath)[3..]);
+        string[] lines = text.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+
+        Assert.Equal(1, connectionRows);
+        Assert.Equal(1, dataRows); // D1000 must not match the D100 filter
+        string[] connectionCells = lines[1].Split(',');
+        Assert.Equal("2", connectionCells[10]); // raw mapping count unchanged by filter
+    }
+
+    [Fact]
+    public void EmptyCycle_NoUnresolved_AndBelowLimitOnTcp()
+    {
+        var rows = new List<byte>();
+        AddRow(rows, true, "a", 1, 0, 2, "", 0, 1, "D10", [1, 1, 255, 0]);
+        var config = BuildConfig(1);
+        AddConnection(config, 1, 0x0A000001, 502, 1500, "", "A", [1, 0], rows);
+
+        var findings = ModbusMappingValidator.Validate(Resolved(config), 1);
+        Assert.DoesNotContain(findings, f => f.Code == "unresolved_polling_period");
+        Assert.Contains(findings, f => f.Code == "cycle_below_review_limit" && f.Row == 1);
+    }
+
+    [Fact]
+    public void Port0_NoCycleBelowAndNoRemoteWrite()
+    {
+        // selector 1 -> wire code 16 (holding-register write)
+        var rows = new List<byte>();
+        AddRow(rows, true, "a", 1, 0, 1, "20", 100, 10, "D10", [1, 1, 255, 0]);
+        var config = BuildConfig(1);
+        AddConnection(config, 1, 0x0A000001, 0, 1500, "", "A", [1, 0], rows);
+
+        var findings = ModbusMappingValidator.Validate(Resolved(config), 1);
+        Assert.DoesNotContain(findings, f => f.Code == "cycle_below_review_limit");
+        Assert.DoesNotContain(findings, f => f.Code == "remote_write_overlap");
+    }
+
+    [Fact]
+    public void EnableStatus_Tiers()
+    {
+        ModbusConnectionSnapshot Snapshot(int port, string enable) => new(
+            1, "A", "10.0.0.1", port, 1500, enable, null, "hash", [1, 0], 0, []);
+
+        Assert.Equal("not_configured", ModbusReportWriter.ResolveEnableStatus(Snapshot(0, "")));
+        Assert.Equal("unconditional", ModbusReportWriter.ResolveEnableStatus(Snapshot(502, "")));
+        Assert.Equal("device", ModbusReportWriter.ResolveEnableStatus(Snapshot(502, "M10")));
+        Assert.Equal("unresolved", ModbusReportWriter.ResolveEnableStatus(Snapshot(502, "Symbol")));
+    }
+
+    [Fact]
+    public void FunctionCode_TwoDigitFormat()
+    {
+        var rows = new List<byte>();
+        AddRow(rows, true, "a", 1, 0, 1, "1000", 0, 1, "D10", [1, 1, 255, 0]);
+        var config = BuildConfig(1);
+        AddConnection(config, 1, 0x0A000001, 502, 1500, "", "A", [1, 0], rows);
+        var connections = Resolved(config);
+
+        string root = Path.Combine(Path.GetTempPath(), "modbus_fc_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        string outPath = Path.Combine(root, "review.csv");
+        var baseline = new ModbusBaseline("proj", outPath, "hcp", "cfg", new Dictionary<string, string>());
+        ModbusReportWriter.WriteReviewCsv(outPath, baseline, connections);
+
+        string text = Encoding.UTF8.GetString(File.ReadAllBytes(outPath)[3..]);
+        string[] lines = text.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal("16", lines[2].Split(',')[15]);
+    }
+
+    [Fact]
+    public void Formula_EscapesLeadingSpace()
+    {
+        var rows = new List<byte>();
+        AddRow(rows, true, " +1", 1, 0, 2, "1000", 0, 1, "D10", [1, 1, 255, 0]);
+        var config = BuildConfig(1);
+        AddConnection(config, 1, 0x0A000001, 502, 1500, "", "A", [1, 0], rows);
+        var connections = Resolved(config);
+
+        string root = Path.Combine(Path.GetTempPath(), "modbus_fx_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        string outPath = Path.Combine(root, "review.csv");
+        var baseline = new ModbusBaseline("proj", outPath, "hcp", "cfg", new Dictionary<string, string>());
+        ModbusReportWriter.WriteReviewCsv(outPath, baseline, connections);
+
+        string text = Encoding.UTF8.GetString(File.ReadAllBytes(outPath)[3..]);
+        Assert.Contains("' +1", text);
+    }
+
+    [Fact]
+    public void ReviewSha_ChangesOnOperandOrRemote_UnchangedByFilter()
+    {
+        var rowsA = new List<byte>();
+        AddRow(rowsA, true, "a", 1, 0, 2, "1000", 0, 1, "D10", [1, 1, 255, 0]);
+        var configA = BuildConfig(1);
+        AddConnection(configA, 1, 0x0A000001, 502, 1500, "", "A", [1, 0], rowsA);
+
+        var rowsLocal = new List<byte>();
+        AddRow(rowsLocal, true, "a", 1, 0, 2, "1000", 0, 1, "D11", [1, 1, 255, 0]);
+        var configLocal = BuildConfig(1);
+        AddConnection(configLocal, 1, 0x0A000001, 502, 1500, "", "A", [1, 0], rowsLocal);
+
+        var rowsRemote = new List<byte>();
+        AddRow(rowsRemote, true, "a", 1, 0, 2, "1000", 10, 1, "D10", [1, 1, 255, 0]);
+        var configRemote = BuildConfig(1);
+        AddConnection(configRemote, 1, 0x0A000001, 502, 1500, "", "A", [1, 0], rowsRemote);
+
+        var baseline = new ModbusBaseline("proj", "cfg", "hcp", "cfg", new Dictionary<string, string>());
+        var shaA = ModbusReportWriter.ComputeReviewSha256(baseline, Resolved(configA));
+        var shaLocal = ModbusReportWriter.ComputeReviewSha256(baseline, Resolved(configLocal));
+        var shaRemote = ModbusReportWriter.ComputeReviewSha256(baseline, Resolved(configRemote));
+
+        Assert.NotEqual(shaA, shaLocal);
+        Assert.NotEqual(shaA, shaRemote);
+        Assert.Equal(shaA, ModbusReportWriter.ComputeReviewSha256(baseline, Resolved(configA)));
+    }
+
+    [Fact]
+    public void RecordHash_ExcludesMarker()
+    {
+        var rows = new List<byte>();
+        AddRow(rows, true, "x", 1, 0, 2, "1000", 0, 1, "D10", [1, 1, 255, 0]);
+        var config = BuildConfig(1);
+        AddConnection(config, 1, 0x0A000001, 502, 1500, "", "A", [1, 0], rows);
+
+        var connections = ModbusTcpConfigReader.Parse(config.ToArray());
+        var row = connections[0].Mappings[0];
+
+        // Header 8B + connection count 2B + 23B marker; the record starts after the marker.
+        Assert.Equal(8 + 2 + RowClass.Length, row.RecordOffset);
+
+        var expected = new List<byte>();
+        Text(expected, "x");
+        U32(expected, 1);
+        U32(expected, 0);
+        U32(expected, 2);
+        Text(expected, "1000");
+        U32(expected, 0);
+        U32(expected, 1);
+        Text(expected, "D10");
+        foreach (int t in new[] { 1, 1, 255, 0 }) U32(expected, t);
+        Assert.Equal(ModbusTcpConfigReader.Sha256Hex(expected.ToArray()), row.RecordSha256);
+    }
+
+    [Fact]
+    public void ConnectionOrdinal_OutOfRange_Throws()
+    {
+        var ex = Assert.Throws<ToolErrorException>(() => ModbusMappingValidator.ValidateConnectionOrdinal(3, 2));
+        Assert.Equal(ModbusErrorCodes.InvalidArgument, ex.Code);
     }
 }
