@@ -67,11 +67,15 @@ public sealed unsafe partial class AutoshopEngine
         public List<(string Table, string Name, uint Addr, int Bits)> AllocRanges = new();
         public List<(string Table, string Name, uint Addr, int Bits)> LeafAllocRanges = new();
         public List<(string Code, string Message)> FatalIssues = new();
-        // Test-only injection hooks (INOVANCE_MCP_HMI_TEST_*); must stay unset in production.
+        // Test-only injection hooks (INOVANCE_MCP_HMI_TEST_*); must stay unset in production
+        // and are ignored unless INOVANCE_MCP_ENABLE_TEST_HOOKS=1 is explicitly set.
         public Dictionary<string, uint>? TestAddrOverride;
         public Dictionary<string, string>? TestTypeOverride;
         public Dictionary<string, int>? TestBitLenOverride;
     }
+
+    private static bool HmiTestHooksEnabled() =>
+        string.Equals(Environment.GetEnvironmentVariable("INOVANCE_MCP_ENABLE_TEST_HOOKS")?.Trim(), "1", StringComparison.Ordinal);
 
     private object HandleExportHmiVariables(JsonElement args)
     {
@@ -434,7 +438,9 @@ public sealed unsafe partial class AutoshopEngine
             if (st.TestTypeOverride == null)
             {
                 st.TestTypeOverride = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                string? rawTypeOverride = Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_TYPE_OVERRIDE");
+                string? rawTypeOverride = HmiTestHooksEnabled()
+                    ? Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_TYPE_OVERRIDE")
+                    : null;
                 if (!string.IsNullOrWhiteSpace(rawTypeOverride))
                 {
                     try
@@ -692,7 +698,9 @@ public sealed unsafe partial class AutoshopEngine
             if (st.TestAddrOverride == null)
             {
                 st.TestAddrOverride = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
-                string? rawOverride = Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE");
+                string? rawOverride = HmiTestHooksEnabled()
+                    ? Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE")
+                    : null;
                 if (!string.IsNullOrWhiteSpace(rawOverride))
                 {
                     try
@@ -754,7 +762,9 @@ public sealed unsafe partial class AutoshopEngine
         if (st.TestBitLenOverride == null)
         {
             st.TestBitLenOverride = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            string? rawLenOverride = Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_BITLEN_OVERRIDE");
+            string? rawLenOverride = HmiTestHooksEnabled()
+                ? Environment.GetEnvironmentVariable("INOVANCE_MCP_HMI_TEST_BITLEN_OVERRIDE")
+                : null;
             if (!string.IsNullOrWhiteSpace(rawLenOverride))
             {
                 try

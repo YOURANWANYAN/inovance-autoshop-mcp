@@ -282,7 +282,7 @@ public class HmiVariableExportP0P1LiveTests
             string conflictOutDir = NewOutDir(tempRoot, "conflict");
             string conflictOut = Path.Combine(conflictOutDir, "conflict.csv");
             var rConflict = RunCli("autoshop_export_hmi_variables", ExportArgs(conflictHcp, conflictOut, "never"),
-                new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x22503C0\"}" });
+                new Dictionary<string, string?> { ["INOVANCE_MCP_ENABLE_TEST_HOOKS"] = "1", ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x22503C0\"}" });
             AssertFatal(Json(rConflict.Stdout), "ADDR_CONFLICT", conflictOut, conflictOutDir);
 
             // P0-2d: unsupported struct-like type (POINTER) on a variable -> UNKNOWN_STRUCT, no output.
@@ -290,7 +290,7 @@ public class HmiVariableExportP0P1LiveTests
             string ptrOutDir = NewOutDir(tempRoot, "pointer");
             string ptrOut = Path.Combine(ptrOutDir, "pointer.csv");
             var rPtr = RunCli("autoshop_export_hmi_variables", ExportArgs(ptrHcp, ptrOut, "never"),
-                new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_TYPE_OVERRIDE"] = "{\"i16\":\"POINTER\"}" });
+                new Dictionary<string, string?> { ["INOVANCE_MCP_ENABLE_TEST_HOOKS"] = "1", ["INOVANCE_MCP_HMI_TEST_TYPE_OVERRIDE"] = "{\"i16\":\"POINTER\"}" });
             AssertFatal(Json(rPtr.Stdout), "UNKNOWN_STRUCT", ptrOut, ptrOutDir);
 
             // P0-3: engine-level address > 7 hex digits -> ADDR_OUT_OF_RANGE, no output.
@@ -298,7 +298,7 @@ public class HmiVariableExportP0P1LiveTests
             string oorOutDir = NewOutDir(tempRoot, "oor");
             string oorOut = Path.Combine(oorOutDir, "oor.csv");
             var rOor = RunCli("autoshop_export_hmi_variables", ExportArgs(oorHcp, oorOut, "never"),
-                new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x10000000\"}" });
+                new Dictionary<string, string?> { ["INOVANCE_MCP_ENABLE_TEST_HOOKS"] = "1", ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x10000000\"}" });
             AssertFatal(Json(rOor.Stdout), "ADDR_OUT_OF_RANGE", oorOut, oorOutDir);
 
             // P0-3: engine-level leaf computed outside its declared struct bit range -> ADDR_LAYOUT_OUT_OF_RANGE, no output.
@@ -306,8 +306,24 @@ public class HmiVariableExportP0P1LiveTests
             string layoutOutDir = NewOutDir(tempRoot, "layout");
             string layoutOut = Path.Combine(layoutOutDir, "layout.csv");
             var rLayout = RunCli("autoshop_export_hmi_variables", ExportArgs(layoutHcp, layoutOut, "never"),
-                new Dictionary<string, string?> { ["INOVANCE_MCP_HMI_TEST_BITLEN_OVERRIDE"] = "{\"ST_HmiProbe\":\"16\"}" });
+                new Dictionary<string, string?> { ["INOVANCE_MCP_ENABLE_TEST_HOOKS"] = "1", ["INOVANCE_MCP_HMI_TEST_BITLEN_OVERRIDE"] = "{\"ST_HmiProbe\":\"16\"}" });
             AssertFatal(Json(rLayout.Stdout), "ADDR_LAYOUT_OUT_OF_RANGE", layoutOut, layoutOutDir);
+
+            // L2-2: without the explicit master gate, all three test override hooks must be ignored.
+            string gateOffHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_gateoff");
+            string gateOffOutDir = NewOutDir(tempRoot, "gateoff");
+            string gateOffOut = Path.Combine(gateOffOutDir, "gateoff.csv");
+            var rGateOff = RunCli("autoshop_export_hmi_variables", ExportArgs(gateOffHcp, gateOffOut, "never"),
+                new Dictionary<string, string?>
+                {
+                    ["INOVANCE_MCP_ENABLE_TEST_HOOKS"] = null,
+                    ["INOVANCE_MCP_HMI_TEST_ADDR_OVERRIDE"] = "{\"bFlag\":\"0x22503C0\"}",
+                    ["INOVANCE_MCP_HMI_TEST_TYPE_OVERRIDE"] = "{\"i16\":\"POINTER\"}",
+                    ["INOVANCE_MCP_HMI_TEST_BITLEN_OVERRIDE"] = "{\"ST_HmiProbe\":\"16\"}"
+                });
+            Assert.True(rGateOff.ExitCode == 0, rGateOff.Stdout + "\n" + rGateOff.Stderr);
+            Assert.True(Json(rGateOff.Stdout).GetProperty("ok").GetBoolean(), rGateOff.Stdout);
+            Assert.Equal(nativeRows, DataRows(ReadStrictGbkLines(gateOffOut)));
 
             // P1-4: output failure atomicity -- locked existing target must fail, preserve old bytes, leave no tmp residue.
             string atomicHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_atomic");
