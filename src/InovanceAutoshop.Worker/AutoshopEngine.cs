@@ -291,6 +291,7 @@ public sealed unsafe partial class AutoshopEngine
                 "read_pou" => HandleReadPou(args),
                 "read_modbus_mappings" => HandleReadModbusMappings(args),
                 "review_modbus_mappings" => HandleReviewModbusMappings(args),
+                "diagnose_ethercat" => HandleDiagnoseEtherCat(args),
                 "upsert_st_pou" => HandleTransactionalAction("upsert_st_pou", args),
                 "delete_pou" => HandleTransactionalAction("delete_pou", args),
                 "rename_pou" => HandleTransactionalAction("rename_pou", args),

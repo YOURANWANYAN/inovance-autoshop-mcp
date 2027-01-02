@@ -183,6 +183,21 @@ public static class McpToolCatalog
                 }, ["projectPath", "outputPath"])
             ),
             new(
+                "autoshop_diagnose_ethercat",
+                "diagnose_ethercat",
+                "Read-only diagnostic of the Inovance project's EtherCAT master/station identities, motion axes, mapped PDO entries and optional ESI catalog match. Reports file hashes, HCP registration state, findings and unverified items. Does not scan the bus, report servo online state or PDO runnability, run compilation or communication checks, and does not modify the project, ESI, PDO or axis configuration.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Absolute path to the .hcpp archive, .hcp file, or project folder."),
+                    ["esiDirs"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional explicit ESI catalog directories to scan; omit to leave ESI matching not_checked.",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    }
+                }, ["projectPath"])
+            ),
+            new(
                 "autoshop_configure_hardware",
                 "configure_hardware",
                 "Configure PLC Ethernet IP / subnet / gateway / Modbus-TCP port (config.ini + EtherCat.dat port TLVs), COM0/COM1 RS485 Modbus-RTU parameters (stationId, baudRate, timeoutMs), H5U/Easy GL20 local expansion modules (GL20ModuleCfg.data with automatic octal X/Y I/O addressing), and optionally motion axes.",
