@@ -51,6 +51,8 @@ public sealed unsafe partial class AutoshopEngine
         public required string AutoShopDir;
         public required ProjectWorkspaceContext Workspace;
         public Dictionary<string, HmiStructDef?> StructCache = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, bool> EnumTypeCache = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string>? EnumTypeNames;
         public Dictionary<string, int> BitLenCache = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, uint>? AddrMapFallback;
         public Dictionary<string, XElement>? SysDataTypeMap;
@@ -517,6 +519,13 @@ public sealed unsafe partial class AutoshopEngine
             st.FatalIssues.Add(("UNSUPPORTED_TYPE", $"Unsupported or unparseable type '{typeStr}' on {table}.{name}."));
             return;
         }
+        if (IsEnumType(st, spec.BaseType))
+        {
+            // Native "导出为HMI变量" silently omits enum variables (no CSV row). Mirror that behavior
+            // while recording a warning so the omission is visible in the tool result.
+            WarnOnce(st, "ENUM_SKIPPED:" + spec.BaseType, $"ENUM_SKIPPED: enum variable(s) of type '{spec.BaseType}' were omitted from CSV, matching native export behavior (first: {table}.{name}).");
+            return;
+        }
 
         uint baseAddr = GetVariableBitAddress(st, name);
         if (baseAddr == uint.MaxValue)
@@ -641,6 +650,15 @@ public sealed unsafe partial class AutoshopEngine
             {
                 st.FatalIssues.Add(("STRUCT_LAYOUT_UNKNOWN", $"Struct {def.Name} member '{m.Name}' type '{m.Type}' has no resolvable size; member offsets after it in '{prefix}' cannot be computed."));
                 return;
+            }
+
+            if (IsEnumType(st, ms.BaseType))
+            {
+                // Native export omits enum members but still lays out following members using
+                // the enum's full bit width (32 bits in AutoShop 4.12).
+                WarnOnce(st, "ENUM_SKIPPED:" + ms.BaseType, $"ENUM_SKIPPED: enum variable(s) of type '{ms.BaseType}' were omitted from CSV, matching native export behavior (first: {prefix}.{m.Name}).");
+                offset = m.ExplicitOffsetBits.HasValue ? Math.Max(offset, memberOffset + memberBits) : memberOffset + memberBits;
+                continue;
             }
 
             if (HmiVariableExportRules.IsEasyMonitorPrimitive(ms.BaseType))
@@ -817,6 +835,8 @@ public sealed unsafe partial class AutoshopEngine
             Match sm = Regex.Match(u, @"^W?STRING<(\d+)>$");
             if (len == 0 && sm.Success)
                 len = int.Parse(sm.Groups[1].Value, CultureInfo.InvariantCulture) * (u.StartsWith("W", StringComparison.Ordinal) ? 16 : 8);
+            if (len == 0 && IsEnumType(st, baseType))
+                len = 32;
         }
         if (st.TestBitLenOverride == null)
         {
@@ -933,6 +953,36 @@ public sealed unsafe partial class AutoshopEngine
         }
         st.StructCache[typeName] = null;
         return null;
+    }
+
+    private static bool IsEnumType(HmiExportState st, string typeName)
+    {
+        if (st.EnumTypeCache.TryGetValue(typeName, out bool cached)) return cached;
+        if (st.EnumTypeNames == null)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (string f in Directory.EnumerateFiles(st.ProjectDir, "*.enum", SearchOption.AllDirectories))
+                    names.Add(Path.GetFileNameWithoutExtension(f));
+            }
+            catch { /* best-effort project enum discovery */ }
+            try
+            {
+                XDocument projDoc = HcpProjectXml.LoadHcp(st.Workspace.HcpPath);
+                foreach (HcpFileRecord rec in HcpProjectXml.GetFileRecords(projDoc))
+                {
+                    if (rec.FileType != 89 || !rec.FileName.EndsWith(".enum", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.IsNullOrWhiteSpace(rec.Caption)) names.Add(rec.Caption.Trim());
+                    names.Add(Path.GetFileNameWithoutExtension(rec.FileName));
+                }
+            }
+            catch { /* fall back to .enum files discovered above */ }
+            st.EnumTypeNames = names;
+        }
+        bool isEnum = st.EnumTypeNames.Contains(typeName);
+        st.EnumTypeCache[typeName] = isEnum;
+        return isEnum;
     }
 
     private HmiStructDef? GetStructDef(HmiExportState st, string typeName) => TryGetStructDefNoRecurse(st, typeName);
@@ -1060,6 +1110,7 @@ public sealed unsafe partial class AutoshopEngine
         if (File.Exists(folderTxt)) files.Add(folderTxt);
         files.AddRange(Directory.EnumerateFiles(projectDir, "*.gvt", SearchOption.TopDirectoryOnly));
         files.AddRange(Directory.EnumerateFiles(projectDir, "*.stru", SearchOption.AllDirectories));
+        files.AddRange(Directory.EnumerateFiles(projectDir, "*.enum", SearchOption.AllDirectories));
         var rels = files
             .Select(f => (Full: f, Rel: Path.GetRelativePath(projectDir, f).Replace('\\', '/')))
             .OrderBy(x => x.Rel, StringComparer.Ordinal)

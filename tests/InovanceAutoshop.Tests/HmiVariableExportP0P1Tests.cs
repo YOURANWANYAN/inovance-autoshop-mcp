@@ -370,6 +370,90 @@ public class HmiVariableExportP0P1LiveTests
             Assert.StartsWith("UB ", AddressField(arr1Ab0));
             Assert.Equal(arrBase + 8, BitOf(AddressField(typeRows.Single(r => r.StartsWith("\"vArrU8[1].byte0\",", StringComparison.Ordinal)))));
 
+            // Enum variables: native "导出为HMI变量" silently omits enum rows. Our export must also
+            // omit them (with an ENUM_SKIPPED warning) and keep all other rows unchanged.
+            string enumHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_enum_skip");
+            var rEnumAdd = RunCli("autoshop_upsert_enums", new
+            {
+                projectPath = enumHcp,
+                enums = new[]
+                {
+                    new { name = "E_Test", values = new[] { new { name = "IDLE", value = 0 }, new { name = "RUN", value = 1 } } }
+                }
+            });
+            Assert.True(rEnumAdd.ExitCode == 0, rEnumAdd.Stdout + "\n" + rEnumAdd.Stderr);
+            Assert.True(Json(rEnumAdd.Stdout).GetProperty("ok").GetBoolean(), rEnumAdd.Stdout);
+            var rEnumVar = RunCli("autoshop_upsert_variables", new
+            {
+                projectPath = enumHcp,
+                tableName = "MainVar",
+                variables = new[] { new { name = "eState", dataType = "E_Test", comment = "enum test" } }
+            });
+            Assert.True(rEnumVar.ExitCode == 0, rEnumVar.Stdout + "\n" + rEnumVar.Stderr);
+            Assert.True(Json(rEnumVar.Stdout).GetProperty("ok").GetBoolean(), rEnumVar.Stdout);
+            string enumOutDir = NewOutDir(tempRoot, "enum_skip");
+            string enumOut = Path.Combine(enumOutDir, "enum.csv");
+            var rEnum = RunCli("autoshop_export_hmi_variables", new { projectPath = enumHcp, tables = new[] { "MainVar" }, outputPath = enumOut, addressSync = "never", overwrite = false });
+            Assert.True(rEnum.ExitCode == 0, rEnum.Stdout + "\n" + rEnum.Stderr);
+            JsonElement enumRoot = Json(rEnum.Stdout);
+            Assert.True(enumRoot.GetProperty("ok").GetBoolean(), rEnum.Stdout);
+            Assert.Equal(62, enumRoot.GetProperty("rowCount").GetInt32());
+            Assert.DoesNotContain(DataRows(ReadStrictGbkLines(enumOut)), r => r.StartsWith("\"eState\",", StringComparison.Ordinal));
+            Assert.Contains(enumRoot.GetProperty("warnings").EnumerateArray(), w => (w.GetString() ?? "").Contains("ENUM_SKIPPED", StringComparison.Ordinal));
+
+            // Struct containing an enum member: native omits the enum member row but keeps laying out
+            // following members using the enum's 32-bit width (BOOL packed before/after, INT aligned).
+            var rEnumStruct = RunCli("autoshop_upsert_structs", new
+            {
+                projectPath = enumHcp,
+                structs = new[]
+                {
+                    new
+                    {
+                        name = "ST_WithEnum",
+                        members = new[]
+                        {
+                            new { name = "b", dataType = "BOOL" },
+                            new { name = "e", dataType = "E_Test" },
+                            new { name = "i", dataType = "INT" }
+                        }
+                    }
+                }
+            });
+            Assert.True(rEnumStruct.ExitCode == 0, rEnumStruct.Stdout + "\n" + rEnumStruct.Stderr);
+            Assert.True(Json(rEnumStruct.Stdout).GetProperty("ok").GetBoolean(), rEnumStruct.Stdout);
+            var rEnumStructVars = RunCli("autoshop_upsert_variables", new
+            {
+                projectPath = enumHcp,
+                tableName = "MainVar",
+                variables = new[]
+                {
+                    new { name = "stEnum", dataType = "ST_WithEnum", comment = "struct with enum" },
+                    new { name = "eArr", dataType = "E_Test[2]", comment = "enum array" }
+                }
+            });
+            Assert.True(rEnumStructVars.ExitCode == 0, rEnumStructVars.Stdout + "\n" + rEnumStructVars.Stderr);
+            Assert.True(Json(rEnumStructVars.Stdout).GetProperty("ok").GetBoolean(), rEnumStructVars.Stdout);
+            File.AppendAllText(Path.Combine(Path.GetDirectoryName(enumHcp)!, "VarNameAndAddr.csv"),
+                "stEnum\t0X2250F40\tstruct with enum\t1\r\n", Encoding.Unicode);
+            string enumStructOutDir = NewOutDir(tempRoot, "enum_struct");
+            string enumStructOut = Path.Combine(enumStructOutDir, "enum_struct.csv");
+            var rEnumStructExport = RunCli("autoshop_export_hmi_variables", new { projectPath = enumHcp, tables = new[] { "MainVar" }, outputPath = enumStructOut, addressSync = "never", overwrite = false });
+            Assert.True(rEnumStructExport.ExitCode == 0, rEnumStructExport.Stdout + "\n" + rEnumStructExport.Stderr);
+            JsonElement enumStructRoot = Json(rEnumStructExport.Stdout);
+            Assert.True(enumStructRoot.GetProperty("ok").GetBoolean(), rEnumStructExport.Stdout);
+            Assert.Equal(64, enumStructRoot.GetProperty("rowCount").GetInt32());
+            string[] enumStructRows = DataRows(ReadStrictGbkLines(enumStructOut));
+            Assert.Equal(64, enumStructRows.Length);
+            Assert.DoesNotContain(enumStructRows, r => r.StartsWith("\"eArr", StringComparison.Ordinal));
+            Assert.DoesNotContain(enumStructRows, r => r.StartsWith("\"stEnum.e\"", StringComparison.Ordinal));
+            string stB = Assert.Single(enumStructRows, r => r.StartsWith("\"stEnum.b\",", StringComparison.Ordinal));
+            string stI = Assert.Single(enumStructRows, r => r.StartsWith("\"stEnum.i\",", StringComparison.Ordinal));
+            Assert.StartsWith("UB ", AddressField(stB));
+            uint stBase = BitOf(AddressField(stB));
+            Assert.StartsWith("UW ", AddressField(stI));
+            Assert.Equal(stBase + 0x30, BitOf(AddressField(stI)));
+
             // D2: empty selected table with an existing address map
             string emptyHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_empty_table");
             var rEmptyAdd = RunCli("autoshop_upsert_variables", new
