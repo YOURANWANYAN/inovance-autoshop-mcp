@@ -232,6 +232,84 @@ public class HmiVariableExportP0P1LiveTests
             Assert.Equal(before.Count, after.Count);
             foreach (var kv in before) Assert.Equal(kv.Value, after[kv.Key]);
 
+            // D1: folderName must export only H_* tables even when the folder also lists G_* internal tables.
+            string mixedHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_mixed_folder");
+            string mixedDir = Path.GetDirectoryName(mixedHcp)!;
+            var rMixedAdd = RunCli("autoshop_upsert_variables", new
+            {
+                projectPath = mixedHcp,
+                tableName = "H_MixedTable",
+                variables = new[] { new { name = "hMixed", dataType = "BOOL", comment = "hmi mixed" } }
+            });
+            Assert.True(rMixedAdd.ExitCode == 0, rMixedAdd.Stdout + "\n" + rMixedAdd.Stderr);
+            Assert.True(Json(rMixedAdd.Stdout).GetProperty("ok").GetBoolean(), rMixedAdd.Stdout);
+            File.AppendAllText(Path.Combine(mixedDir, "VarNameAndAddr.csv"), "hMixed\t0X2250500\t混合表变量\t1\r\n", Encoding.Unicode);
+            string mixedFolderTxt = Path.Combine(mixedDir, "folder.txt");
+            string mixedText = File.ReadAllText(mixedFolderTxt);
+            string mixedAnchor = "\tFILE\tMainVar.gvt\r\nFB";
+            Assert.Contains(mixedAnchor, mixedText);
+            mixedText = mixedText.Replace(mixedAnchor,
+                "\tFILE\tMainVar.gvt\r\n\tFOLDER\tMixedFolder\r\n\t\tFILE\tH_MixedTable.gvt\r\n\t\tFILE\tG_MissingInternal.gvt\r\nFB");
+            File.WriteAllText(mixedFolderTxt, mixedText, new UTF8Encoding(false));
+            string mixedOutDir = NewOutDir(tempRoot, "mixed_folder");
+            string mixedOut = Path.Combine(mixedOutDir, "mixed.csv");
+            var rMixed = RunCli("autoshop_export_hmi_variables", new { projectPath = mixedHcp, folderName = "MixedFolder", outputPath = mixedOut, addressSync = "never", overwrite = false });
+            Assert.True(rMixed.ExitCode == 0, rMixed.Stdout + "\n" + rMixed.Stderr);
+            JsonElement mixedRoot = Json(rMixed.Stdout);
+            Assert.True(mixedRoot.GetProperty("ok").GetBoolean(), rMixed.Stdout);
+            Assert.Equal(1, mixedRoot.GetProperty("rowCount").GetInt32());
+            Assert.Equal(new[] { "H_MixedTable" }, mixedRoot.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray());
+            string[] mixedRows = DataRows(ReadStrictGbkLines(mixedOut));
+            Assert.Single(mixedRows);
+            Assert.StartsWith("\"hMixed\",", mixedRows[0]);
+
+            // D2: empty selected table with an existing address map -> success with 0 data rows (not ADDR_MAP_MISSING).
+            string emptyHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_empty_table");
+            var rEmptyAdd = RunCli("autoshop_upsert_variables", new
+            {
+                projectPath = emptyHcp,
+                tableName = "EmptyHmi",
+                variables = Array.Empty<object>()
+            });
+            Assert.True(rEmptyAdd.ExitCode == 0, rEmptyAdd.Stdout + "\n" + rEmptyAdd.Stderr);
+            Assert.True(Json(rEmptyAdd.Stdout).GetProperty("ok").GetBoolean(), rEmptyAdd.Stdout);
+            string emptyOutDir = NewOutDir(tempRoot, "empty_table");
+            string emptyOut = Path.Combine(emptyOutDir, "empty.csv");
+            var rEmpty = RunCli("autoshop_export_hmi_variables", new { projectPath = emptyHcp, tables = new[] { "EmptyHmi" }, outputPath = emptyOut, addressSync = "never", overwrite = false });
+            Assert.True(rEmpty.ExitCode == 0, rEmpty.Stdout + "\n" + rEmpty.Stderr);
+            JsonElement emptyRoot = Json(rEmpty.Stdout);
+            Assert.True(emptyRoot.GetProperty("ok").GetBoolean(), rEmpty.Stdout);
+            Assert.Equal(0, emptyRoot.GetProperty("rowCount").GetInt32());
+            Assert.Empty(DataRows(ReadStrictGbkLines(emptyOut)));
+
+            // D4: upsert_variables updating i16/i32 must update in place (no duplicate variable row / ADDR_CONFLICT).
+            string updHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_update_i16");
+            foreach (string name in new[] { "i16", "i32" })
+            {
+                var rUpd = RunCli("autoshop_upsert_variables", new
+                {
+                    projectPath = updHcp,
+                    tableName = "MainVar",
+                    variables = new[] { new { name, dataType = name == "i16" ? "DINT" : "INT", comment = "updated_" + name } }
+                });
+                Assert.True(rUpd.ExitCode == 0, rUpd.Stdout + "\n" + rUpd.Stderr);
+                Assert.True(Json(rUpd.Stdout).GetProperty("ok").GetBoolean(), rUpd.Stdout);
+            }
+            var rUpdInsp = RunCli("autoshop_inspect_project", new { projectPath = updHcp, includePouSource = false });
+            Assert.True(rUpdInsp.ExitCode == 0, rUpdInsp.Stdout + "\n" + rUpdInsp.Stderr);
+            var updGlobals = Json(rUpdInsp.Stdout).GetProperty("variables").GetProperty("globals").EnumerateArray().ToList();
+            Assert.Single(updGlobals, g => g.GetProperty("name").GetString() == "i16");
+            Assert.Single(updGlobals, g => g.GetProperty("name").GetString() == "i32");
+            Assert.Equal("DINT", updGlobals.Single(g => g.GetProperty("name").GetString() == "i16").GetProperty("dataType").GetString());
+            Assert.Equal("INT", updGlobals.Single(g => g.GetProperty("name").GetString() == "i32").GetProperty("dataType").GetString());
+            string updOutDir = NewOutDir(tempRoot, "update_i16");
+            string updOut = Path.Combine(updOutDir, "updated.csv");
+            var rUpdExport = RunCli("autoshop_export_hmi_variables", ExportArgs(updHcp, updOut, "never"));
+            Assert.True(rUpdExport.ExitCode == 0, rUpdExport.Stdout + "\n" + rUpdExport.Stderr);
+            JsonElement updRoot = Json(rUpdExport.Stdout);
+            Assert.True(updRoot.GetProperty("ok").GetBoolean(), rUpdExport.Stdout);
+            Assert.Equal(62, updRoot.GetProperty("rowCount").GetInt32());
+
             // P0-2a: missing address map -> ADDR_MAP_MISSING, no output file.
             string nomapHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_nomap");
             File.Delete(Path.Combine(Path.GetDirectoryName(nomapHcp)!, "VarNameAndAddr.csv"));

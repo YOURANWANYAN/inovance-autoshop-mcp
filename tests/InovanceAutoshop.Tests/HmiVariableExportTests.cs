@@ -34,6 +34,13 @@ public class HmiVariableExportUnitTests
     }
 
     [Fact]
+    public void SelectFolderHmiTables_ExportsOnlyHStarTables()
+    {
+        var selected = HmiVariableExportRules.SelectFolderHmiTables(new[] { "H_TouchVar", "G_InternalVar", "EN_枚举", "h_LowerCase", "H_IO" });
+        Assert.Equal(new[] { "H_TouchVar", "h_LowerCase", "H_IO" }, selected);
+    }
+
+    [Fact]
     public void FolderTxtParser_MissingVarSectionReturnsEmpty()
     {
         var map = HmiVariableExportRules.ParseFolderTxtVarFoldersText("AutoShop\r\nPROG\r\nROOT\r\n\tFOLDER\tX\r\n\t\tFILE\tA.gvt\r\n", out bool sawVar);

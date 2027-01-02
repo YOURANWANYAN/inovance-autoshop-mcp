@@ -161,7 +161,14 @@ public sealed unsafe partial class AutoshopEngine
                 throw new InvalidOperationException(
                     $"Folder '{resolvedFolder}' was not found in folder.txt VAR section (or contains no .gvt tables).{(folderTxtFound ? "" : " folder.txt was not found next to the project.")} Available folders: [{available}]");
             }
-            tablesUsed.AddRange(folderTables);
+            // folderName exports only HMI-visible H_* tables in the folder (never G_*/other internal tables).
+            List<string> hmiFolderTables = HmiVariableExportRules.SelectFolderHmiTables(folderTables);
+            if (hmiFolderTables.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    $"Folder '{resolvedFolder}' contains no H_* HMI variable tables in folder.txt VAR section (found: [{string.Join(", ", folderTables)}]).");
+            }
+            tablesUsed.AddRange(hmiFolderTables);
         }
         else
         {
@@ -655,33 +662,36 @@ public sealed unsafe partial class AutoshopEngine
 
     private static int AlignUp(int value, int align) => (value + align - 1) / align * align;
 
-    private uint GetVariableBitAddress(HmiExportState st, string name)
+    private static void EnsureAddrMapLoaded(HmiExportState st)
     {
-        if (st.AddrMapFallback == null)
+        if (st.AddrMapFallback != null) return;
+        st.AddrMapFallback = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            st.AddrMapFallback = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
-            try
+            string mapPath = Path.Combine(st.ProjectDir, "VarNameAndAddr.csv");
+            if (File.Exists(mapPath))
             {
-                string mapPath = Path.Combine(st.ProjectDir, "VarNameAndAddr.csv");
-                if (File.Exists(mapPath))
+                st.CsvLoaded = true;
+                string text = File.ReadAllText(mapPath, Encoding.Unicode);
+                foreach (string line in text.Replace("\r\n", "\n").Split('\n'))
                 {
-                    st.CsvLoaded = true;
-                    string text = File.ReadAllText(mapPath, Encoding.Unicode);
-                    foreach (string line in text.Replace("\r\n", "\n").Split('\n'))
+                    if (line.Length == 0) continue;
+                    string[] p = line.Split('\t');
+                    if (p.Length >= 2 && p[1].StartsWith("0X", StringComparison.OrdinalIgnoreCase) &&
+                        uint.TryParse(p[1].AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint a))
                     {
-                        if (line.Length == 0) continue;
-                        string[] p = line.Split('\t');
-                        if (p.Length >= 2 && p[1].StartsWith("0X", StringComparison.OrdinalIgnoreCase) &&
-                            uint.TryParse(p[1].AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint a))
-                        {
-                            st.AddrMapFallback[p[0]] = a;
-                            st.CsvVarNames.Add(p[0]);
-                        }
+                        st.AddrMapFallback[p[0]] = a;
+                        st.CsvVarNames.Add(p[0]);
                     }
                 }
             }
-            catch { /* best-effort fallback */ }
         }
+        catch { /* best-effort fallback */ }
+    }
+
+    private uint GetVariableBitAddress(HmiExportState st, string name)
+    {
+        EnsureAddrMapLoaded(st);
         st.LastAddrSource = "none";
         // Native session lookup is the single source of truth: the live AutoShop IDE allocates addresses
         // in memory on project load, and its native "导出为HMI变量" uses that live map; VarNameAndAddr.csv
@@ -936,6 +946,9 @@ public sealed unsafe partial class AutoshopEngine
 
     private static void ValidateHmiState(HmiExportState st)
     {
+        // Load the address map even when the selected tables contain zero variables, so an existing
+        // VarNameAndAddr.csv is not misreported as ADDR_MAP_MISSING on an empty table.
+        EnsureAddrMapLoaded(st);
         // 1) Variables allocated only inside the headless session (absent from the GUI address map).
         if (st.NativeOnlyVars.Count > 0)
         {

@@ -928,6 +928,23 @@ public sealed unsafe partial class AutoshopEngine
     // 6. UPSERT VARIABLES / SYMBOLS (UNIFIED H530 MainVar.gvt + FBI & H123U VarList.gdt)
     // =========================================================================
 
+    // Native GetVarByName returns null for a few valid global names (observed with i16/i32); scan the
+    // target table so an update modifies the existing variable instead of appending a duplicate.
+    private IntPtr FindVarInTableByName(IntPtr pGvt, string name)
+    {
+        IntPtr pInfo = pGvt + 0x34;
+        int cnt = ((delegate* unmanaged[Thiscall]<IntPtr, int>)GetVSlot(pInfo, 1))(pInfo);
+        for (int i = 0; i < cnt; i++)
+        {
+            IntPtr pVi = ((delegate* unmanaged[Thiscall]<IntPtr, int, IntPtr>)GetVSlot(pInfo, 2))(pInfo, i);
+            if (pVi == IntPtr.Zero) continue;
+            string existingName = RawVarInfoStr(pVi, 1);
+            if (string.Equals(existingName, name, StringComparison.OrdinalIgnoreCase))
+                return pVi - 0x04;
+        }
+        return IntPtr.Zero;
+    }
+
     private object HandleUpsertVariables(JsonElement args)
     {
         string projectPath = RequireStr(args, "projectPath");
@@ -1008,6 +1025,8 @@ public sealed unsafe partial class AutoshopEngine
 
                 IntPtr pGvt = GetOrLoadTable(tblName);
                 IntPtr pV = _fnGetVarByName != null ? _fnGetVarByName(MakeByValCStringW(vName)) : IntPtr.Zero;
+                if (pV == IntPtr.Zero)
+                    pV = FindVarInTableByName(pGvt, vName);
                 if (pV == IntPtr.Zero)
                 {
                     pV = _fnAddVar2Table(MakeByValCStringW(vName), MakeByValCStringW(vType), pGvt);

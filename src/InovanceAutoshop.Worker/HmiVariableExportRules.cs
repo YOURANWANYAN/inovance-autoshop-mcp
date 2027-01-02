@@ -272,6 +272,13 @@ public static class HmiVariableExportRules
         return result;
     }
 
+    /// <summary>
+    /// Selects the HMI-visible H_* tables from a folder.txt VAR folder mapping. G_*/other internal
+    /// tables share the folder entry but must never be exported to the HMI through folderName.
+    /// </summary>
+    public static List<string> SelectFolderHmiTables(IEnumerable<string> folderTables) =>
+        folderTables.Where(t => t.StartsWith("H_", StringComparison.OrdinalIgnoreCase)).ToList();
+
     public static Dictionary<string, List<string>> ParseFolderTxtVarFoldersFile(string projectDir, out bool found)
     {
         found = false;
