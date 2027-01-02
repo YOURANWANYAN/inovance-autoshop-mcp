@@ -273,11 +273,70 @@ public static class HmiVariableExportRules
     }
 
     /// <summary>
-    /// Selects the HMI-visible H_* tables from a folder.txt VAR folder mapping. G_*/other internal
-    /// tables share the folder entry but must never be exported to the HMI through folderName.
+    /// Parses all .gvt tables under the VAR section in native tree/folder.txt order: root-level tables
+    /// in declaration order, then each folder's tables in declaration order, deduplicated case-insensitively.
     /// </summary>
-    public static List<string> SelectFolderHmiTables(IEnumerable<string> folderTables) =>
-        folderTables.Where(t => t.StartsWith("H_", StringComparison.OrdinalIgnoreCase)).ToList();
+    public static List<string> ParseFolderTxtOrderedVarTablesText(string text, out bool sawVar)
+    {
+        sawVar = false;
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool inVar = false;
+        foreach (string rawLine in text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+        {
+            if (!inVar)
+            {
+                if (rawLine.Trim() == "VAR") { inVar = true; sawVar = true; }
+                continue;
+            }
+            if (rawLine.Length == 0) continue;
+            if (!rawLine.StartsWith('\t') && !rawLine.StartsWith(' '))
+            {
+                if (rawLine.Trim() == "ROOT" || rawLine.Trim() == "VAR") continue;
+                break;
+            }
+            int depth = 0;
+            foreach (char c in rawLine) { if (c == '\t') depth++; else break; }
+            string[] parts = rawLine.Split('\t', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) continue;
+            string kind = parts[0].Trim();
+            string value = parts[1].Trim();
+            if (kind == "FILE" && depth >= 1 && value.EndsWith(".gvt", StringComparison.OrdinalIgnoreCase))
+            {
+                string name = value[..^4];
+                if (!string.IsNullOrWhiteSpace(name) && seen.Add(name)) result.Add(name);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Selects the tables to export from a folder.txt VAR folder mapping.
+    /// With an empty prefix all .gvt tables in the folder are returned (no naming convention is assumed);
+    /// when a prefix is supplied, only table names starting with it (case-insensitive) are returned.
+    /// </summary>
+    public static List<string> SelectFolderTables(IEnumerable<string> folderTables, string? tablePrefix = null)
+    {
+        string prefix = (tablePrefix ?? "").Trim();
+        if (prefix.Length == 0) return folderTables.ToList();
+        return folderTables.Where(t => t.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList();
+    }
+
+    public static List<string> ParseFolderTxtOrderedVarTablesFile(string projectDir, out bool found)
+    {
+        found = false;
+        string path = Path.Combine(projectDir, "folder.txt");
+        if (!File.Exists(path)) return new List<string>();
+        try
+        {
+            string text = Encoding.UTF8.GetString(File.ReadAllBytes(path));
+            return ParseFolderTxtOrderedVarTablesText(text, out found);
+        }
+        catch
+        {
+            return new List<string>();
+        }
+    }
 
     public static Dictionary<string, List<string>> ParseFolderTxtVarFoldersFile(string projectDir, out bool found)
     {

@@ -86,6 +86,8 @@ public sealed unsafe partial class AutoshopEngine
         if (addressSync is not ("auto" or "always" or "never"))
             throw new ArgumentException($"Invalid 'addressSync' value '{addressSync}'. Allowed: auto (default), always, never.");
         string? folderName = GetStr(args, "folderName");
+        string? tablePrefix = GetStr(args, "tablePrefix");
+        bool allTables = GetBool(args, "allTables", defaultValue: false);
         var requestedTables = new List<string>();
         if (args.TryGetProperty("tables", out JsonElement tablesEl))
         {
@@ -106,8 +108,12 @@ public sealed unsafe partial class AutoshopEngine
             }
         }
 
-        if (string.IsNullOrWhiteSpace(folderName) && requestedTables.Count == 0)
-            throw new ArgumentException("Either 'folderName' or 'tables' must be provided.");
+        if (allTables && (!string.IsNullOrWhiteSpace(folderName) || requestedTables.Count > 0))
+            throw new ArgumentException("'allTables' cannot be combined with 'folderName' or 'tables'.");
+        if (!string.IsNullOrWhiteSpace(tablePrefix) && string.IsNullOrWhiteSpace(folderName))
+            throw new ArgumentException("'tablePrefix' is only valid together with 'folderName'.");
+        if (!allTables && string.IsNullOrWhiteSpace(folderName) && requestedTables.Count == 0)
+            throw new ArgumentException("Either 'allTables', 'folderName' or 'tables' must be provided.");
         if (!string.IsNullOrWhiteSpace(folderName) && requestedTables.Count > 0)
         {
             // folderName takes precedence per tool contract; keep behaviour explicit instead of silently mixing.
@@ -149,11 +155,36 @@ public sealed unsafe partial class AutoshopEngine
         if (!isH530)
             throw new NotSupportedException("export_hmi_variables supports H530 (H5U/Easy/H6U) projects with .gvt variable folders; H123U (H3U/H2U/H1U) symbol tables are not supported.");
 
-        // Resolve target tables from folder.txt (VAR section) or explicit tables argument.
+        // Resolve target tables from folder.txt (VAR section), all project-variable tables, or explicit tables.
         var folderMap = HmiVariableExportRules.ParseFolderTxtVarFoldersFile(workWs.ProjectDir, out bool folderTxtFound);
         var tablesUsed = new List<string>();
         string resolvedFolder = folderName?.Trim() ?? "";
-        if (!string.IsNullOrWhiteSpace(folderName))
+        if (allTables)
+        {
+            // Equivalent to AutoShop's native HMI export with all global variable tables selected
+            // (MainVar + all .gvt table files recorded in the project), regardless of folder placement
+            // or naming prefix. Order follows folder.txt VAR order (native dialog tree order), then any
+            // remaining HCP-recorded tables; deduplicated case-insensitively.
+            var hcpTables = GetAllH530VarTableNames(doc);
+            var ordered = HmiVariableExportRules.ParseFolderTxtOrderedVarTablesFile(workWs.ProjectDir, out _);
+            var orderedTables = new List<string>();
+            var seenAll = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string name in ordered)
+            {
+                string? match = hcpTables.FirstOrDefault(t => string.Equals(t, name, StringComparison.OrdinalIgnoreCase));
+                if (match != null && seenAll.Add(match)) orderedTables.Add(match);
+            }
+            foreach (string name in hcpTables)
+                if (seenAll.Add(name)) orderedTables.Add(name);
+            tablesUsed.AddRange(orderedTables);
+            var missing = tablesUsed.Where(t => !File.Exists(Path.Combine(workWs.ProjectDir, t + ".gvt"))).ToList();
+            if (missing.Count > 0)
+                throw new InvalidOperationException(
+                    $"allTables: variable table file(s) missing from project directory: [{string.Join(", ", missing)}].");
+            if (tablesUsed.Count == 0)
+                throw new InvalidOperationException("allTables: the project contains no global variable tables.");
+        }
+        else if (!string.IsNullOrWhiteSpace(folderName))
         {
             if (!folderMap.TryGetValue(resolvedFolder, out List<string>? folderTables) || folderTables.Count == 0)
             {
@@ -161,14 +192,13 @@ public sealed unsafe partial class AutoshopEngine
                 throw new InvalidOperationException(
                     $"Folder '{resolvedFolder}' was not found in folder.txt VAR section (or contains no .gvt tables).{(folderTxtFound ? "" : " folder.txt was not found next to the project.")} Available folders: [{available}]");
             }
-            // folderName exports only HMI-visible H_* tables in the folder (never G_*/other internal tables).
-            List<string> hmiFolderTables = HmiVariableExportRules.SelectFolderHmiTables(folderTables);
-            if (hmiFolderTables.Count == 0)
+            List<string> selectedFolderTables = HmiVariableExportRules.SelectFolderTables(folderTables, tablePrefix);
+            if (selectedFolderTables.Count == 0)
             {
                 throw new InvalidOperationException(
-                    $"Folder '{resolvedFolder}' contains no H_* HMI variable tables in folder.txt VAR section (found: [{string.Join(", ", folderTables)}]).");
+                    $"Folder '{resolvedFolder}' contains no .gvt table matching tablePrefix '{tablePrefix?.Trim()}' in folder.txt VAR section (found: [{string.Join(", ", folderTables)}]).");
             }
-            tablesUsed.AddRange(hmiFolderTables);
+            tablesUsed.AddRange(selectedFolderTables);
         }
         else
         {

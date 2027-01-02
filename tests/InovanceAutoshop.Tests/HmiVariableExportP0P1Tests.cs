@@ -232,7 +232,8 @@ public class HmiVariableExportP0P1LiveTests
             Assert.Equal(before.Count, after.Count);
             foreach (var kv in before) Assert.Equal(kv.Value, after[kv.Key]);
 
-            // D1: folderName must export only H_* tables even when the folder also lists G_* internal tables.
+            // D1 (redesigned): folderName exports ALL .gvt tables in the folder by default, regardless of naming
+            // prefix; optional tablePrefix filters case-insensitively; no prefix match fails closed with no output.
             string mixedHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_mixed_folder");
             string mixedDir = Path.GetDirectoryName(mixedHcp)!;
             var rMixedAdd = RunCli("autoshop_upsert_variables", new
@@ -243,13 +244,22 @@ public class HmiVariableExportP0P1LiveTests
             });
             Assert.True(rMixedAdd.ExitCode == 0, rMixedAdd.Stdout + "\n" + rMixedAdd.Stderr);
             Assert.True(Json(rMixedAdd.Stdout).GetProperty("ok").GetBoolean(), rMixedAdd.Stdout);
+            var rMixedAdd2 = RunCli("autoshop_upsert_variables", new
+            {
+                projectPath = mixedHcp,
+                tableName = "ScreenVar",
+                variables = new[] { new { name = "sVar", dataType = "INT", comment = "non H_ table" } }
+            });
+            Assert.True(rMixedAdd2.ExitCode == 0, rMixedAdd2.Stdout + "\n" + rMixedAdd2.Stderr);
+            Assert.True(Json(rMixedAdd2.Stdout).GetProperty("ok").GetBoolean(), rMixedAdd2.Stdout);
             File.AppendAllText(Path.Combine(mixedDir, "VarNameAndAddr.csv"), "hMixed\t0X2250500\t混合表变量\t1\r\n", Encoding.Unicode);
+            File.AppendAllText(Path.Combine(mixedDir, "VarNameAndAddr.csv"), "sVar\t0X2250510\t任意命名表变量\t1\r\n", Encoding.Unicode);
             string mixedFolderTxt = Path.Combine(mixedDir, "folder.txt");
             string mixedText = File.ReadAllText(mixedFolderTxt);
             string mixedAnchor = "\tFILE\tMainVar.gvt\r\nFB";
             Assert.Contains(mixedAnchor, mixedText);
             mixedText = mixedText.Replace(mixedAnchor,
-                "\tFILE\tMainVar.gvt\r\n\tFOLDER\tMixedFolder\r\n\t\tFILE\tH_MixedTable.gvt\r\n\t\tFILE\tG_MissingInternal.gvt\r\nFB");
+                "\tFILE\tMainVar.gvt\r\n\tFOLDER\tMixedFolder\r\n\t\tFILE\tH_MixedTable.gvt\r\n\t\tFILE\tScreenVar.gvt\r\nFB");
             File.WriteAllText(mixedFolderTxt, mixedText, new UTF8Encoding(false));
             string mixedOutDir = NewOutDir(tempRoot, "mixed_folder");
             string mixedOut = Path.Combine(mixedOutDir, "mixed.csv");
@@ -257,11 +267,57 @@ public class HmiVariableExportP0P1LiveTests
             Assert.True(rMixed.ExitCode == 0, rMixed.Stdout + "\n" + rMixed.Stderr);
             JsonElement mixedRoot = Json(rMixed.Stdout);
             Assert.True(mixedRoot.GetProperty("ok").GetBoolean(), rMixed.Stdout);
-            Assert.Equal(1, mixedRoot.GetProperty("rowCount").GetInt32());
-            Assert.Equal(new[] { "H_MixedTable" }, mixedRoot.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray());
+            Assert.Equal(2, mixedRoot.GetProperty("rowCount").GetInt32());
+            Assert.Equal(new[] { "H_MixedTable", "ScreenVar" }, mixedRoot.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray());
             string[] mixedRows = DataRows(ReadStrictGbkLines(mixedOut));
-            Assert.Single(mixedRows);
+            Assert.Equal(2, mixedRows.Length);
             Assert.StartsWith("\"hMixed\",", mixedRows[0]);
+            Assert.StartsWith("\"sVar\",", mixedRows[1]);
+
+            string prefixOutDir = NewOutDir(tempRoot, "mixed_folder_prefix");
+            string prefixOut = Path.Combine(prefixOutDir, "prefix.csv");
+            var rPrefix = RunCli("autoshop_export_hmi_variables", new { projectPath = mixedHcp, folderName = "MixedFolder", tablePrefix = "H_", outputPath = prefixOut, addressSync = "never", overwrite = false });
+            Assert.True(rPrefix.ExitCode == 0, rPrefix.Stdout + "\n" + rPrefix.Stderr);
+            JsonElement prefixRoot = Json(rPrefix.Stdout);
+            Assert.True(prefixRoot.GetProperty("ok").GetBoolean(), rPrefix.Stdout);
+            Assert.Equal(1, prefixRoot.GetProperty("rowCount").GetInt32());
+            Assert.Equal(new[] { "H_MixedTable" }, prefixRoot.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray());
+            Assert.Single(DataRows(ReadStrictGbkLines(prefixOut)));
+
+            string noMatchOutDir = NewOutDir(tempRoot, "mixed_folder_nomatch");
+            string noMatchOut = Path.Combine(noMatchOutDir, "nomatch.csv");
+            var rNoMatch = RunCli("autoshop_export_hmi_variables", new { projectPath = mixedHcp, folderName = "MixedFolder", tablePrefix = "NoSuchPrefix", outputPath = noMatchOut, addressSync = "never", overwrite = false });
+            Assert.False(File.Exists(noMatchOut));
+            string noMatchText = rNoMatch.Stdout + "\n" + rNoMatch.Stderr;
+            Assert.Contains("NoSuchPrefix", noMatchText);
+            Assert.Contains("H_MixedTable", noMatchText);
+            Assert.Contains("ScreenVar", noMatchText);
+            if (rNoMatch.ExitCode == 0)
+                Assert.False(Json(rNoMatch.Stdout).GetProperty("ok").GetBoolean());
+
+            // allTables=true exports every project global variable table (MainVar + all .gvt tables in HCP),
+            // including tables in folders with arbitrary names, equivalent to native "全部变量" root UserVar.
+            string allOutDir = NewOutDir(tempRoot, "all_tables");
+            string allOut = Path.Combine(allOutDir, "all.csv");
+            var rAll = RunCli("autoshop_export_hmi_variables", new { projectPath = mixedHcp, allTables = true, outputPath = allOut, addressSync = "never", overwrite = false });
+            Assert.True(rAll.ExitCode == 0, rAll.Stdout + "\n" + rAll.Stderr);
+            JsonElement allRoot = Json(rAll.Stdout);
+            Assert.True(allRoot.GetProperty("ok").GetBoolean(), rAll.Stdout);
+            Assert.Equal(64, allRoot.GetProperty("rowCount").GetInt32());
+            string[] allTablesUsed = allRoot.GetProperty("tablesUsed").EnumerateArray().Select(e => e.GetString()!).ToArray();
+            Assert.Contains("MainVar", allTablesUsed);
+            Assert.Contains("H_MixedTable", allTablesUsed);
+            Assert.Contains("ScreenVar", allTablesUsed);
+            string[] allRows = DataRows(ReadStrictGbkLines(allOut));
+            Assert.Equal(64, allRows.Length);
+            Assert.Contains(allRows, row => row.StartsWith("\"hMixed\",", StringComparison.Ordinal));
+            Assert.Contains(allRows, row => row.StartsWith("\"sVar\",", StringComparison.Ordinal));
+
+            string allConflictOut = Path.Combine(NewOutDir(tempRoot, "all_tables_conflict"), "all_conflict.csv");
+            var rAllConflict = RunCli("autoshop_export_hmi_variables", new { projectPath = mixedHcp, allTables = true, folderName = "MixedFolder", outputPath = allConflictOut, addressSync = "never", overwrite = false });
+            Assert.False(File.Exists(allConflictOut));
+            if (rAllConflict.ExitCode == 0)
+                Assert.False(Json(rAllConflict.Stdout).GetProperty("ok").GetBoolean());
 
             // D2: empty selected table with an existing address map -> success with 0 data rows (not ADDR_MAP_MISSING).
             string emptyHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_empty_table");

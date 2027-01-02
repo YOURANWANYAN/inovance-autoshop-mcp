@@ -989,7 +989,6 @@ public static class ReviewRuleIds
     public const string VarAddrDuplicate = "VAR_ADDR_DUPLICATE";
     public const string VarAddrOverlap = "VAR_ADDR_OVERLAP";
     public const string FolderMismatch = "FOLDER_MISMATCH";
-    public const string HmiUnexpectedTable = "HMI_UNEXPECTED_TABLE";
     public const string ExpansionDuplicate = "EXPANSION_DUPLICATE";
     public const string ExpansionAddrConflict = "EXPANSION_ADDR_CONFLICT";
     public const string PouNameDuplicate = "POU_NAME_DUPLICATE";
@@ -999,7 +998,7 @@ public static class ReviewRuleIds
     {
         MultiWrite, UndefinedVariable, UndefinedFb, UndefinedMember, CallArgMismatch,
         AxisMismatch, AxisOutOfRange, VarAddrDuplicate, VarAddrOverlap,
-        FolderMismatch, HmiUnexpectedTable, ExpansionDuplicate, ExpansionAddrConflict,
+        FolderMismatch, ExpansionDuplicate, ExpansionAddrConflict,
         PouNameDuplicate, PouNodeInvalid
     };
 }
@@ -1227,7 +1226,6 @@ public static class ProjectReviewRules
         if (On(ReviewRuleIds.VarAddrDuplicate) || On(ReviewRuleIds.VarAddrOverlap))
             CheckVariableAddresses(model, findings, On(ReviewRuleIds.VarAddrDuplicate), On(ReviewRuleIds.VarAddrOverlap));
         if (On(ReviewRuleIds.FolderMismatch)) CheckFolderMapping(model, findings);
-        if (On(ReviewRuleIds.HmiUnexpectedTable)) CheckHmiFolders(model, findings);
         if (On(ReviewRuleIds.ExpansionDuplicate) || On(ReviewRuleIds.ExpansionAddrConflict))
             CheckExpansion(model, findings, On(ReviewRuleIds.ExpansionDuplicate), On(ReviewRuleIds.ExpansionAddrConflict));
         if (On(ReviewRuleIds.PouNameDuplicate)) CheckPouNameDuplicates(model, findings);
@@ -1897,29 +1895,6 @@ public static class ProjectReviewRules
                 Snippet = $"{table}.gvt",
                 Message = $"Variable table '{table}.gvt' exists on disk but is not assigned to any folder in folder.txt."
             });
-        }
-    }
-
-    private static void CheckHmiFolders(ProjectModel model, List<ReviewFinding> findings)
-    {
-        foreach (var kv in model.FolderMap)
-        {
-            bool isHmiFolder = kv.Key.Contains("HMI", StringComparison.OrdinalIgnoreCase) ||
-                               kv.Key.Contains("触摸屏", StringComparison.OrdinalIgnoreCase);
-            if (!isHmiFolder) continue;
-            foreach (string table in kv.Value)
-            {
-                if (table.StartsWith("H_", StringComparison.OrdinalIgnoreCase)) continue;
-                findings.Add(new ReviewFinding
-                {
-                    RuleId = ReviewRuleIds.HmiUnexpectedTable,
-                    Severity = "warning",
-                    Location = $"folder.txt / {kv.Key}",
-                    File = "folder.txt",
-                    Snippet = $"FOLDER {kv.Key} -> FILE {table}.gvt",
-                    Message = $"HMI folder '{kv.Key}' contains table '{table}' which does not follow the expected 'H_*' HMI table naming; it may be exported to the HMI by mistake."
-                });
-            }
         }
     }
 

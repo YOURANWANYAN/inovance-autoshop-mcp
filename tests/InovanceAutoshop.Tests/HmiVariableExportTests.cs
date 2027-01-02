@@ -34,10 +34,28 @@ public class HmiVariableExportUnitTests
     }
 
     [Fact]
-    public void SelectFolderHmiTables_ExportsOnlyHStarTables()
+    public void SelectFolderTables_DefaultsToAllTables_AndOptionalPrefixFilters()
     {
-        var selected = HmiVariableExportRules.SelectFolderHmiTables(new[] { "H_TouchVar", "G_InternalVar", "EN_枚举", "h_LowerCase", "H_IO" });
-        Assert.Equal(new[] { "H_TouchVar", "h_LowerCase", "H_IO" }, selected);
+        string[] tables = { "H_TouchVar", "G_InternalVar", "EN_枚举", "MainVar", "h_LowerCase" };
+        Assert.Equal(tables, HmiVariableExportRules.SelectFolderTables(tables));
+        Assert.Equal(tables, HmiVariableExportRules.SelectFolderTables(tables, ""));
+        Assert.Equal(tables, HmiVariableExportRules.SelectFolderTables(tables, "   "));
+        Assert.Equal(new[] { "H_TouchVar", "h_LowerCase" }, HmiVariableExportRules.SelectFolderTables(tables, "H_"));
+        Assert.Equal(new[] { "H_TouchVar", "h_LowerCase" }, HmiVariableExportRules.SelectFolderTables(tables, "h_"));
+        Assert.Equal(new[] { "G_InternalVar" }, HmiVariableExportRules.SelectFolderTables(tables, "G_"));
+        Assert.Empty(HmiVariableExportRules.SelectFolderTables(tables, "NoSuchPrefix"));
+    }
+
+    [Fact]
+    public void FolderTxtOrderedVarTables_FollowsNativeRootThenFolderOrderAndDeduplicates()
+    {
+        const string folderTxt =
+            "AutoShop\r\n\t2\r\nPROG\r\nROOT\r\n\tFILE\tMAIN.LD\r\nVAR\r\nROOT\r\n" +
+            "\tFILE\tRootA.gvt\r\n\tFILE\tMainVar.gvt\r\n\tFOLDER\tF1\r\n\t\tFILE\tH_One.gvt\r\n\t\tFILE\tG_Two.gvt\r\n" +
+            "\tFOLDER\tF2\r\n\t\tFILE\tG_Two.gvt\r\n\t\tFILE\tScreenVar.gvt\r\n\tFILE\tNotVar.txt\r\nFB\r\n\tFILE\tFB_Demo.FB\r\n";
+        List<string> tables = HmiVariableExportRules.ParseFolderTxtOrderedVarTablesText(folderTxt, out bool sawVar);
+        Assert.True(sawVar);
+        Assert.Equal(new[] { "RootA", "MainVar", "H_One", "G_Two", "ScreenVar" }, tables);
     }
 
     [Fact]

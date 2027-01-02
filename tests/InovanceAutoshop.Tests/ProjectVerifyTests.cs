@@ -643,7 +643,7 @@ public class ProjectVerifyPureTests
             ReviewRuleIds.MultiWrite, ReviewRuleIds.UndefinedVariable, ReviewRuleIds.UndefinedFb,
             ReviewRuleIds.UndefinedMember, ReviewRuleIds.CallArgMismatch, ReviewRuleIds.AxisMismatch,
             ReviewRuleIds.AxisOutOfRange, ReviewRuleIds.VarAddrDuplicate, ReviewRuleIds.VarAddrOverlap,
-            ReviewRuleIds.FolderMismatch, ReviewRuleIds.HmiUnexpectedTable, ReviewRuleIds.ExpansionDuplicate,
+            ReviewRuleIds.FolderMismatch, ReviewRuleIds.ExpansionDuplicate,
             ReviewRuleIds.ExpansionAddrConflict
         })
         {
@@ -691,10 +691,10 @@ public class ProjectVerifyPureTests
         Assert.Contains(byRule[ReviewRuleIds.VarAddrOverlap], f => f.Message.Contains("g_diWide") && f.Message.Contains("g_iNarrow"));
         Assert.Contains(byRule[ReviewRuleIds.ExpansionAddrConflict], f => f.Message.Contains("g_arDup") && f.Message.Contains("g_iOver"));
 
-        // Folder mapping + HMI folder content.
+        // Folder mapping only; no naming-convention warning for arbitrary table names in HMI folders.
         Assert.Contains(byRule[ReviewRuleIds.FolderMismatch], f => f.Message.Contains("H_Missing") && f.Message.Contains("does not exist"));
         Assert.Contains(byRule[ReviewRuleIds.FolderMismatch], f => f.Message.Contains("more than one folder"));
-        Assert.Contains(byRule[ReviewRuleIds.HmiUnexpectedTable], f => f.Snippet.Contains("G_Internal") && f.Location.Contains("FU002触摸屏变量"));
+        Assert.DoesNotContain(findings, f => f.RuleId == "HMI_UNEXPECTED_TABLE");
 
         // Struct expansion duplicate member name.
         Assert.Contains(byRule[ReviewRuleIds.ExpansionDuplicate], f => f.Message.Contains("g_stDup.rX", StringComparison.OrdinalIgnoreCase));
@@ -713,8 +713,8 @@ public class ProjectVerifyPureTests
         Assert.NotEmpty(onlyMulti);
         Assert.All(onlyMulti, f => Assert.Equal(ReviewRuleIds.MultiWrite, f.RuleId));
 
-        List<ReviewFinding> none = ProjectReviewRules.Analyze(model, new[] { ReviewRuleIds.HmiUnexpectedTable });
-        Assert.All(none, f => Assert.Equal(ReviewRuleIds.HmiUnexpectedTable, f.RuleId));
+        List<ReviewFinding> none = ProjectReviewRules.Analyze(model, new[] { "HMI_UNEXPECTED_TABLE" });
+        Assert.Empty(none);
 
         string after = JsonSerializer.Serialize(SemanticSnapshotBuilder.FromModel(model).Items.Select(i => new { i.Scope, i.Key, i.Kind, i.Fields }));
         Assert.Equal(before, after); // analysis is read-only
