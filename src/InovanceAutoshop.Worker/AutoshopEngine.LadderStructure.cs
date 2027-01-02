@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using InovanceAutoshop.Worker.LadderStructure;
+using static InovanceAutoshop.Worker.NativeInterop;
 
 namespace InovanceAutoshop.Worker;
 
@@ -445,12 +446,49 @@ partial class AutoshopEngine
             return FailPou(identity, LadderStructureErrorCodes.FormatUnsupported, "文件哈希读取失败：" + ex.Message, findings, unverified);
         }
 
+        bool isFbOrFc = classification.Kind is "FB" or "FC";
+        IntPtr pLd = IntPtr.Zero;
+        if (isFbOrFc)
+        {
+            // H530 LD FB/FC files are CH530UDTypeData envelopes (interface variables + embedded program
+            // archive), not raw CLDData archives: CreateLDData + BaseDataOpen fails on them. Resolve the
+            // wrapper through the native project session (same path as read_pou / upsert) and borrow the
+            // embedded CLDData pointer at pInner+0x6C when editType (pInner+0x70) is 0 (LD).
+            bool isFc = classification.Kind == "FC";
+            pLd = ResolveEmbeddedLdDataFromUd(rec.Caption, isFc, out int editType, out string? resolveError);
+            if (pLd == IntPtr.Zero && editType < 0)
+            {
+                return FailPou(identity, LadderStructureErrorCodes.OpenFailed,
+                    $"{(isFc ? "LoadFC" : "LoadFB")} 解析 CH530UDTypeData 失败：{resolveError}",
+                    findings, unverified, fileSha, new LdIlInfo("unavailable", null, null));
+            }
+            var effective = LdPouClassifier.ApplyNativeEditType(classification, editType);
+            if (!effective.IsLadder)
+            {
+                var actualIdentity = identity with { Language = effective.Language, Kind = effective.Kind };
+                return LdStructureMapper.MapPou(
+                    actualIdentity, fileSha, new LdIlInfo("unavailable", null, null), null,
+                    includeRawElements,
+                    new[] { $"原生 CH530UDTypeData 的 editType={editType} 表明该 {effective.Kind} 实际为 {effective.Language} 语言，不产出 LD 结构快照。" },
+                    baseUnverified,
+                    effective.ErrorCode,
+                    $"POU '{rec.FileName}' 实际为 {effective.Language} {effective.Kind}，不是梯形图。");
+            }
+            if (pLd == IntPtr.Zero)
+            {
+                return FailPou(identity, LadderStructureErrorCodes.OpenFailed,
+                    $"CH530UDTypeData 内嵌 LDData 为空（pInner+0x6C=0）：{fullPath}",
+                    findings, unverified, fileSha, new LdIlInfo("unavailable", null, null));
+            }
+            findings.Add("FB/FC 通过原生工程会话的 CH530UDTypeData 包装对象读取内嵌 LDData（pInner+0x6C），未直接对 .FB/.FC 文件调用 BaseDataOpen。");
+        }
+
         // IL linkage: decompile failure is a warning/unavailable field, it never blocks the element snapshot.
         string il;
         LdIlInfo ilInfo;
         try
         {
-            il = DecompileLdToIl(session!, fullPath);
+            il = isFbOrFc ? DecompileLdDataToIl(session!, pLd) : DecompileLdToIl(session!, fullPath);
             if (string.IsNullOrEmpty(il))
             {
                 ilInfo = new LdIlInfo("unavailable", null, null);
@@ -470,12 +508,14 @@ partial class AutoshopEngine
             il = "";
         }
 
-        IntPtr pLd = IntPtr.Zero;
         try
         {
-            pLd = CreateLDData();
-            if (!BaseDataOpen(pLd, fullPath))
-                return FailPou(identity, LadderStructureErrorCodes.OpenFailed, $"BaseDataOpen 打开失败：{fullPath}", findings, unverified, fileSha, ilInfo);
+            if (!isFbOrFc)
+            {
+                pLd = CreateLDData();
+                if (!BaseDataOpen(pLd, fullPath))
+                    return FailPou(identity, LadderStructureErrorCodes.OpenFailed, $"BaseDataOpen 打开失败：{fullPath}", findings, unverified, fileSha, ilInfo);
+            }
 
             var raw = BuildReadOnlySnapshot(pLd, env!, il, out string? traverseWarning);
             if (traverseWarning != null) findings.Add(traverseWarning);
@@ -504,6 +544,75 @@ partial class AutoshopEngine
         return LdStructureMapper.MapPou(
             identity, fileSha, il ?? new LdIlInfo("unavailable", null, null), null,
             false, findings, unverified, errorCode, error);
+    }
+
+    /// <summary>
+    /// Resolve an existing H530 LD FB/FC through the native project session. The native wrapper
+    /// CH530UDTypeData (IH530SysResMgr::LoadFB / LoadFC / GetUDDataByName) owns the interface variable
+    /// table and an embedded program object at pUd+0x38 (CH530FBType / CH530FCType). For editType == 0
+    /// (LD) the embedded CLDData pointer lives at pInner+0x6C and already contains the deserialized
+    /// ladder elements; editType != 0 means the POU is actually ST despite an HCP FileType 45/46 record.
+    /// </summary>
+    private unsafe IntPtr ResolveEmbeddedLdDataFromUd(string caption, bool isFc, out int editType, out string? error)
+    {
+        editType = -1;
+        error = null;
+        if (string.IsNullOrWhiteSpace(caption))
+        {
+            error = "POU 名称为空，无法调用 LoadFB/LoadFC。";
+            return IntPtr.Zero;
+        }
+
+        IntPtr pUd = FnGetUdDataByName != null
+            ? FnGetUdDataByName(MakeByValCStringW(caption), 0)
+            : IntPtr.Zero;
+        if (pUd == IntPtr.Zero)
+        {
+            if (isFc)
+            {
+                if (_fnLoadFC == null)
+                {
+                    error = "InterfaceMgr.dll 未导出 IH530SysResMgr::LoadFC。";
+                    return IntPtr.Zero;
+                }
+                pUd = _fnLoadFC(MakeByValCStringW(caption));
+            }
+            else
+            {
+                if (_fnLoadFB == null)
+                {
+                    error = "InterfaceMgr.dll 未导出 IH530SysResMgr::LoadFB。";
+                    return IntPtr.Zero;
+                }
+                pUd = _fnLoadFB(MakeByValCStringW(caption));
+            }
+        }
+
+        if (pUd == IntPtr.Zero)
+        {
+            error = $"Load{(isFc ? "FC" : "FB")} 返回空对象（{caption}）。";
+            return IntPtr.Zero;
+        }
+
+        IntPtr pInner = Marshal.ReadIntPtr(pUd, 0x38);
+        if (pInner == IntPtr.Zero)
+        {
+            error = $"CH530UDTypeData 内嵌程序对象为空（pUd+0x38=0，{caption}）。";
+            return IntPtr.Zero;
+        }
+
+        editType = Marshal.ReadInt32(pInner, 0x70);
+        if (editType != 0)
+            return IntPtr.Zero; // ST-language FB/FC: not a ladder POU.
+
+        return Marshal.ReadIntPtr(pInner, 0x6C);
+    }
+
+    private unsafe string DecompileLdDataToIl(NativeProjectSession session, IntPtr pLd)
+    {
+        IntPtr pIlOut = CreateILData();
+        var fnConvLdToIl = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, IntPtr, int>)GetVSlot(session.Converter, 17);
+        return fnConvLdToIl(session.Converter, pLd, pIlOut) != 0 ? TextDataGetText(pIlOut) : "";
     }
 
     /// <summary>

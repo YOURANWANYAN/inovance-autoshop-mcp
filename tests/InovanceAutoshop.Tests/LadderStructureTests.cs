@@ -66,6 +66,33 @@ public class LadderStructureTests
         Assert.Equal(errorCode, c.ErrorCode);
     }
 
+    [Fact]
+    public void ApplyNativeEditType_StWrapperDowngradesLdFbFc_ToNotLadder()
+    {
+        var ldFb = LdPouClassifier.Classify(45, 7, "FB_Axis.FB");
+        var ldFc = LdPouClassifier.Classify(46, 8, "FC_Scale.FC");
+
+        var stFb = LdPouClassifier.ApplyNativeEditType(ldFb, 1);
+        Assert.Equal("ST", stFb.Language);
+        Assert.Equal("FB", stFb.Kind);
+        Assert.False(stFb.IsLadder);
+        Assert.Equal(LadderStructureErrorCodes.NotLadder, stFb.ErrorCode);
+
+        var stFc = LdPouClassifier.ApplyNativeEditType(ldFc, 1);
+        Assert.Equal("ST", stFc.Language);
+        Assert.Equal("FC", stFc.Kind);
+        Assert.False(stFc.IsLadder);
+        Assert.Equal(LadderStructureErrorCodes.NotLadder, stFc.ErrorCode);
+
+        // editType 0 means LD: the HCP-derived classification must stay unchanged.
+        Assert.Equal(ldFb, LdPouClassifier.ApplyNativeEditType(ldFb, 0));
+        Assert.Equal(ldFc, LdPouClassifier.ApplyNativeEditType(ldFc, 0));
+
+        // Non-FB/FC records are never touched by the FB/FC wrapper editType rule.
+        var sbrLd = LdPouClassifier.Classify(1, 1, "SBR_X.LD");
+        Assert.Equal(sbrLd, LdPouClassifier.ApplyNativeEditType(sbrLd, 1));
+    }
+
     // ------------------------------------------------------------- STB field preservation
 
     [Fact]

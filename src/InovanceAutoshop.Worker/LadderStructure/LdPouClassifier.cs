@@ -48,6 +48,19 @@ public static class LdPouClassifier
         }
     }
 
+    /// <summary>
+    /// HCP FileType 45/46 records are LD FB/FC on standard projects, but the authoritative runtime
+    /// language is stored inside the CH530UDTypeData wrapper (<c>pInner+0x70</c>: 0 = LD, non-zero = ST).
+    /// If the native wrapper reports ST, downgrade the record to a non-ladder diagnostic instead of
+    /// trying to open the envelope as a raw LD archive.
+    /// </summary>
+    public static LdPouClassification ApplyNativeEditType(LdPouClassification basis, int editType)
+    {
+        if (basis.Kind is "FB" or "FC" && basis.IsLadder && editType != 0)
+            return new LdPouClassification("ST", basis.Kind, false, LadderStructureErrorCodes.NotLadder);
+        return basis;
+    }
+
     private static string ProgTypeKind(int progType) =>
         progType == 0 ? "MAIN" : progType == 2 ? "INT" : "SBR";
 }

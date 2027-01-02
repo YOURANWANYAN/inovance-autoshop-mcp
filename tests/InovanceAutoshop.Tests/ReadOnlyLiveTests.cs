@@ -134,10 +134,10 @@ public class ReadOnlyLiveTests
             "read_ladder_structure changed the source tree: " + string.Join("; ", changed.Take(10)));
     }
 
-    // ------------------------------------------------------------ LD-A: LD FB/FC status pin
+    // ------------------------------------------------------------ LD-A: LD FB/FC embedded LD support
 
     [SkippableFact]
-    public void Live_ReadLadderStructure_LdFbFc_PinsOpenFailed_GatedByEnvVars()
+    public void Live_ReadLadderStructure_LdFbFc_ReadsEmbeddedLd_GatedByEnvVars()
     {
         string? project = Env(ProjectEnv);
         string? pousRaw = Env("AUTOSHOP_LD_STRUCTURE_E2E_FBPOUS");
@@ -151,44 +151,60 @@ public class ReadOnlyLiveTests
         List<string> changed = new();
         try
         {
-            var (exit, stdout, stderr) = McpTestHost.RunCliTool("autoshop_read_ladder_structure", new
+            using JsonDocument doc = RunOk("autoshop_read_ladder_structure", new
             {
                 projectPath = project,
                 pouNames = requested,
                 includeRawElements = false
             });
-            Assert.True(exit == 1, $"expected CLI exit 1 because ok=false, got {exit}. stderr: {stderr}");
-            using JsonDocument doc = JsonDocument.Parse(stdout);
             JsonElement root = doc.RootElement;
 
-            // Current observed fact (do not narrow external wording): LD FB/LD FC files fail to open via
-            // CreateLDData + BaseDataOpen with E_OPEN_FAILED. If this ever starts succeeding, this pin
-            // test is expected to fail and must be updated together with the documented support status.
-            Assert.False(root.GetProperty("ok").GetBoolean());
-            Assert.Equal("partial", root.GetProperty("status").GetString());
+            // LD FB/FC (.FB/.FC, HCP FileType 45/46) are CH530UDTypeData envelopes: the tool must
+            // resolve the embedded CLDData through LoadFB/LoadFC (editType == 0) rather than raw BaseDataOpen.
+            Assert.True(root.GetProperty("ok").GetBoolean());
             Assert.True(root.GetProperty("read_only").GetBoolean());
+            Assert.Equal("ok", root.GetProperty("status").GetString());
 
             JsonElement summary = root.GetProperty("summary");
             var pous = root.GetProperty("pous").EnumerateArray().ToList();
             Assert.Equal(requested.Length, summary.GetProperty("pouCount").GetInt32());
             Assert.Equal(requested.Length, pous.Count);
-            Assert.Equal(0, summary.GetProperty("okCount").GetInt32());
-            Assert.Equal(requested.Length, summary.GetProperty("errorCount").GetInt32());
+            Assert.Equal(0, summary.GetProperty("errorCount").GetInt32());
+            Assert.Equal(0, summary.GetProperty("notFoundCount").GetInt32());
+            Assert.Equal(0, summary.GetProperty("notLadderCount").GetInt32());
 
             foreach (string req in requested)
             {
                 Assert.Contains(pous, p => MatchesRequested(p.GetProperty("identity"), req));
             }
+
+            int okCount = 0, emptyCount = 0;
             foreach (JsonElement p in pous)
             {
-                string name = p.GetProperty("identity").GetProperty("name").GetString() ?? "";
-                Assert.Equal("failed", p.GetProperty("status").GetString());
-                Assert.Equal("E_OPEN_FAILED", p.GetProperty("errorCode").GetString());
-                Assert.Contains("BaseDataOpen", p.GetProperty("error").GetString() ?? "");
-                Assert.Equal(0, p.GetProperty("elements").GetArrayLength());
-                Assert.Equal("unavailable", p.GetProperty("il").GetProperty("status").GetString());
-                Assert.False(string.IsNullOrWhiteSpace(name));
+                string status = p.GetProperty("status").GetString() ?? "";
+                if (status == "ok")
+                {
+                    okCount++;
+                    Assert.True(p.GetProperty("elements").GetArrayLength() > 0, "ok FB/FC must expose elements");
+                    Assert.True(p.GetProperty("connectorCount").GetInt32() > 0);
+                    Assert.Equal("ok", p.GetProperty("il").GetProperty("status").GetString());
+                    Assert.True(p.GetProperty("il").GetProperty("length").GetInt32() > 0);
+                }
+                else if (status == "empty")
+                {
+                    emptyCount++;
+                    Assert.Equal("E_LADDER_EMPTY_POU", p.GetProperty("errorCode").GetString());
+                    Assert.Equal(0, p.GetProperty("elements").GetArrayLength());
+                }
+                else
+                {
+                    Assert.Fail($"Unexpected FB/FC POU status '{status}' for {p.GetProperty("identity").GetProperty("name").GetString()}.");
+                }
             }
+
+            Assert.True(okCount >= 1, "at least one LD FB/FC POU must be readable");
+            Assert.Equal(okCount, summary.GetProperty("okCount").GetInt32());
+            Assert.Equal(emptyCount, summary.GetProperty("emptyCount").GetInt32());
         }
         finally
         {
