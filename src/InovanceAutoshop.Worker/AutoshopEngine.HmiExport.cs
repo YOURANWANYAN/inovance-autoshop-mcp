@@ -470,7 +470,7 @@ public sealed unsafe partial class AutoshopEngine
         HmiTypeSpec spec = HmiVariableExportRules.ParseTypeSpec(typeStr);
         if (!spec.Valid)
         {
-            st.FatalIssues.Add(("UNSUPPORTED_TYPE", $"Unsupported or multi-dimensional type '{typeStr}' on {table}.{name}."));
+            st.FatalIssues.Add(("UNSUPPORTED_TYPE", $"Unsupported or unparseable type '{typeStr}' on {table}.{name}."));
             return;
         }
 

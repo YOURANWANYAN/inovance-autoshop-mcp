@@ -290,16 +290,21 @@ public static class HcpProjectXml
         fileName ??= "";
         string ts = FormatTimestamp();
         string requestedStem = Path.GetFileNameWithoutExtension(fileName);
-        bool isMainRequest = string.Equals(caption.Trim(), "MAIN", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(requestedStem, "MAIN", StringComparison.OrdinalIgnoreCase);
+        // 只有主程序/SBR 路径（LD/ST 的 MAIN）可以按主程序身份命中 ProgType=0 节点；
+        // FB/FC/INT/STRUCT/VAR/ENUM/LIB 等名为 MAIN 的请求不得劫持既有主程序节点。
+        bool isMainProgramWrite =
+            (fileType == 1 || fileType == 80) &&
+            (progType == 0 || progType == 1) &&
+            (string.Equals(caption.Trim(), "MAIN", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(requestedStem, "MAIN", StringComparison.OrdinalIgnoreCase));
 
         XElement? existing = root.Elements("file").FirstOrDefault(e =>
             string.Equals(e.Element("FileName")?.Value?.Trim(), fileName, StringComparison.OrdinalIgnoreCase) ||
             (ParseInt(e.Element("FileType")?.Value, -1) == fileType &&
              !string.IsNullOrEmpty(caption) &&
              string.Equals(e.Element("Caption")?.Value?.Trim(), caption, StringComparison.OrdinalIgnoreCase)) ||
-            // 主程序节点可能以 MAIN.LD(FileType=1) 存在；按主程序身份匹配，避免再追加第二个 MAIN.ST。
-            (isMainRequest && ParseInt(e.Element("ProgType")?.Value, 3) == 0));
+            // 主程序节点可能以 MAIN.LD(FileType=1) 存在；仅主程序/SBR 写入按主程序身份匹配，避免再追加第二个 MAIN.ST。
+            (isMainProgramWrite && ParseInt(e.Element("ProgType")?.Value, 3) == 0));
 
         if (existing == null && IsPouFileName(fileName) && !string.IsNullOrWhiteSpace(caption))
         {

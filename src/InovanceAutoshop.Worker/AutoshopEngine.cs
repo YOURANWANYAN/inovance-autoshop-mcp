@@ -1355,9 +1355,9 @@ public sealed unsafe partial class AutoshopEngine
         string stFile = stem + ".ST";
         string stPath = Path.Combine(ws.ProjectDir, stFile);
         string? beforeSha256 = ComputePouFileSha256OrNull(stPath);
-        HcpFileRecord? priorMain = pouKind == "SBR"
-            ? HcpProjectXml.GetFileRecords(doc).FirstOrDefault(r => r.ProgType == 0 &&
-                string.Equals(r.Caption, "MAIN", StringComparison.OrdinalIgnoreCase))
+        HcpFileRecord? priorMain = pouKind == "SBR" &&
+            string.Equals(stem, "MAIN", StringComparison.OrdinalIgnoreCase)
+            ? HcpProjectXml.GetFileRecords(doc).FirstOrDefault(r => r.ProgType == 0)
             : null;
         string? priorMainSha256 = priorMain != null &&
             !string.Equals(priorMain.FileName, stFile, StringComparison.OrdinalIgnoreCase)

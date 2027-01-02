@@ -23,6 +23,82 @@ public class PouNodeAndLockGuardTests
         Assert.Single(doc.Root.Elements("file"), e => e.Element("ProgType")?.Value == "0");
     }
 
+    [Theory]
+    [InlineData(81, 7, "MAIN.FB")]
+    [InlineData(82, 8, "MAIN.FC")]
+    [InlineData(80, 2, "MAIN.ST")]
+    public void UpsertFileNode_FbFcIntNamedMain_ThrowsPouNameConflictAndPreservesMainNode(int fileType, int progType, string fileName)
+    {
+        var doc = new XDocument(new XElement("Project",
+            HcpProjectXml.MakeFileNode(1, 1, 0, "MAIN", "MAIN.LD", 0),
+            HcpProjectXml.MakeFileNode(2, 1, 1, "SBR_A", "SBR_A.LD", 1)));
+
+        ToolErrorException ex = Assert.Throws<ToolErrorException>(() =>
+            HcpProjectXml.UpsertFileNode(doc, fileType, progType, "MAIN", fileName, explicitPouId: -1));
+
+        Assert.Equal(TransactionCodes.PouNameConflict, ex.Code);
+        Assert.Contains("POU_NAME_CONFLICT", ex.Message);
+        Assert.Equal(2, doc.Root!.Elements("file").Count());
+        XElement main = doc.Root.Elements("file").Single(e => e.Attribute("id")?.Value == "1");
+        Assert.Equal("1", main.Element("FileType")?.Value);
+        Assert.Equal("0", main.Element("ProgType")?.Value);
+        Assert.Equal("MAIN.LD", main.Element("FileName")?.Value);
+        Assert.Single(doc.Root.Elements("file"), e => e.Element("ProgType")?.Value == "0");
+    }
+
+    [Fact]
+    public void UpsertFileNode_StructNamedMain_DoesNotHijackMainNode()
+    {
+        var doc = new XDocument(new XElement("Project",
+            HcpProjectXml.MakeFileNode(1, 1, 0, "MAIN", "MAIN.LD", 0)));
+
+        HcpFileRecord rec = HcpProjectXml.UpsertFileNode(doc, fileType: 31, progType: 3, caption: "MAIN", fileName: "MAIN.stru", explicitPouId: -1);
+
+        Assert.NotEqual(1, rec.Id);
+        Assert.Equal(31, rec.FileType);
+        Assert.Equal(3, rec.ProgType);
+        XElement main = doc.Root!.Elements("file").Single(e => e.Attribute("id")?.Value == "1");
+        Assert.Equal("1", main.Element("FileType")?.Value);
+        Assert.Equal("0", main.Element("ProgType")?.Value);
+        Assert.Equal("MAIN.LD", main.Element("FileName")?.Value);
+        Assert.Equal(2, doc.Root.Elements("file").Count());
+        Assert.Single(doc.Root.Elements("file"), e => e.Element("ProgType")?.Value == "0");
+    }
+
+    [Fact]
+    public void UpsertFileNode_FbNamedMain_WithNonMainCaptionMainNode_AddsFbWithoutChangingMain()
+    {
+        var doc = new XDocument(new XElement("Project",
+            HcpProjectXml.MakeFileNode(1, 1, 0, "主程序", "主程序.LD", 0)));
+
+        HcpFileRecord rec = HcpProjectXml.UpsertFileNode(doc, fileType: 81, progType: 7, caption: "MAIN", fileName: "MAIN.FB", explicitPouId: -1);
+
+        Assert.NotEqual(1, rec.Id);
+        XElement main = doc.Root!.Elements("file").Single(e => e.Attribute("id")?.Value == "1");
+        Assert.Equal("1", main.Element("FileType")?.Value);
+        Assert.Equal("0", main.Element("ProgType")?.Value);
+        Assert.Equal("主程序", main.Element("Caption")?.Value);
+        Assert.Equal("主程序.LD", main.Element("FileName")?.Value);
+        Assert.Equal(2, doc.Root.Elements("file").Count());
+        Assert.Single(doc.Root.Elements("file"), e => e.Element("ProgType")?.Value == "0");
+    }
+
+    [Fact]
+    public void UpsertFileNode_SbrNamedMain_ReusesMainNodeEvenWhenCaptionDiffers()
+    {
+        var doc = new XDocument(new XElement("Project",
+            HcpProjectXml.MakeFileNode(1, 1, 0, "主程序", "主程序.LD", 0)));
+
+        HcpFileRecord rec = HcpProjectXml.UpsertFileNode(doc, fileType: 80, progType: 1, caption: "MAIN", fileName: "MAIN.ST");
+
+        Assert.Equal(1, rec.Id);
+        Assert.Equal(80, rec.FileType);
+        Assert.Equal(0, rec.ProgType);
+        Assert.Equal("MAIN.ST", rec.FileName);
+        Assert.Single(doc.Root!.Elements("file"));
+        Assert.Equal("0", doc.Root.Elements("file").Single().Element("ProgType")?.Value);
+    }
+
     [Fact]
     public void UpsertFileNode_DuplicatePouNameAcrossFileTypes_ThrowsPouNameConflict()
     {

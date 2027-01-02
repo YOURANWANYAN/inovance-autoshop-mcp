@@ -6,7 +6,8 @@ Argument files for the two-step transactional edit flow. Replace `projectPath`,
 ```bash
 # 1. Prepare a plan: operations are replayed on a private staging clone only.
 #    Returns planId, baselineFingerprint, backupId/backupPath, expectedChangedFiles,
-#    semanticChanges (model-level diff) and compilation (when compile=true).
+#    semanticChanges (model-level diff; available=false with reason for convert-only plans)
+#    and compilation (when compile=true).
 inovance-autoshop-mcp cli autoshop_prepare_edit @examples/transaction/prepare_edit.json
 
 # 2. Apply the plan: lock -> baseline check -> replay -> compare with the plan ->
