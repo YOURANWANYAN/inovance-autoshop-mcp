@@ -50,6 +50,11 @@ public class LadderStructureTests
     [InlineData(81, 7, "FB_Step.FB", "ST", "FB", false, LadderStructureErrorCodes.NotLadder)]
     [InlineData(82, 8, "FC_Lin.FC", "ST", "FC", false, LadderStructureErrorCodes.NotLadder)]
     [InlineData(1, 0, "MAIN.ST", "LD", "MAIN", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(1, 1, "sbr_lower.ld", "LD", "SBR", true, null)]
+    [InlineData(1, 0, "SBR_WrongExt.FB", "LD", "MAIN", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(45, 0, "FB_Axis.st", "LD", "FB", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(46, 0, "FC_Scale.fb", "LD", "FC", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(80, 0, "MAIN.ST", "ST", "SBR", false, LadderStructureErrorCodes.NotLadder)]
     [InlineData(99, 0, "X.LD", "UNKNOWN", "UNKNOWN", false, LadderStructureErrorCodes.NotLadder)]
     public void Classify_MapsFileTypeProgTypeExtension(
         int fileType, int progType, string fileName, string language, string kind, bool isLadder, string? errorCode)
@@ -501,6 +506,47 @@ public class LadderStructureTests
         {
             if (!string.IsNullOrEmpty(tmpArg) && File.Exists(tmpArg)) File.Delete(tmpArg);
         }
+    }
+
+    [Fact]
+    public void ParentMerge_StatusSummaryAndIsolationNote_FollowContract()
+    {
+        // top-level status/ok matrix: isolation fatal or child not ok => failed; any failed POU => partial.
+        Assert.Equal("failed", LdStructureParentMerge.ResolveTopStatus(isolationFatal: true, childOk: true, errorCount: 0));
+        Assert.False(LdStructureParentMerge.ResolveTopOk(isolationFatal: true, childOk: true, errorCount: 0));
+        Assert.Equal("failed", LdStructureParentMerge.ResolveTopStatus(isolationFatal: false, childOk: false, errorCount: 0));
+        Assert.False(LdStructureParentMerge.ResolveTopOk(isolationFatal: false, childOk: false, errorCount: 0));
+        Assert.Equal("partial", LdStructureParentMerge.ResolveTopStatus(isolationFatal: false, childOk: true, errorCount: 1));
+        Assert.False(LdStructureParentMerge.ResolveTopOk(isolationFatal: false, childOk: true, errorCount: 1));
+        Assert.Equal("ok", LdStructureParentMerge.ResolveTopStatus(isolationFatal: false, childOk: true, errorCount: 0));
+        Assert.True(LdStructureParentMerge.ResolveTopOk(isolationFatal: false, childOk: true, errorCount: 0));
+
+        // summary node: camelCase keys only, all nine counts carried through unchanged.
+        var summary = new LdStructureSummary(
+            PouCount: 4, OkCount: 1, EmptyCount: 1, NotLadderCount: 0, NotFoundCount: 1,
+            ErrorCount: 1, ElementCount: 12, ConnectorCount: 7, StbCount: 2);
+        JsonObject node = LdStructureParentMerge.BuildSummaryNode(summary);
+        Assert.Equal(4, node["pouCount"]!.GetValue<int>());
+        Assert.Equal(1, node["okCount"]!.GetValue<int>());
+        Assert.Equal(1, node["emptyCount"]!.GetValue<int>());
+        Assert.Equal(0, node["notLadderCount"]!.GetValue<int>());
+        Assert.Equal(1, node["notFoundCount"]!.GetValue<int>());
+        Assert.Equal(1, node["errorCount"]!.GetValue<int>());
+        Assert.Equal(12, node["elementCount"]!.GetValue<int>());
+        Assert.Equal(7, node["connectorCount"]!.GetValue<int>());
+        Assert.Equal(2, node["stbCount"]!.GetValue<int>());
+        Assert.Equal(9, node.Count);
+        string json = node.ToJsonString();
+        Assert.DoesNotContain("\"PouCount\"", json);
+
+        // isolation note follows the workspace mode branch.
+        string cloneNote = LdStructureParentMerge.BuildIsolationNote("temp_clone");
+        string snapshotNote = LdStructureParentMerge.BuildIsolationNote("hcpp_snapshot");
+        Assert.NotEqual(cloneNote, snapshotNote);
+        Assert.Contains("临时副本", cloneNote);
+        Assert.Contains("只读快照", snapshotNote);
+        Assert.Contains("源目录前后哈希对比", cloneNote);
+        Assert.Contains("源目录前后哈希对比", snapshotNote);
     }
 
     [Fact]

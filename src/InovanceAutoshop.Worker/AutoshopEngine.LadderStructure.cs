@@ -201,28 +201,15 @@ partial class AutoshopEngine
             var summary = LdStructureSummary.Compute(pous);
 
             bool childOk = childResult.TryGetPropertyValue("ok", out var okVal) && okVal?.GetValue<bool>() == true;
-            string topStatus = isolationFatal || !childOk ? "failed" : summary.ErrorCount > 0 ? "partial" : "ok";
-            bool topOk = !isolationFatal && childOk && summary.ErrorCount == 0;
+            string topStatus = LdStructureParentMerge.ResolveTopStatus(isolationFatal, childOk, summary.ErrorCount);
+            bool topOk = LdStructureParentMerge.ResolveTopOk(isolationFatal, childOk, summary.ErrorCount);
 
             var environment = LdStructureParentMerge.DetachChildNode(childResult, "environment");
             JsonNode pousNodeOut = JsonSerializer.SerializeToNode(pous, LdStructureJson.Options) ?? new JsonArray();
 
-            var isolationFinding = workspaceIsolation == "temp_clone"
-                ? "原生会话只作用于私有临时副本；副本内可能刷新 .gvt/.csv/varid.vid 等缓存，源目录前后哈希对比仍待真实样本验证。"
-                : "原生会话作用于 HcppContainer 只读快照；源目录前后哈希对比仍待真实样本验证。";
+            var isolationFinding = LdStructureParentMerge.BuildIsolationNote(workspaceIsolation);
 
-            var summaryNode = new JsonObject
-            {
-                ["pouCount"] = summary.PouCount,
-                ["okCount"] = summary.OkCount,
-                ["emptyCount"] = summary.EmptyCount,
-                ["notLadderCount"] = summary.NotLadderCount,
-                ["notFoundCount"] = summary.NotFoundCount,
-                ["errorCount"] = summary.ErrorCount,
-                ["elementCount"] = summary.ElementCount,
-                ["connectorCount"] = summary.ConnectorCount,
-                ["stbCount"] = summary.StbCount
-            };
+            var summaryNode = LdStructureParentMerge.BuildSummaryNode(summary);
 
             resultObj = new JsonObject
             {

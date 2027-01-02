@@ -327,6 +327,52 @@ public class EtherCatDiagnosticsTests
         }
     }
 
+    [Fact]
+    public void Diagnose_TwoStationsOneAxis_CountsAndFindingsAreConsistent()
+    {
+        string dir = UniqueDir();
+        try
+        {
+            byte[] raw = new ArchiveBuilder()
+                .Master(2, Version, 4000)
+                .Station(1, Vendor, Product, Revision)
+                .Station(2, Vendor + 1, Product + 1, Revision + 1)
+                .Trailer(2)
+                .AxisTable(1, "Axis_0")
+                .Build();
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), raw);
+
+            JsonElement root = Diagnose(dir, null);
+
+            Assert.Equal(2, root.GetProperty("master").GetProperty("StationCountRaw").GetInt32());
+            Assert.Equal(4000, root.GetProperty("master").GetProperty("CycleUs").GetInt32());
+
+            var stations = root.GetProperty("stations").EnumerateArray().ToList();
+            Assert.Equal(2, stations.Count);
+            Assert.Equal(new[] { 1, 2 }, stations.Select(s => s.GetProperty("Station").GetInt32()).ToArray());
+
+            var axes = root.GetProperty("axes").EnumerateArray().ToList();
+            JsonElement axis = Assert.Single(axes);
+            Assert.Equal("unresolved", axis.GetProperty("BindingStatus").GetString());
+            Assert.Contains("matches the parsed station table", axis.GetProperty("BindingNote").GetString());
+
+            var esiMatches = root.GetProperty("esiMatches").EnumerateArray().ToList();
+            Assert.Equal(stations.Count, esiMatches.Count);
+            Assert.All(esiMatches, m => Assert.Equal("not_checked", m.GetProperty("EsiStatus").GetString()));
+            Assert.False(root.GetProperty("esiCatalog").GetProperty("catalogChecked").GetBoolean());
+            Assert.Equal("not_found", root.GetProperty("generatedTable").GetProperty("Status").GetString());
+
+            var findings = root.GetProperty("findings").EnumerateArray().ToList();
+            Assert.Equal(axes.Count, findings.Count(f => f.GetProperty("Code").GetString() == EtherCatErrorCodes.AxisBindingUnverified));
+            Assert.DoesNotContain(findings, f => f.GetProperty("Code").GetString() == EtherCatErrorCodes.GeneratedTableUnsupported);
+            Assert.All(findings, f => Assert.Contains(f.GetProperty("Severity").GetString(), new[] { "error", "warning", "info" }));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     // ---------- Service: HCP registration ----------
 
     [Fact]
