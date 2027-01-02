@@ -1,0 +1,349 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Collections.Generic;
+using System.Linq;
+using InovanceAutoshop.Worker.LadderStructure;
+using Xunit;
+
+namespace InovanceAutoshop.Tests;
+
+public class LadderStructureTests
+{
+    private static LdRawStb SampleStb(int conn = 0, int elem = 1) => new(
+        Caption: "EXECUTE_0",
+        Found: true,
+        Conn: conn,
+        Elem: elem,
+        VtRva: "0x1234",
+        Type: 17,
+        X: 20,
+        Y: 8,
+        Width: 40,
+        Height: 12,
+        WidthFloatBits: 0x42200000,
+        HeightFloatBits: 0x41400000,
+        WidthFloat: 40f,
+        HeightFloat: 12f,
+        CodeLen: 37,
+        CodeSha256: "stb-code-sha",
+        CodeHead: "LD K1; OUT Y0",
+        Signature: "sig|full",
+        DataSignature: "sig|data");
+
+    private static LdRawElement El(int conn, int elem, int type, int y = 0, int height = 2, string text = "X0") =>
+        new(conn, elem, "0xABCD", type, X: 10, Y: y, Width: 6, Height: height, Text: text, Caption: "");
+
+    // ------------------------------------------------------------- classification
+
+    [Theory]
+    [InlineData(1, 0, "MAIN.LD", "LD", "MAIN", true, null)]
+    [InlineData(1, 2, "INT_10MS.LD", "LD", "INT", true, null)]
+    [InlineData(1, 1, "SBR_CALC.LD", "LD", "SBR", true, null)]
+    [InlineData(45, 7, "FB_Axis.FB", "LD", "FB", true, null)]
+    [InlineData(46, 8, "FC_Scale.FC", "LD", "FC", true, null)]
+    [InlineData(80, 1, "SubA.ST", "ST", "SBR", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(80, 2, "INT_TICK.ST", "ST", "INT", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(81, 7, "FB_Step.FB", "ST", "FB", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(82, 8, "FC_Lin.FC", "ST", "FC", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(1, 0, "MAIN.ST", "LD", "MAIN", false, LadderStructureErrorCodes.NotLadder)]
+    [InlineData(99, 0, "X.LD", "UNKNOWN", "UNKNOWN", false, LadderStructureErrorCodes.NotLadder)]
+    public void Classify_MapsFileTypeProgTypeExtension(
+        int fileType, int progType, string fileName, string language, string kind, bool isLadder, string? errorCode)
+    {
+        var c = LdPouClassifier.Classify(fileType, progType, fileName);
+        Assert.Equal(language, c.Language);
+        Assert.Equal(kind, c.Kind);
+        Assert.Equal(isLadder, c.IsLadder);
+        Assert.Equal(errorCode, c.ErrorCode);
+    }
+
+    // ------------------------------------------------------------- STB field preservation
+
+    [Fact]
+    public void MapStbs_PreservesSignatureAndDataSignature_Always()
+    {
+        var raw = new List<LdRawStb> { SampleStb() };
+
+        var rawOn = LdStructureMapper.MapStbs(raw, includeRaw: true);
+        var rawOff = LdStructureMapper.MapStbs(raw, includeRaw: false);
+
+        foreach (var dto in new[] { rawOn[0], rawOff[0] })
+        {
+            Assert.Equal("sig|full", dto.Signature);
+            Assert.Equal("sig|data", dto.DataSignature);
+            Assert.Equal(37, dto.CodeLen);
+            Assert.Equal("stb-code-sha", dto.CodeSha256);
+            Assert.Equal(20, dto.X);
+            Assert.Equal(8, dto.Y);
+            Assert.Equal(40, dto.Width);
+            Assert.Equal(12, dto.Height);
+            Assert.Equal(0x42200000, dto.WidthFloatBits);
+            Assert.Equal(0x41400000, dto.HeightFloatBits);
+            Assert.Equal(40f, dto.WidthFloat);
+            Assert.Equal(12f, dto.HeightFloat);
+            Assert.Equal(17, dto.Type);
+            Assert.Equal("0x1234", dto.VtRva);
+        }
+
+        Assert.Equal("LD K1; OUT Y0", rawOn[0].CodeHead);
+        Assert.Null(rawOff[0].CodeHead); // includeRawElements=false hides code head only
+    }
+
+    // ------------------------------------------------------------- element kind
+
+    [Theory]
+    [InlineData(17, "stb")]
+    [InlineData(5, "instance")]
+    [InlineData(10, "compare")]
+    [InlineData(99, "unknown")]
+    public void MapElements_KindAndWarning(int type, string kind)
+    {
+        var elements = new List<LdRawElement> { El(0, 0, type) };
+        var mapped = LdStructureMapper.MapElements(elements, includeRaw: true);
+        Assert.Single(mapped);
+        Assert.Equal(kind, mapped[0].Kind);
+        if (kind == "unknown")
+            Assert.Contains("element_type_unclassified", mapped[0].Warning);
+        else
+            Assert.Null(mapped[0].Warning);
+    }
+
+    [Fact]
+    public void MapElements_UnknownWarning_IsGeneric_WhenRawHidden()
+    {
+        var elements = new List<LdRawElement> { El(0, 0, 99) };
+        var mapped = LdStructureMapper.MapElements(elements, includeRaw: false);
+        Assert.Equal("unknown", mapped[0].Kind);
+        Assert.Equal("element_type_unclassified", mapped[0].Warning);
+    }
+
+    // ------------------------------------------------------------- connectors
+
+    [Fact]
+    public void MapConnectors_GroupMembership_OnlyClusterModel()
+    {
+        var elements = new List<LdRawElement>
+        {
+            El(0, 0, 5), El(0, 1, 5), El(2, 0, 10)
+        };
+        var connectors = LdStructureMapper.MapConnectors(elements);
+        Assert.Equal(2, connectors.Count);
+
+        var c0 = connectors.Single(c => c.ConnectorId == 0);
+        Assert.Equal(new[] { "c0e0", "c0e1" }, c0.MemberElementIds);
+        Assert.Equal(2, c0.ObservedMemberCount);
+        Assert.Equal("cluster_membership_only", c0.EndpointModel);
+        Assert.Contains("left/right_connection_pins_not_parsed", c0.UnsupportedNotes);
+
+        var c2 = connectors.Single(c => c.ConnectorId == 2);
+        Assert.Equal(new[] { "c2e0" }, c2.MemberElementIds);
+    }
+
+    // ------------------------------------------------------------- clusters (no native ordinal)
+
+    [Fact]
+    public void Cluster_SingleConnector_ReportsUncertain_WithoutOrdinal()
+    {
+        var elements = new List<LdRawElement> { El(0, 0, 5), El(0, 1, 5, y: 1) };
+        var clusters = LdStructureMapper.Cluster(elements);
+
+        var cluster = Assert.Single(clusters);
+        Assert.Equal("N000", cluster.ClusterId);
+        Assert.Null(cluster.Ordinal);
+        Assert.Equal("unavailable", cluster.OrdinalSource);
+        Assert.Equal("connector-membership+y-overlap", cluster.InferenceBasis);
+        Assert.True(cluster.Uncertain);
+        Assert.Equal("low", cluster.Confidence);
+        Assert.Equal(new[] { "0" }, cluster.MemberConnectors);
+        Assert.Equal(new[] { "c0e0", "c0e1" }, cluster.MemberElementIds);
+        Assert.Contains("native_network_ordinal_unavailable", cluster.AmbiguityReasons);
+    }
+
+    [Fact]
+    public void Cluster_OverlappingY_MergesConnectors_MediumConfidence()
+    {
+        var elements = new List<LdRawElement>
+        {
+            El(0, 0, 5, y: 0, height: 2),
+            El(1, 0, 5, y: 1, height: 2)
+        };
+        var clusters = LdStructureMapper.Cluster(elements);
+
+        var cluster = Assert.Single(clusters);
+        Assert.Equal(new[] { "0", "1" }, cluster.MemberConnectors);
+        Assert.Equal("medium", cluster.Confidence);
+        Assert.Contains("connector_groups_overlap_y", cluster.AmbiguityReasons);
+        Assert.True(cluster.Uncertain);
+    }
+
+    [Fact]
+    public void Cluster_NonOverlappingY_KeepsSeparateClusters()
+    {
+        var elements = new List<LdRawElement>
+        {
+            El(0, 0, 5, y: 0, height: 2),
+            El(1, 0, 5, y: 10, height: 2)
+        };
+        var clusters = LdStructureMapper.Cluster(elements);
+        Assert.Equal(2, clusters.Count);
+        Assert.Equal("N000", clusters[0].ClusterId);
+        Assert.Equal("N001", clusters[1].ClusterId);
+    }
+
+    [Fact]
+    public void Cluster_StableAcrossRepeatedCalls()
+    {
+        var elements = new List<LdRawElement>
+        {
+            El(2, 0, 5, y: 10), El(0, 0, 5, y: 0), El(0, 1, 10, y: 1)
+        };
+        var first = LdStructureMapper.Cluster(elements).Select(c => c.ClusterId + string.Join(",", c.MemberElementIds)).ToList();
+        var second = LdStructureMapper.Cluster(elements).Select(c => c.ClusterId + string.Join(",", c.MemberElementIds)).ToList();
+        Assert.Equal(first, second);
+    }
+
+    // ------------------------------------------------------------- empty / failed POU
+
+    [Fact]
+    public void MapPou_EmptySnapshot_ZeroCounts_EmptyLists()
+    {
+        var raw = new LdRawSnapshot(
+            ElementCount: 0, ConnectorCount: 0, IlLength: "0", IlSha256: "",
+            VtCounts: new Dictionary<string, int>(), TwoDBlocks: 0, CompareContacts: 0,
+            Elements: new List<LdRawElement>(), Stbs: new List<LdRawStb>(), Overlaps: new List<LdRawOverlap>());
+
+        var identity = new LdPouIdentity("MAIN", "MAIN.LD", "LD", "MAIN", 1, 0, 0, null);
+        var pou = LdStructureMapper.MapPou(identity, "file-sha", new LdIlInfo("ok", 3, "il-sha"), raw, false,
+            new List<string>(), new List<string>(), null, null);
+
+        Assert.Equal("ok", pou.Status);
+        Assert.Empty(pou.Elements);
+        Assert.Empty(pou.Connectors);
+        Assert.Empty(pou.Stbs);
+        Assert.Empty(pou.NetworkClusters);
+        Assert.Equal(0, pou.RectOverlapPairs);
+        Assert.Null(pou.ErrorCode);
+        Assert.Equal("file-sha", pou.FileSha256);
+        Assert.Equal("il-sha", pou.Il.Sha256);
+    }
+
+    [Fact]
+    public void MapPou_NullSnapshot_KeepsErrorCode_EmptyResult()
+    {
+        var identity = new LdPouIdentity("MISSING", "MISSING.LD", "UNKNOWN", "UNKNOWN", 0, 0, 0, null);
+        var pou = LdStructureMapper.MapPou(identity, null, new LdIlInfo("unavailable", null, null), null, false,
+            new List<string> { "not found" }, new List<string>(), LadderStructureErrorCodes.PouNotFound, "missing");
+
+        Assert.Equal("failed", pou.Status);
+        Assert.Equal(LadderStructureErrorCodes.PouNotFound, pou.ErrorCode);
+        Assert.Empty(pou.Elements);
+        Assert.Empty(pou.Stbs);
+        Assert.Equal("unavailable", pou.Il.Status);
+    }
+
+    [Fact]
+    public void MapPou_UnknownElement_RecordedAsFinding_NotGuessedContactCoil()
+    {
+        var raw = new LdRawSnapshot(
+            ElementCount: 1, ConnectorCount: 1, IlLength: "0", IlSha256: "",
+            VtCounts: new Dictionary<string, int> { ["0xABCD"] = 1 }, TwoDBlocks: 0, CompareContacts: 0,
+            Elements: new List<LdRawElement> { El(0, 0, 99) },
+            Stbs: new List<LdRawStb>(), Overlaps: new List<LdRawOverlap>());
+
+        var identity = new LdPouIdentity("SBR_X", "SBR_X.LD", "LD", "SBR", 1, 1, 1, null);
+        var pou = LdStructureMapper.MapPou(identity, "sha", new LdIlInfo("ok", 0, ""), raw, false,
+            new List<string>(), new List<string>(), null, null);
+
+        Assert.Equal("unknown", pou.Elements.Single().Kind);
+        Assert.Equal(1, pou.VtCounts["0xABCD"]);
+    }
+
+    // ------------------------------------------------------------- POU name matching
+
+    [Theory]
+    [InlineData("SBR_CALC", "SBR_CALC.LD", "sbr_calc", true)]
+    [InlineData("SBR_CALC", "SBR_CALC.LD", "SBR_CALC", true)]
+    [InlineData("SBR_CALC", "SBR_CALC.LD", "SBR_CALC.LD", true)]
+    [InlineData("FB_Axis", "FB_Axis.FB", "fb_axis", true)]
+    [InlineData("FB_Axis", "FB_Axis.FB", "FB_Other", false)]
+    [InlineData("", "MAIN.LD", "MAIN", true)]
+    [InlineData("MAIN", "", "MAIN", true)]
+    public void Matcher_MatchesCaptionFileNameStem(string caption, string fileName, string requested, bool expected)
+    {
+        Assert.Equal(expected, LdPouMatcher.Matches(caption, fileName, requested));
+    }
+
+    // ------------------------------------------------------------- live E2E (gated, skipped by default)
+
+    [SkippableFact]
+    public void Live_ReadLadderStructure_GatedByEnvVars()
+    {
+        string? project = Environment.GetEnvironmentVariable("AUTOSHOP_LD_STRUCTURE_E2E_PROJECT");
+        string? pou = Environment.GetEnvironmentVariable("AUTOSHOP_LD_STRUCTURE_E2E_POU");
+        Skip.If(string.IsNullOrWhiteSpace(project) || string.IsNullOrWhiteSpace(pou),
+            "Live LD structure E2E not configured: set AUTOSHOP_LD_STRUCTURE_E2E_PROJECT and AUTOSHOP_LD_STRUCTURE_E2E_POU.");
+
+        string exe = McpTestHost.ResolveMcpExePath();
+        Skip.IfNot(File.Exists(exe), "Release MCP exe not built; build the solution first.");
+
+        string? tmpArg = null;
+        try
+        {
+            tmpArg = Path.Combine(Path.GetTempPath(), "mcp_ld_struct_" + Guid.NewGuid().ToString("N") + ".json");
+            File.WriteAllText(tmpArg, JsonSerializer.Serialize(new
+            {
+                projectPath = project,
+                pouNames = new[] { pou },
+                includeRawElements = true
+            }), new UTF8Encoding(false));
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                WorkingDirectory = McpTestHost.RepoRoot,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            psi.ArgumentList.Add("cli");
+            psi.ArgumentList.Add("autoshop_read_ladder_structure");
+            psi.ArgumentList.Add("@" + tmpArg);
+
+            using var p = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start MCP exe.");
+            string stdout = p.StandardOutput.ReadToEnd();
+            string stderr = p.StandardError.ReadToEnd();
+            p.WaitForExit(120_000);
+            Assert.Equal(0, p.ExitCode);
+
+            using var doc = JsonDocument.Parse(stdout);
+            var root = doc.RootElement;
+            Assert.True(root.GetProperty("ok").GetBoolean(), stderr);
+            Assert.True(root.GetProperty("read_only").GetBoolean());
+            Assert.Equal("ladder_structure", root.GetProperty("status").GetString());
+
+            var pous = root.GetProperty("pous");
+            Assert.True(pous.GetArrayLength() >= 1);
+            var target = pous.EnumerateArray().FirstOrDefault(p =>
+                p.GetProperty("Identity").GetProperty("Name").GetString() == pou ||
+                p.GetProperty("Identity").GetProperty("FileName").GetString() == pou);
+            Assert.NotEqual(default, target);
+
+            // Every network cluster is an uncertain inference; no native ordinal is exposed.
+            foreach (var cluster in target.GetProperty("NetworkClusters").EnumerateArray())
+            {
+                Assert.Equal("unavailable", cluster.GetProperty("OrdinalSource").GetString());
+                Assert.True(cluster.GetProperty("Uncertain").GetBoolean());
+                Assert.Equal(JsonValueKind.Null, cluster.GetProperty("Ordinal").ValueKind);
+            }
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(tmpArg) && File.Exists(tmpArg)) File.Delete(tmpArg);
+        }
+    }
+}
