@@ -73,11 +73,21 @@ public static partial class ModbusAddressParser
         return d.Success && d.Groups[2].Success;
     }
 
-    /// <summary>True when the cyclic condition is a plain non-negative digit period.</summary>
+    /// <summary>True when the cyclic condition is a plain non-negative digit period (empty means 0).</summary>
     public static bool TryParseCycleMs(string? condition, out int cycleMs)
     {
         cycleMs = 0;
-        if (string.IsNullOrWhiteSpace(condition)) return false;
-        return int.TryParse(condition.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out cycleMs);
+        if (condition == null) return false;
+        string s = condition.Trim();
+        if (s.Length == 0)
+        {
+            cycleMs = 0;
+            return true;
+        }
+        if (s.Length > 10) return false;
+        if (!long.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out long value)) return false;
+        if (value > int.MaxValue) return false;
+        cycleMs = (int)value;
+        return true;
     }
 }

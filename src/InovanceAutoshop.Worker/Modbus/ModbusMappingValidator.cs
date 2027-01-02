@@ -32,6 +32,16 @@ public static class ModbusMappingValidator
         return result;
     }
 
+    /// <summary>Validates the 1-based connection ordinal filter against the parsed connection count.</summary>
+    public static void ValidateConnectionOrdinal(int? connectionFilter, int connectionCount)
+    {
+        if (connectionFilter.HasValue && (connectionFilter.Value < 1 || connectionFilter.Value > connectionCount))
+        {
+            throw new ToolErrorException(ModbusErrorCodes.InvalidArgument,
+                $"E_MODBUS_INVALID_ARGUMENT: connection {connectionFilter.Value} is out of range (1..{connectionCount}).");
+        }
+    }
+
     /// <summary>Builds the finding list for the resolved connection list.</summary>
     public static List<ModbusFinding> Validate(
         IReadOnlyList<ModbusConnectionSnapshot> connections,
@@ -111,7 +121,7 @@ public static class ModbusMappingValidator
                     $"Cyclic polling condition '{row.Condition}' is not a plain millisecond period.",
                     new Dictionary<string, object> { ["connection"] = conn.Ordinal, ["row"] = row.Row, ["condition"] = row.Condition }));
             }
-            else if (minCycleMs.HasValue && cycleMs < minCycleMs.Value)
+            else if (conn.Port != 0 && minCycleMs.HasValue && cycleMs < minCycleMs.Value)
             {
                 findings.Add(new ModbusFinding(
                     "cycle_below_review_limit", "warning", conn.Ordinal, row.Row, row.Condition,
@@ -126,16 +136,18 @@ public static class ModbusMappingValidator
         List<ModbusFinding> findings)
     {
         var groups = connections
-            .GroupBy(c => (Name: c.Name.Trim().ToLowerInvariant(), c.Ip, c.Port))
+            .Where(c => c.Port != 0)
+            .GroupBy(c => (c.Ip, c.Port))
             .Where(g => g.Count() > 1);
         foreach (var group in groups)
         {
+            var names = group.Select(c => c.Name).Distinct().ToList();
             findings.Add(new ModbusFinding(
                 "duplicate_endpoint", "error", null, null, null,
-                $"Duplicate endpoint '{group.Key.Name}' {group.Key.Ip}:{group.Key.Port} used by connections {string.Join(", ", group.Select(c => c.Ordinal))}.",
+                $"Duplicate endpoint {group.Key.Ip}:{group.Key.Port} used by connections {string.Join(", ", group.Select(c => c.Ordinal))}.",
                 new Dictionary<string, object>
                 {
-                    ["name"] = group.Key.Name, ["ip"] = group.Key.Ip, ["port"] = group.Key.Port,
+                    ["names"] = names.ToArray(), ["ip"] = group.Key.Ip, ["port"] = group.Key.Port,
                     ["connections"] = group.Select(c => c.Ordinal).ToArray()
                 }));
         }
@@ -210,7 +222,7 @@ public static class ModbusMappingValidator
         List<ModbusFinding> findings)
     {
         var writes = connections
-            .SelectMany(c => c.Mappings.Where(m => m.FunctionCode is not null && WriteFunctions.Contains(m.FunctionCode.Value))
+            .SelectMany(c => c.Mappings.Where(m => c.Port != 0 && m.FunctionCode is not null && WriteFunctions.Contains(m.FunctionCode.Value))
                 .Select(m => (c, m, Unit: ModbusTcpConfigReader.BitFunctions.Contains(m.FunctionCode!.Value) ? "coil" : "holding_register")))
             .GroupBy(x => (x.c.Ip, x.c.Port, x.m.Station, x.Unit));
 

@@ -77,7 +77,7 @@ public static class ModbusTcpConfigReader
             for (int row = 1; row <= mappingCount; row++)
             {
                 reader.Row = row;
-                int rowStart = reader.Pos;
+                int markerStart = reader.Pos;
                 byte[] marker = firstRow ? RowClass : RowReference;
                 reader.Take(marker.Length, "mapping_class");
                 if (!reader.LastRead.SequenceEqual(marker))
@@ -85,9 +85,10 @@ public static class ModbusTcpConfigReader
                     throw new ModbusFormatException(
                         ModbusErrorCodes.FormatUnsupported,
                         "Unexpected MFC class or reference marker.",
-                        rowStart, "mapping_class", conn, row);
+                        markerStart, "mapping_class", conn, row);
                 }
                 firstRow = false;
+                int contentStart = reader.Pos;
 
                 string name = reader.Text("mapping_name");
                 int station = reader.U32("station", 255, conn, row);
@@ -111,7 +112,7 @@ public static class ModbusTcpConfigReader
                     tail[i] = reader.U32($"mapping_tail_{i + 1}", null, conn, row);
                 }
 
-                byte[] rowRaw = raw[rowStart..reader.Pos];
+                byte[] rowRaw = raw[contentStart..reader.Pos];
                 FunctionCodes.TryGetValue(selector, out int wireCode);
 
                 mappings.Add(new ModbusMappingRecord(
@@ -129,7 +130,7 @@ public static class ModbusTcpConfigReader
                     LocalSymbol: null,
                     Retries: tail[0],
                     NativeTail: tail,
-                    RecordOffset: rowStart,
+                    RecordOffset: contentStart,
                     RecordSha256: Sha256Hex(rowRaw),
                     Warnings: new List<string>()));
             }
@@ -158,6 +159,7 @@ public static class ModbusTcpConfigReader
                 EnableStatus: null,
                 ConnectionSha256: Sha256Hex(connRaw),
                 NativeTail: connTail,
+                OriginalMappingCount: mappings.Count,
                 Mappings: mappings));
         }
 

@@ -16,13 +16,14 @@ partial class AutoshopEngine
         List<string> locals = GetOptionalStringList(args, "locals");
 
         var pipeline = RunModbusPipeline(projectPath, connection, locals, minCycleMs: null);
+        var visible = ApplyModbusFilters(pipeline.Connections, connection, locals);
         return new
         {
             ok = true,
             status = "modbus_tcp_read",
             read_only = true,
             pipeline.Baseline,
-            connections = pipeline.Connections,
+            connections = visible,
             findings = pipeline.Findings,
             warnings = pipeline.Warnings
         };
@@ -52,9 +53,15 @@ partial class AutoshopEngine
 
         var pipeline = RunModbusPipeline(projectPath, connection, locals, minCycleMs);
 
-        var (outputSha256, dataRows) = ModbusReportWriter.WriteReviewCsv(
-            outputCheck.FullPath, pipeline.Baseline, pipeline.Connections);
+        var reviewConnections = ApplyConnectionFilter(pipeline.Connections, connection);
+        IReadOnlySet<string> keys = locals
+            .Select(l => l.Trim().ToLowerInvariant())
+            .Where(l => l.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         string reviewSha256 = ModbusReportWriter.ComputeReviewSha256(pipeline.Baseline, pipeline.Connections);
+
+        var (outputSha256, connectionRows, dataRows) = ModbusReportWriter.WriteReviewCsv(
+            outputCheck.FullPath, pipeline.Baseline, reviewConnections, keys);
 
         return new
         {
@@ -62,12 +69,13 @@ partial class AutoshopEngine
             status = "modbus_tcp_review",
             read_only = true,
             pipeline.Baseline,
-            connections = pipeline.Connections,
+            connections = ApplyModbusFilters(pipeline.Connections, connection, locals),
             findings = pipeline.Findings,
             findingCounts = pipeline.Findings.GroupBy(f => f.Code)
                 .ToDictionary(g => g.Key, g => g.Count()),
             outputPath = outputCheck.FullPath,
             outputSha256,
+            connectionRows,
             dataRows,
             reviewSha256,
             warnings = pipeline.Warnings
@@ -119,22 +127,9 @@ partial class AutoshopEngine
         }
 
         var resolved = ModbusMappingValidator.ResolveDirectOperands(parsed);
-        var findings = ModbusMappingValidator.Validate(resolved, minCycleMs);
+        ModbusMappingValidator.ValidateConnectionOrdinal(connectionFilter, resolved.Count);
 
-        IEnumerable<ModbusConnectionSnapshot> visible = resolved;
-        if (connectionFilter.HasValue)
-        {
-            visible = visible.Where(c => c.Ordinal == connectionFilter.Value);
-        }
-        if (locals.Count > 0)
-        {
-            var keys = locals.Select(l => l.Trim().ToLowerInvariant()).Where(l => l.Length > 0).ToList();
-            visible = visible.Select(c =>
-            {
-                var kept = c.Mappings.Where(m => keys.Any(k => m.LocalStart.ToLowerInvariant().Contains(k))).ToList();
-                return c with { Mappings = kept };
-            }).Where(c => connectionFilter.HasValue || c.Mappings.Count > 0);
-        }
+        var findings = ModbusMappingValidator.Validate(resolved, minCycleMs);
 
         var baseline = new ModbusBaseline(
             Project: ws.ProjectName,
@@ -143,7 +138,35 @@ partial class AutoshopEngine
             ConfigSha256: configSha256,
             SymbolTableHashes: new Dictionary<string, string>());
 
-        return new ModbusPipeline(baseline, visible.ToList(), findings, warnings);
+        return new ModbusPipeline(baseline, resolved, findings, warnings);
+    }
+
+    /// <summary>Keeps only the selected connection ordinal (no row filtering).</summary>
+    private static List<ModbusConnectionSnapshot> ApplyConnectionFilter(
+        IReadOnlyList<ModbusConnectionSnapshot> connections, int? connectionFilter)
+    {
+        if (!connectionFilter.HasValue) return connections.ToList();
+        return connections.Where(c => c.Ordinal == connectionFilter.Value).ToList();
+    }
+
+    /// <summary>Applies connection ordinal and exact local-operand filters for the read/JSON view.</summary>
+    private static List<ModbusConnectionSnapshot> ApplyModbusFilters(
+        IReadOnlyList<ModbusConnectionSnapshot> connections, int? connectionFilter, List<string> locals)
+    {
+        var keys = locals
+            .Select(l => l.Trim().ToLowerInvariant())
+            .Where(l => l.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var selected = ApplyConnectionFilter(connections, connectionFilter);
+        return selected
+            .Select(c =>
+            {
+                var kept = c.Mappings
+                    .Where(m => keys.Count == 0 || keys.Contains(m.LocalStart.Trim().ToLowerInvariant()))
+                    .ToList();
+                return c with { Mappings = kept };
+            })
+            .ToList();
     }
 
     private static string? LocateConfigRelative(ProjectWorkspaceContext ws, List<string> warnings)

@@ -90,20 +90,25 @@ public static class ModbusReportWriter
     }
 
     /// <summary>Writes the review CSV (UTF-8 BOM, RFC4180 quoting, formula-injection escape).</summary>
-    public static (string OutputSha256, int DataRows) WriteReviewCsv(
+    public static (string OutputSha256, int ConnectionRows, int DataRows) WriteReviewCsv(
         string fullPath,
         ModbusBaseline baseline,
-        IReadOnlyList<ModbusConnectionSnapshot> connections)
+        IReadOnlyList<ModbusConnectionSnapshot> connections,
+        IReadOnlySet<string>? locals = null)
     {
         var lines = new List<string> { Join(ReviewColumns.Select(EscapeCsvCell)) };
+        int connectionRows = 0;
         int dataRows = 0;
 
         foreach (var conn in connections)
         {
             lines.Add(Join(BuildConnectionRow(baseline, conn)));
-            dataRows++;
+            connectionRows++;
             foreach (var row in conn.Mappings)
             {
+                bool match = locals is null || locals.Any(k =>
+                    string.Equals(k.Trim(), row.LocalStart.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (!match) continue;
                 lines.Add(Join(BuildMappingRow(baseline, conn, row)));
                 dataRows++;
             }
@@ -126,10 +131,13 @@ public static class ModbusReportWriter
             using var stream = File.OpenRead(fullPath);
             sha = Convert.ToHexString(sha256.ComputeHash(stream)).ToLowerInvariant();
         }
-        return (sha, dataRows);
+        return (sha, connectionRows, dataRows);
     }
 
-    /// <summary>Stable review summary hash over baseline and connection identity only.</summary>
+    /// <summary>
+    /// Stable review summary hash over baseline and the complete unresolved connection/mapping list.
+    /// Computed before any connection/local filtering so a changed operand or remote span shifts the digest.
+    /// </summary>
     public static string ComputeReviewSha256(ModbusBaseline baseline, IReadOnlyList<ModbusConnectionSnapshot> connections)
     {
         var summary = new
@@ -149,7 +157,26 @@ public static class ModbusReportWriter
                 c.TimeoutMs,
                 c.EnableControl,
                 c.ConnectionSha256,
-                mappingCount = c.Mappings.Count
+                c.OriginalMappingCount,
+                mappings = c.Mappings.Select(m => new
+                {
+                    m.Row,
+                    m.Name,
+                    m.Station,
+                    m.TriggerMode,
+                    m.FunctionCode,
+                    m.FunctionSelector,
+                    m.Condition,
+                    m.RemoteStart,
+                    m.Length,
+                    m.LocalStart,
+                    localArea = m.LocalRange?.Area,
+                    localFirst = m.LocalRange?.Start,
+                    localLast = m.LocalRange?.End,
+                    localUnit = m.LocalRange?.Unit,
+                    m.Retries,
+                    m.RecordSha256
+                })
             })
         };
 
@@ -165,9 +192,20 @@ public static class ModbusReportWriter
     [
         "connection", baseline.ConfigSha256, conn.Ordinal.ToString(CultureInfo.InvariantCulture), conn.Name,
         conn.Ip, conn.Port.ToString(CultureInfo.InvariantCulture), conn.TimeoutMs.ToString(CultureInfo.InvariantCulture),
-        conn.EnableControl, conn.EnableStatus ?? "", conn.ConnectionSha256, conn.Mappings.Count.ToString(CultureInfo.InvariantCulture),
+        conn.EnableControl, ResolveEnableStatus(conn), conn.ConnectionSha256, conn.OriginalMappingCount.ToString(CultureInfo.InvariantCulture),
         "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""
     ];
+
+    /// <summary>
+    /// enable_status for the no-symbol-binding milestone: port 0 not_configured; empty control unconditional;
+    /// direct M bit device; any other named control unresolved.
+    /// </summary>
+    internal static string ResolveEnableStatus(ModbusConnectionSnapshot conn)
+    {
+        if (conn.Port == 0) return "not_configured";
+        if (string.IsNullOrWhiteSpace(conn.EnableControl)) return "unconditional";
+        return ModbusAddressParser.IsResolvedEnableControl(conn.EnableControl) ? "device" : "unresolved";
+    }
 
     private static List<string> BuildMappingRow(
         ModbusBaseline baseline,
@@ -195,10 +233,10 @@ public static class ModbusReportWriter
         [
             "mapping", baseline.ConfigSha256, conn.Ordinal.ToString(CultureInfo.InvariantCulture), conn.Name,
             conn.Ip, conn.Port.ToString(CultureInfo.InvariantCulture), conn.TimeoutMs.ToString(CultureInfo.InvariantCulture),
-            conn.EnableControl, conn.EnableStatus ?? "", conn.ConnectionSha256, conn.Mappings.Count.ToString(CultureInfo.InvariantCulture),
+            conn.EnableControl, ResolveEnableStatus(conn), conn.ConnectionSha256, conn.OriginalMappingCount.ToString(CultureInfo.InvariantCulture),
             row.Row.ToString(CultureInfo.InvariantCulture), row.Name, row.RecordSha256,
             row.Station.ToString(CultureInfo.InvariantCulture),
-            row.FunctionCode?.ToString(CultureInfo.InvariantCulture) ?? "",
+            row.FunctionCode?.ToString("00", CultureInfo.InvariantCulture) ?? "",
             direction, row.Length.ToString(CultureInfo.InvariantCulture),
             row.RemoteStart.ToString(CultureInfo.InvariantCulture),
             (row.RemoteStart + row.Length - 1).ToString(CultureInfo.InvariantCulture), remoteUnit,
@@ -220,7 +258,11 @@ public static class ModbusReportWriter
         if (string.IsNullOrEmpty(cell)) return "";
         string value = cell;
         char first = value[0];
-        if (first is '=' or '+' or '-' or '@' or '\t' or '\r' or '\n')
+        bool leadingControl = first is '\t' or '\r' or '\n';
+        string stripped = value.TrimStart();
+        bool leadingFormula = !leadingControl && stripped.Length > 0 &&
+            stripped[0] is '=' or '+' or '-' or '@';
+        if (leadingControl || leadingFormula)
         {
             value = "'" + value;
         }

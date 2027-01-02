@@ -158,7 +158,7 @@ public static class McpToolCatalog
                     ["locals"] = new JsonObject
                     {
                         ["type"] = "array",
-                        ["description"] = "Optional local operand substrings (case-insensitive) to filter mapping rows.",
+                        ["description"] = "Optional local start addresses (exact, case-insensitive match on the full operand) to filter mapping rows.",
                         ["items"] = new JsonObject { ["type"] = "string" }
                     }
                 }, ["projectPath"])
@@ -177,7 +177,7 @@ public static class McpToolCatalog
                     ["locals"] = new JsonObject
                     {
                         ["type"] = "array",
-                        ["description"] = "Optional local operand substrings (case-insensitive) to filter mapping rows.",
+                        ["description"] = "Optional local start addresses (exact, case-insensitive match on the full operand) to filter mapping rows.",
                         ["items"] = new JsonObject { ["type"] = "string" }
                     }
                 }, ["projectPath", "outputPath"])
@@ -827,7 +827,7 @@ public static class McpToolCatalog
             "*.vi", "*.foid", "*.vid", "*.ecgvt"
         };
         string[] artifactGlobs = { "exports/*.csv", "exports/**/*.csv", "hmi_exports/*.csv", "hmi_exports/**/*.csv", "reports/*.csv", "reports/**/*.csv" };
-        string[] artifactTools = { "autoshop_export_hmi_variables", "autoshop_diff_project", "autoshop_verify_project", "autoshop_review_project" };
+        string[] artifactTools = { "autoshop_export_hmi_variables", "autoshop_diff_project", "autoshop_verify_project", "autoshop_review_project", "autoshop_review_modbus_mappings" };
 
         JsonArray ToArr(IEnumerable<string> xs)
         {

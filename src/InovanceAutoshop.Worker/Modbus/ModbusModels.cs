@@ -40,6 +40,7 @@ public sealed record ModbusConnectionSnapshot(
     string? EnableStatus,
     string ConnectionSha256,
     IReadOnlyList<int> NativeTail,
+    int OriginalMappingCount,
     IReadOnlyList<ModbusMappingRecord> Mappings);
 
 /// <summary>
