@@ -148,6 +148,41 @@ public static class McpToolCatalog
                 }, ["projectPath"])
             ),
             new(
+                "autoshop_read_modbus_mappings",
+                "read_modbus_mappings",
+                "Read-only parse of the native TcpModbusConfig.cfg Modbus TCP connection/mapping table from an Inovance project. Reports connections, mappings, direct D/M local ranges, hashes and unresolved operands. This tool does not connect to any PLC, does not open the project in AutoShop, and a parseable table does not prove that communication is available.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Absolute path to the .hcpp archive, .hcp file, or project folder."),
+                    ["connection"] = Prop("integer", "Optional 1-based connection ordinal filter; omit to read all connections."),
+                    ["locals"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional local operand substrings (case-insensitive) to filter mapping rows.",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    }
+                }, ["projectPath"])
+            ),
+            new(
+                "autoshop_review_modbus_mappings",
+                "review_modbus_mappings",
+                "Read-only review of the native TcpModbusConfig.cfg Modbus TCP mapping table and writes a review CSV outside the project. Flags duplicate endpoints/connection ids, invalid function codes or lengths, unresolved local ranges/trigger/enable/polling period, local and remote-write overlaps, and cycles below a threshold. Does not connect to any PLC, does not modify the project, and a clean review does not prove that communication is available.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Absolute path to the .hcpp archive, .hcp file, or project folder."),
+                    ["outputPath"] = Prop("string", "Required .csv report path. Must be outside the source project directory; existing file requires overwrite=true."),
+                    ["overwrite"] = Prop("boolean", "Optional. Replace an existing output CSV when true (default: false)."),
+                    ["minCycleMs"] = Prop("integer", "Optional positive millisecond polling-cycle threshold; cycles below it are reported as cycle_below_review_limit."),
+                    ["connection"] = Prop("integer", "Optional 1-based connection ordinal filter; omit to review all connections."),
+                    ["locals"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional local operand substrings (case-insensitive) to filter mapping rows.",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    }
+                }, ["projectPath", "outputPath"])
+            ),
+            new(
                 "autoshop_configure_hardware",
                 "configure_hardware",
                 "Configure PLC Ethernet IP / subnet / gateway / Modbus-TCP port (config.ini + EtherCat.dat port TLVs), COM0/COM1 RS485 Modbus-RTU parameters (stationId, baudRate, timeoutMs), H5U/Easy GL20 local expansion modules (GL20ModuleCfg.data with automatic octal X/Y I/O addressing), and optionally motion axes.",
