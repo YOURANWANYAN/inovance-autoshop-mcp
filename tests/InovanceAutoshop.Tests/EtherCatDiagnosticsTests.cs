@@ -161,6 +161,62 @@ public class EtherCatDiagnosticsTests
         Assert.Empty(parsed.PdoEntries);
     }
 
+    [Fact]
+    public void Parse_MultipleTxPdoEntries_AllLocatedByOffsetScanner()
+    {
+        byte[] raw = new ArchiveBuilder()
+            .Master(0, Version, 2000)
+            .Trailer(0)
+            .PdoEntry(0x30000202, 1, "Controlword", 0x6040, 0, 16, "_TX1", "UINT16")
+            .PdoEntry(0x30000202, 1, "Statusword", 0x6041, 0, 16, "_TX2", "UINT16")
+            .Build();
+
+        var parsed = new EtherCatArchiveReader(raw).Parse();
+
+        Assert.Equal(2, parsed.PdoEntries.Count);
+        Assert.Equal(0x6040, parsed.PdoEntries[0].Index);
+        Assert.Equal(0x6041, parsed.PdoEntries[1].Index);
+        Assert.True(parsed.PdoEntries[0].RecordOffset < parsed.PdoEntries[1].RecordOffset);
+    }
+
+    [Fact]
+    public void Parse_PdoBlockGarbage_KeepsStationIdentityAndFlagsLayoutUnobserved()
+    {
+        ArchiveBuilder builder = new ArchiveBuilder()
+            .Master(1, Version, 2000)
+            .Station(1, Vendor, Product, Revision)
+            .Trailer(1)
+            .PdoBlockPrefix();
+        builder.AppendRaw(new byte[] { 0x77, 0x77, 0x77, 0x77, 0x01, 0x00, 0x00, 0x00 });
+        byte[] raw = builder.Build();
+
+        var parsed = new EtherCatArchiveReader(raw).Parse();
+
+        var station = Assert.Single(parsed.Stations);
+        Assert.Equal(Vendor, station.VendorId);
+        Assert.Equal("layout_unobserved", parsed.PdoParseStatus);
+        Assert.Empty(parsed.PdoEntries);
+        Assert.NotNull(parsed.PdoIssue);
+        Assert.Equal(EtherCatErrorCodes.StationLayout, parsed.PdoIssue!.Code);
+    }
+
+    [Fact]
+    public void Parse_NoPdoPrefix_ReportsStationBlocksAbsent()
+    {
+        byte[] raw = new ArchiveBuilder()
+            .Master(1, Version, 2000)
+            .Station(1, Vendor, Product, Revision)
+            .Trailer(1)
+            .Build();
+
+        var parsed = new EtherCatArchiveReader(raw).Parse();
+
+        Assert.Single(parsed.Stations);
+        Assert.Equal("station_blocks_absent", parsed.PdoParseStatus);
+        Assert.Empty(parsed.PdoEntries);
+        Assert.Null(parsed.PdoIssue);
+    }
+
     // ---------- Service: fallback, ecgvt, axis binding ----------
 
     [Fact]
@@ -207,7 +263,7 @@ public class EtherCatDiagnosticsTests
     }
 
     [Theory]
-    [InlineData(1, "bound")]
+    [InlineData(1, "unresolved")]
     [InlineData(5, "unresolved")]
     [InlineData(-1, "unbound")]
     public void Diagnose_AxisBinding_FollowsStationIdConservatively(int stationId, string expectedStatus)
@@ -228,6 +284,42 @@ public class EtherCatDiagnosticsTests
             var axis = Assert.Single(root.GetProperty("axes").EnumerateArray());
             Assert.Equal(expectedStatus, axis.GetProperty("BindingStatus").GetString());
             Assert.Equal(stationId, axis.GetProperty("SlaveStationId").GetInt32());
+
+            if (stationId >= 0)
+            {
+                string? bindingNote = axis.GetProperty("BindingNote").GetString();
+                Assert.NotNull(bindingNote);
+                Assert.NotEmpty(bindingNote);
+                Assert.Contains(root.GetProperty("findings").EnumerateArray(),
+                    f => f.GetProperty("Code").GetString() == EtherCatErrorCodes.AxisBindingUnverified);
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Diagnose_PdoLayoutFailure_KeepsStationAndAddsWarningFinding()
+    {
+        string dir = UniqueDir();
+        try
+        {
+            ArchiveBuilder builder = new ArchiveBuilder()
+                .Master(1, Version, 2000)
+                .Station(1, Vendor, Product, Revision)
+                .Trailer(1)
+                .PdoBlockPrefix();
+            builder.AppendRaw(new byte[] { 0x77, 0x77, 0x77, 0x77, 0x01, 0x00, 0x00, 0x00 });
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), builder.Build());
+
+            JsonElement root = Diagnose(dir, null);
+
+            Assert.Single(root.GetProperty("stations").EnumerateArray());
+            Assert.Equal("layout_unobserved", root.GetProperty("pdo").GetProperty("parseStatus").GetString());
+            Assert.Contains(root.GetProperty("findings").EnumerateArray(),
+                f => f.GetProperty("Code").GetString() == EtherCatErrorCodes.PdoLayoutUnobserved);
         }
         finally
         {
@@ -592,6 +684,21 @@ public class EtherCatDiagnosticsTests
             {
                 Frame(firstTag + (uint)i, fields[i]);
             }
+            return this;
+        }
+
+        public ArchiveBuilder PdoBlockPrefix()
+        {
+            _b.AddRange(BitConverter.GetBytes(0x20000000u));
+            _b.AddRange(BitConverter.GetBytes(4u));
+            _b.AddRange(new byte[4]);
+            _b.AddRange(BitConverter.GetBytes(0x20000101u));
+            return this;
+        }
+
+        public ArchiveBuilder AppendRaw(byte[] raw)
+        {
+            _b.AddRange(raw);
             return this;
         }
 
