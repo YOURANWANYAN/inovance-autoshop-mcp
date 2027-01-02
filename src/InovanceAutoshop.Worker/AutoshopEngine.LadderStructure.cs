@@ -177,8 +177,11 @@ partial class AutoshopEngine
             {
                 pous = new List<LdPouResult>();
             }
-            var childFindings = childResult.TryGetPropertyValue("findings", out var fVal) ? fVal : null;
-            var childUnverified = childResult.TryGetPropertyValue("unverified", out var uVal) ? uVal : null;
+            // Nodes owned by childResult must be detached (deep-cloned) before attaching them to the
+            // parent response object; assigning a still-parented JsonNode throws
+            // "The node already has a parent." (observed on the first real live run).
+            var childFindings = childResult.TryGetPropertyValue("findings", out var fVal) ? fVal?.DeepClone() : null;
+            var childUnverified = childResult.TryGetPropertyValue("unverified", out var uVal) ? uVal?.DeepClone() : null;
 
             // Re-add requested-but-missing POU records as managed not_found entries (no native call).
             var missingResults = missing.Select(missingName =>
@@ -201,7 +204,7 @@ partial class AutoshopEngine
             string topStatus = isolationFatal || !childOk ? "failed" : summary.ErrorCount > 0 ? "partial" : "ok";
             bool topOk = !isolationFatal && childOk && summary.ErrorCount == 0;
 
-            var environment = childResult.TryGetPropertyValue("environment", out var envVal) ? envVal : null;
+            var environment = childResult.TryGetPropertyValue("environment", out var envVal) ? envVal?.DeepClone() : null;
             JsonNode pousNodeOut = JsonSerializer.SerializeToNode(pous, LdStructureJson.Options) ?? new JsonArray();
 
             var isolationFinding = workspaceIsolation == "temp_clone"
