@@ -319,7 +319,58 @@ public class HmiVariableExportP0P1LiveTests
             if (rAllConflict.ExitCode == 0)
                 Assert.False(Json(rAllConflict.Stdout).GetProperty("ok").GetBoolean());
 
-            // D2: empty selected table with an existing address map -> success with 0 data rows (not ADDR_MAP_MISSING).
+            // Type coverage: BYTE (UInt8) and system union _uBOOL8_UNION_DUT (overlapping member addresses)
+            // plus an array of unions must match the native overlapping layout.
+            string unionHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_union_byte");
+            string unionDir = Path.GetDirectoryName(unionHcp)!;
+            var rUnionAdd = RunCli("autoshop_upsert_variables", new
+            {
+                projectPath = unionHcp,
+                tableName = "MainVar",
+                variables = new[]
+                {
+                    new { name = "vByte", dataType = "BYTE", comment = "BYTE test" },
+                    new { name = "vU8", dataType = "_uBOOL8_UNION_DUT", comment = "union test" },
+                    new { name = "vArrU8", dataType = "_uBOOL8_UNION_DUT[2]", comment = "union array test" }
+                }
+            });
+            Assert.True(rUnionAdd.ExitCode == 0, rUnionAdd.Stdout + "\n" + rUnionAdd.Stderr);
+            Assert.True(Json(rUnionAdd.Stdout).GetProperty("ok").GetBoolean(), rUnionAdd.Stdout);
+            File.AppendAllText(Path.Combine(unionDir, "VarNameAndAddr.csv"),
+                "vByte\t0X2250F00\tBYTE\t1\r\nvU8\t0X2250F10\tunion\t1\r\nvArrU8\t0X2250F20\tunion array\t1\r\n",
+                Encoding.Unicode);
+            string unionOutDir = NewOutDir(tempRoot, "union_byte");
+            string unionOut = Path.Combine(unionOutDir, "types.csv");
+            var rUnion = RunCli("autoshop_export_hmi_variables", new { projectPath = unionHcp, tables = new[] { "MainVar" }, outputPath = unionOut, addressSync = "never", overwrite = false });
+            Assert.True(rUnion.ExitCode == 0, rUnion.Stdout + "\n" + rUnion.Stderr);
+            JsonElement unionRoot = Json(rUnion.Stdout);
+            Assert.True(unionRoot.GetProperty("ok").GetBoolean(), rUnion.Stdout);
+            Assert.Equal(90, unionRoot.GetProperty("rowCount").GetInt32());
+            string[] typeRows = DataRows(ReadStrictGbkLines(unionOut));
+            Assert.Equal(90, typeRows.Length);
+            static string AddressField(string row) => row.Split(',')[5].Trim('"');
+            static uint BitOf(string addr) => Convert.ToUInt32(addr.Substring(3), 16);
+            string byteRow = Assert.Single(typeRows, r => r.StartsWith("\"vByte\",", StringComparison.Ordinal));
+            Assert.Contains(",\"UInt8\",\"1\",\"1\",\"UW ", byteRow);
+            string u8Ab0 = typeRows.Single(r => r.StartsWith("\"vU8.ab[0]\",", StringComparison.Ordinal));
+            Assert.Contains(",\"Bool\",\"1\",\"1\",\"UB ", u8Ab0);
+            uint u8Base = BitOf(AddressField(u8Ab0));
+            string u8Byte = typeRows.Single(r => r.StartsWith("\"vU8.byte0\",", StringComparison.Ordinal));
+            Assert.Contains(",\"UInt8\",\"1\",\"1\",\"UW ", u8Byte);
+            Assert.Equal(u8Base, BitOf(AddressField(u8Byte)));
+            string u8Ab7 = typeRows.Single(r => r.StartsWith("\"vU8.ab[7]\",", StringComparison.Ordinal));
+            Assert.StartsWith("UB ", AddressField(u8Ab7));
+            Assert.Equal(u8Base + 7, BitOf(AddressField(u8Ab7)));
+            string arrAb0 = typeRows.Single(r => r.StartsWith("\"vArrU8[0].ab[0]\",", StringComparison.Ordinal));
+            uint arrBase = BitOf(AddressField(arrAb0));
+            Assert.Contains(",\"UW ", typeRows.Single(r => r.StartsWith("\"vArrU8[0].byte0\",", StringComparison.Ordinal)));
+            Assert.Equal(arrBase, BitOf(AddressField(typeRows.Single(r => r.StartsWith("\"vArrU8[0].byte0\",", StringComparison.Ordinal)))));
+            string arr1Ab0 = typeRows.Single(r => r.StartsWith("\"vArrU8[1].ab[0]\",", StringComparison.Ordinal));
+            Assert.Equal(arrBase + 8, BitOf(AddressField(arr1Ab0)));
+            Assert.StartsWith("UB ", AddressField(arr1Ab0));
+            Assert.Equal(arrBase + 8, BitOf(AddressField(typeRows.Single(r => r.StartsWith("\"vArrU8[1].byte0\",", StringComparison.Ordinal)))));
+
+            // D2: empty selected table with an existing address map
             string emptyHcp = NewProjectCopy(fixtureProject, tempRoot, "proj_empty_table");
             var rEmptyAdd = RunCli("autoshop_upsert_variables", new
             {

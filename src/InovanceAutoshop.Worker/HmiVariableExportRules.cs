@@ -106,7 +106,7 @@ public static class HmiVariableExportRules
         string u = baseType.ToUpperInvariant();
         if (u.StartsWith("STRING", StringComparison.Ordinal) || u.StartsWith("WSTRING", StringComparison.Ordinal))
             return true;
-        return u is "BOOL" or "INT" or "UINT" or "WORD" or "DINT" or "UDINT" or "DWORD" or "REAL" or "LREAL" or "TIME";
+        return u is "BOOL" or "BIT" or "BYTE" or "INT" or "UINT" or "WORD" or "DINT" or "UDINT" or "DWORD" or "REAL" or "LREAL" or "TIME";
     }
 
     // EasyMonitor column C (数据类型) + column D (长度) for a primitive base type.
@@ -128,7 +128,8 @@ public static class HmiVariableExportRules
         }
         return u switch
         {
-            "BOOL" => ("Bool", "1"),
+            "BOOL" or "BIT" => ("Bool", "1"),
+            "BYTE" => ("UInt8", "1"),
             "INT" => ("Int16", "2"),
             "UINT" or "WORD" => ("UInt16", "2"),
             "DINT" => ("Int32", "4"),
@@ -179,7 +180,7 @@ public static class HmiVariableExportRules
 
     public static HmiCsvRow MakeRow(string name, string easyType, string length, uint bitAddr, string baseType, string? comment)
     {
-        bool isBool = baseType.Equals("BOOL", StringComparison.OrdinalIgnoreCase);
+        bool isBool = baseType.Equals("BOOL", StringComparison.OrdinalIgnoreCase) || baseType.Equals("BIT", StringComparison.OrdinalIgnoreCase);
         return new HmiCsvRow(name, easyType, length, MakeAddress(isBool, bitAddr), comment ?? "");
     }
 

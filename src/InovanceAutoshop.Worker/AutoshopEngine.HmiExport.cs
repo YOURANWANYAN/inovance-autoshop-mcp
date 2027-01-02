@@ -35,12 +35,13 @@ namespace InovanceAutoshop.Worker;
 //     上限/下限/初始值 are empty for every row, matching the native export.
 public sealed unsafe partial class AutoshopEngine
 {
-    private sealed record HmiStructMember(string Name, string Type, string Comment);
+    private sealed record HmiStructMember(string Name, string Type, string Comment, int? ExplicitOffsetBits = null);
     private sealed class HmiStructDef
     {
         public string Name = "";
         public int BitLen;
         public bool FromXmlFallback;
+        public bool IsUnion;
         public List<HmiStructMember> Members = new();
     }
 
@@ -604,13 +605,14 @@ public sealed unsafe partial class AutoshopEngine
         return true;
     }
 
-    private void FlattenStruct(HmiExportState st, string table, HmiStructDef def, uint baseAddr, ulong ownerEndExclusive, string prefix, int depth, List<HmiCsvRow> rows)
+    private void FlattenStruct(HmiExportState st, string table, HmiStructDef def, uint baseAddr, ulong ownerEndExclusive, string prefix, int depth, List<HmiCsvRow> rows, bool insideUnion = false)
     {
         if (depth > 16)
         {
             st.FatalIssues.Add(("STRUCT_DEPTH", $"Struct nesting too deep at '{prefix}' ({def.Name})."));
             return;
         }
+        bool suppressLeafRanges = insideUnion || def.IsUnion;
         int offset = 0;
         foreach (HmiStructMember m in def.Members)
         {
@@ -622,7 +624,17 @@ public sealed unsafe partial class AutoshopEngine
                 return;
             }
             bool scalarBool = !ms.IsArray && ms.BaseType.Equals("BOOL", StringComparison.OrdinalIgnoreCase);
-            if (!scalarBool) offset = AlignUp(offset, 16);
+            int memberOffset;
+            if (m.ExplicitOffsetBits.HasValue)
+            {
+                // System unions / explicit-offset definitions: members may intentionally overlap.
+                memberOffset = m.ExplicitOffsetBits.Value;
+            }
+            else
+            {
+                if (!scalarBool) offset = AlignUp(offset, 16);
+                memberOffset = offset;
+            }
 
             int memberBits = GetTypeBitLen(st, m.Type, ms);
             if (memberBits <= 0)
@@ -638,21 +650,21 @@ public sealed unsafe partial class AutoshopEngine
                 if (mapped == null)
                 {
                     st.FatalIssues.Add(("MEMBER_TYPE", $"Unsupported member type '{m.Type}' ({def.Name}.{m.Name}) at '{prefix}'."));
-                    offset += memberBits;
+                    offset = m.ExplicitOffsetBits.HasValue ? Math.Max(offset, memberOffset + memberBits) : memberOffset + memberBits;
                     continue;
                 }
                 int n = ms.IsArray ? ms.ArrayLen : 1;
                 for (int k = 0; k < n; k++)
                 {
                     string nm = ms.IsArray ? $"{prefix}.{m.Name}{HmiVariableExportRules.FormatArrayIndex(k, ms.Dimensions)}" : $"{prefix}.{m.Name}";
-                    ulong rawAddr = (ulong)baseAddr + (ulong)offset + (ulong)k * (ulong)elemBits;
+                    ulong rawAddr = (ulong)baseAddr + (ulong)memberOffset + (ulong)k * (ulong)elemBits;
                     if (!TryCheckLeafAddress(st, table, nm, rawAddr, ownerEndExclusive, out uint addr))
                     {
                         if (st.FatalIssues.Count >= 20) break;
                         continue;
                     }
                     rows.Add(HmiVariableExportRules.MakeRow(nm, mapped.Value.EasyType, mapped.Value.Length, addr, ms.BaseType, HmiVariableExportRules.StructMemberComment(ms.IsArray, m.Comment)));
-                    RecordLeafRange(st, table, nm, addr, elemBits);
+                    if (!suppressLeafRanges) RecordLeafRange(st, table, nm, addr, elemBits);
                 }
             }
             else
@@ -661,7 +673,7 @@ public sealed unsafe partial class AutoshopEngine
                 if (sub == null || sub.Members.Count == 0)
                 {
                     st.FatalIssues.Add(("UNKNOWN_STRUCT", $"Struct type '{ms.BaseType}' ({def.Name}.{m.Name}) could not be resolved at '{prefix}'."));
-                    offset += memberBits;
+                    offset = m.ExplicitOffsetBits.HasValue ? Math.Max(offset, memberOffset + memberBits) : memberOffset + memberBits;
                     continue;
                 }
                 int n = ms.IsArray ? ms.ArrayLen : 1;
@@ -669,13 +681,13 @@ public sealed unsafe partial class AutoshopEngine
                 if (subElemBits <= 0)
                 {
                     st.FatalIssues.Add(("UNKNOWN_STRUCT_SIZE", $"Struct type '{ms.BaseType}' ({def.Name}.{m.Name}) has no resolvable size at '{prefix}'."));
-                    offset += memberBits;
+                    offset = m.ExplicitOffsetBits.HasValue ? Math.Max(offset, memberOffset + memberBits) : memberOffset + memberBits;
                     continue;
                 }
                 for (int k = 0; k < n; k++)
                 {
                     string nm = ms.IsArray ? $"{prefix}.{m.Name}{HmiVariableExportRules.FormatArrayIndex(k, ms.Dimensions)}" : $"{prefix}.{m.Name}";
-                    ulong rawSubAddr = (ulong)baseAddr + (ulong)offset + (ulong)k * (ulong)subElemBits;
+                    ulong rawSubAddr = (ulong)baseAddr + (ulong)memberOffset + (ulong)k * (ulong)subElemBits;
                     if (rawSubAddr >= ownerEndExclusive)
                     {
                         st.FatalIssues.Add(("ADDR_LAYOUT_OUT_OF_RANGE",
@@ -683,10 +695,16 @@ public sealed unsafe partial class AutoshopEngine
                         break;
                     }
                     ulong subEnd = Math.Min(ownerEndExclusive, rawSubAddr + (ulong)subElemBits);
-                    FlattenStruct(st, table, sub, (uint)rawSubAddr, subEnd, nm, depth + 1, rows);
+                    FlattenStruct(st, table, sub, (uint)rawSubAddr, subEnd, nm, depth + 1, rows, suppressLeafRanges);
                 }
             }
-            offset += memberBits;
+            offset = m.ExplicitOffsetBits.HasValue ? Math.Max(offset, memberOffset + memberBits) : memberOffset + memberBits;
+        }
+        if (def.IsUnion && !insideUnion)
+        {
+            int unionBits = GetScalarBitLen(st, def.Name);
+            if (unionBits <= 0) unionBits = offset;
+            if (unionBits > 0) RecordLeafRange(st, table, prefix, baseAddr, unionBits);
         }
     }
 
@@ -789,7 +807,8 @@ public sealed unsafe partial class AutoshopEngine
             string u = baseType.ToUpperInvariant();
             len = u switch
             {
-                "BOOL" => 1,
+                "BOOL" or "BIT" => 1,
+                "BYTE" => 8,
                 "INT" or "UINT" or "WORD" => 16,
                 "DINT" or "UDINT" or "DWORD" or "REAL" => 32,
                 "LREAL" => 64,
@@ -873,8 +892,12 @@ public sealed unsafe partial class AutoshopEngine
             foreach (XElement mem in el.Element("Struct")?.Elements("Member") ?? Enumerable.Empty<XElement>())
             {
                 string mn = mem.Element("Name")?.Value.Trim() ?? "";
-                string mt = mem.Element("DataType")?.Value.Trim() ?? "";
+                string mt = ResolveXmlMemberType(mem);
                 if (mn.Length == 0) continue;
+                int? explicitOffset = null;
+                string offText = mem.Element("Offset")?.Value.Trim() ?? "";
+                if (offText.Length > 0 && int.TryParse(offText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int offVal))
+                    explicitOffset = offVal;
                 string mc = "";
                 XElement? nameEl = mem.Element("Name");
                 if (nameEl != null)
@@ -898,8 +921,13 @@ public sealed unsafe partial class AutoshopEngine
                     }
                     else mc = beforeMember.Value.Trim();
                 }
-                def.Members.Add(new HmiStructMember(mn, mt, mc));
+                def.Members.Add(new HmiStructMember(mn, mt, mc, explicitOffset));
             }
+            // Union definitions (e.g. AutoShop _uBOOL8/16/32_UNION_DUT) declare several members at
+            // overlapping bit offsets; their leaf rows legitimately share addresses.
+            def.IsUnion = def.Members.Where(x => x.ExplicitOffsetBits.HasValue)
+                .GroupBy(x => x.ExplicitOffsetBits!.Value)
+                .Any(g => g.Count() > 1);
             st.StructCache[typeName] = def;
             return def;
         }
@@ -908,6 +936,22 @@ public sealed unsafe partial class AutoshopEngine
     }
 
     private HmiStructDef? GetStructDef(HmiExportState st, string typeName) => TryGetStructDefNoRecurse(st, typeName);
+
+    private static string ResolveXmlMemberType(XElement mem)
+    {
+        string mt = mem.Element("DataType")?.Value.Trim() ?? "";
+        if (mt.Equals("ARRAY", StringComparison.OrdinalIgnoreCase))
+        {
+            XElement? arr = mem.Element("Array");
+            if (arr != null)
+            {
+                string elem = arr.Element("DataType")?.Value.Trim() ?? "";
+                string len = arr.Element("Length")?.Value.Trim() ?? "";
+                if (elem.Length > 0 && len.Length > 0) return $"{elem}[{len}]";
+            }
+        }
+        return mt;
+    }
 
     private static XElement? FindSysDataTypeElement(HmiExportState st, string typeName)
     {

@@ -106,6 +106,8 @@ public class HmiVariableExportUnitTests
 
     [Theory]
     [InlineData("BOOL", "Bool", "1")]
+    [InlineData("BIT", "Bool", "1")]
+    [InlineData("BYTE", "UInt8", "1")]
     [InlineData("INT", "Int16", "2")]
     [InlineData("DINT", "Int32", "4")]
     [InlineData("REAL", "Float", "4")]
@@ -128,6 +130,8 @@ public class HmiVariableExportUnitTests
         HmiCsvRow row = HmiVariableExportRules.MakeRow("X_Coil[2]", "Bool", "1", 0x2201BB2, "BOOL", "电机过载NC");
         Assert.Equal("UB 2201BB2", row.Address);
         Assert.Equal("UW 0603E80", HmiVariableExportRules.MakeRow("fSpeed", "Float", "4", 0x0603E80, "REAL", "").Address);
+        Assert.Equal("UW 2250E70", HmiVariableExportRules.MakeRow("vByte", "UInt8", "1", 0x2250E70, "BYTE", "").Address);
+        Assert.Equal("UB 22503B6", HmiVariableExportRules.MakeRow("vBit", "Bool", "1", 0x22503B6, "BIT", "").Address);
     }
 
     [Fact]
