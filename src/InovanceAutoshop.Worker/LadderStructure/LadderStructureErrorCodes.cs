@@ -28,14 +28,8 @@ public static class LadderStructureErrorCodes
     /// <summary>Unrecognized element type / vtable RVA / layout; the element is reported as unknown.</summary>
     public const string FormatUnsupported = "E_LADDER_FORMAT_UNSUPPORTED";
 
-    /// <summary>A requested conn/elem/elementId could not be located in the observed snapshot.</summary>
-    public const string ElementNotFound = "E_LADDER_ELEMENT_NOT_FOUND";
-
-    /// <summary>File / IL / STB code hash does not match the in-session baseline (concurrent edit).</summary>
-    public const string HashMismatch = "E_LADDER_HASH_MISMATCH";
-
-    /// <summary>Network membership / element location is ambiguous and cannot be reported as certain.</summary>
-    public const string DispatchUncertain = "E_LADDER_DISPATCH_UNCERTAIN";
+    /// <summary>A ladder POU opened and traversed successfully but contains zero observed elements.</summary>
+    public const string EmptyPou = "E_LADDER_EMPTY_POU";
 
     /// <summary>Required native module / version / template gate failed (ElementEntity.dll SHA etc.).</summary>
     public const string NativeModuleMissing = "E_NATIVE_MODULE_MISSING";

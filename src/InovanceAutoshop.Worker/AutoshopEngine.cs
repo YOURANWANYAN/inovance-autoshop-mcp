@@ -290,6 +290,7 @@ public sealed unsafe partial class AutoshopEngine
                 "gui_probe" => HandleGuiProbe(args),
                 "read_pou" => HandleReadPou(args),
                 "read_ladder_structure" => HandleReadLadderStructure(args),
+                IsolatedLdStructureRunner.RawActionName => HandleReadLadderStructureChild(args),
                 "read_modbus_mappings" => HandleReadModbusMappings(args),
                 "review_modbus_mappings" => HandleReviewModbusMappings(args),
                 "diagnose_ethercat" => HandleDiagnoseEtherCat(args),

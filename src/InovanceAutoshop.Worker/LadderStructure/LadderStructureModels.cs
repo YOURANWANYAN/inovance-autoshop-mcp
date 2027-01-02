@@ -146,6 +146,7 @@ public sealed record LdPouResult(
     LdPouIdentity Identity,
     string? FileSha256,
     LdIlInfo Il,
+    int ConnectorCount,
     IReadOnlyList<LdElementDto> Elements,
     IReadOnlyList<LdConnectorDto> Connectors,
     IReadOnlyList<LdStbDto> Stbs,

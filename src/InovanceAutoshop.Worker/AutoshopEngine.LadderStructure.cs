@@ -3,16 +3,19 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using InovanceAutoshop.Worker.LadderStructure;
 
 namespace InovanceAutoshop.Worker;
 
 /// <summary>
-/// LD-A: read-only ladder structure inspection. Reuses the validated native traversal
-/// (EnumerateLadderElements / ReadLadderElementText / BuildLadderSnapshot / STB getters) but never
-/// saves, converts, rebuilds IL, or writes any project file. Network numbers are NOT a native fact:
-/// only connector clusters and y-overlap inference are reported, always uncertain.
+/// LD-A: read-only ladder structure inspection. The long-lived parent only resolves the read-only
+/// workspace, filters the HCP records, assembles the child request and maps the child result. The
+/// native project session, IL decompile and ladder snapshot are built inside a one-shot isolated
+/// child Worker (see <see cref="IsolatedLdStructureRunner"/>); the child exits so the OS reclaims
+/// native memory and handles. Network numbers are NOT a native fact: only connector clusters and
+/// y-overlap inference are reported, always uncertain.
 /// </summary>
 partial class AutoshopEngine
 {
@@ -22,21 +25,20 @@ partial class AutoshopEngine
         List<string> requestedPouNames = GetOptionalStringList(args, "pouNames");
         bool includeRawElements = GetBool(args, "includeRawElements", false);
 
+        // Managed parent work: read-only workspace resolution + HCP record filtering only.
         ProjectWorkspaceContext ws;
         XDocument doc;
-        bool isH530;
         try
         {
             ws = HcppContainer.ResolveReadOnly(projectPath);
             doc = HcpProjectXml.LoadHcp(ws.HcpPath);
-            isH530 = HcpProjectXml.IsH530Document(doc);
         }
         catch (Exception ex)
         {
             return new
             {
                 ok = false,
-                status = "ladder_structure",
+                status = "failed",
                 read_only = true,
                 errorCode = LadderStructureErrorCodes.FormatUnsupported,
                 error = "工程快照/清单解析失败：" + ex.Message,
@@ -62,8 +64,209 @@ partial class AutoshopEngine
             records = allRecords;
         }
 
-        // Native environment gate + session. A failed session/native gate is an environment-level
-        // failure: POU metadata from the HCP is still listed, but no native snapshot is produced.
+        // Assemble the isolated child request. The child owns every native call.
+        var recordPayload = new JsonArray();
+        foreach (var rec in records)
+        {
+            recordPayload.Add(new JsonObject
+            {
+                ["caption"] = rec.Caption,
+                ["fileName"] = rec.FileName,
+                ["fileType"] = rec.FileType,
+                ["progType"] = rec.ProgType,
+                ["pouId"] = rec.PouId,
+                ["timerMs"] = rec.TimerMs
+            });
+        }
+
+        var childArgs = new JsonObject
+        {
+            ["projectDir"] = ws.ProjectDir,
+            ["hcpPath"] = ws.HcpPath,
+            ["projectName"] = ws.ProjectName,
+            ["snapshotPath"] = ws.SnapshotPath,
+            ["includeRawElements"] = includeRawElements,
+            ["records"] = recordPayload
+        };
+
+        JsonObject childResult;
+        try
+        {
+            childResult = IsolatedLdStructureRunner.Run(AutoShopDir, childArgs);
+        }
+        catch (Exception ex)
+        {
+            return new
+            {
+                ok = false,
+                status = "failed",
+                read_only = true,
+                project = ws.ProjectName,
+                hcpPath = ws.HcpPath,
+                snapshotPath = ws.SnapshotPath,
+                snapshotUtc = ws.SnapshotUtc,
+                snapshotWarning = ws.SnapshotWarning,
+                errorCode = "E_LD_STRUCTURE_ISOLATION_FAILED",
+                error = "隔离 Worker 启动/通信失败：" + ex.Message,
+                pous = Array.Empty<LdPouResult>()
+            };
+        }
+
+        // Parent maps the child result. Isolation/timeout/exited fatal errors surface with the child
+        // worker info and stderr summary; DLL path/SHA come back from the child when it initialized.
+        bool isolationFatal = childResult.TryGetPropertyValue("errorCode", out var fatalCode) &&
+            fatalCode?.GetValue<string>() is { } fatalCodeStr &&
+            (fatalCodeStr is "E_LD_STRUCTURE_ISOLATION_FAILED" or "E_LD_STRUCTURE_WORKER_EXITED" or "E_LD_STRUCTURE_TIMEOUT");
+
+        JsonArray? pousNode = childResult.TryGetPropertyValue("pous", out var pousVal) ? pousVal as JsonArray : null;
+        var childFindings = childResult.TryGetPropertyValue("findings", out var fVal) ? fVal?.AsArray() : null;
+        var childUnverified = childResult.TryGetPropertyValue("unverified", out var uVal) ? uVal?.AsArray() : null;
+
+        // Re-add requested-but-missing POU records as managed not_found entries (no native call).
+        var missingResults = missing.Select(missingName =>
+        {
+            var identity = new LdPouIdentity(missingName, "", "UNKNOWN", "UNKNOWN", 0, 0, 0, null);
+            return LdStructureMapper.MapPou(
+                identity, null, new LdIlInfo("unavailable", null, null), null,
+                includeRawElements,
+                new[] { $"POU '{missingName}' 不在工程清单中。" },
+                new[] { "contact_coil_direction_not_resolved", "network_ordinal_inferred_not_native" },
+                LadderStructureErrorCodes.PouNotFound,
+                $"POU '{missingName}' 不存在于工程 '{ws.ProjectName}'。");
+        }).ToList();
+
+        JsonArray finalPous;
+        if (pousNode != null)
+        {
+            foreach (var m in missingResults)
+                pousNode.Add(JsonSerializer.SerializeToNode(m, Program.WireJson));
+            finalPous = pousNode;
+        }
+        else
+        {
+            finalPous = new JsonArray();
+            foreach (var m in missingResults)
+                finalPous.Add(JsonSerializer.SerializeToNode(m, Program.WireJson));
+        }
+
+        // Summary counts: not_ladder / empty are normal diagnostics, not errors.
+        int okCount = 0, emptyCount = 0, notLadderCount = 0, notFoundCount = 0, errorCount = 0;
+        int elementCount = 0, connectorCount = 0, stbCount = 0;
+        foreach (var node in finalPous)
+        {
+            if (node is not JsonObject pou) continue;
+            string status = pou.TryGetPropertyValue("Status", out var s) ? s?.GetValue<string>() ?? "" : "";
+            switch (status)
+            {
+                case "ok": okCount++; break;
+                case "empty": emptyCount++; break;
+                case "not_ladder": notLadderCount++; break;
+                case "not_found": notFoundCount++; break;
+                default: errorCount++; break;
+            }
+            if (pou.TryGetPropertyValue("Elements", out var el)) elementCount += el?.AsArray().Count ?? 0;
+            if (pou.TryGetPropertyValue("ConnectorCount", out var cc)) connectorCount += cc?.GetValue<int>() ?? 0;
+            if (pou.TryGetPropertyValue("Stbs", out var st)) stbCount += st?.AsArray().Count ?? 0;
+        }
+
+        bool childOk = childResult.TryGetPropertyValue("ok", out var okVal) && okVal?.GetValue<bool>() == true;
+        string topStatus = isolationFatal || !childOk ? "failed" : errorCount > 0 ? "partial" : "ok";
+        bool topOk = !isolationFatal && childOk && errorCount == 0;
+
+        var summary = new
+        {
+            pouCount = finalPous.Count,
+            okCount,
+            emptyCount,
+            notLadderCount,
+            notFoundCount,
+            errorCount,
+            elementCount,
+            connectorCount,
+            stbCount
+        };
+
+        var environment = childResult.TryGetPropertyValue("environment", out var envVal) ? envVal : null;
+
+        return new
+        {
+            ok = topOk,
+            status = topStatus,
+            read_only = true,
+            project = ws.ProjectName,
+            hcpPath = ws.HcpPath,
+            snapshotPath = ws.SnapshotPath,
+            snapshotUtc = ws.SnapshotUtc,
+            snapshotWarning = ws.SnapshotWarning,
+            environment,
+            summary,
+            pous = finalPous,
+            findings = childFindings,
+            unverified = childUnverified,
+            errorCode = childResult.TryGetPropertyValue("errorCode", out var ec) ? ec?.GetValue<string>() : null,
+            error = childResult.TryGetPropertyValue("error", out var err) ? err?.GetValue<string>() : null
+        };
+    }
+
+    // Raw child action for IsolatedLdStructureRunner: opens the native session, decompiles IL and
+    // builds the read-only snapshot for each matched record, then the child exits.
+    private object HandleReadLadderStructureChild(JsonElement args)
+    {
+        string projectDir = GetStr(args, "projectDir") ?? "";
+        string hcpPath = GetStr(args, "hcpPath") ?? "";
+        string projectName = GetStr(args, "projectName") ?? "";
+        string? snapshotPath = GetStr(args, "snapshotPath");
+        bool includeRawElements = GetBool(args, "includeRawElements", false);
+
+        var ws = new ProjectWorkspaceContext
+        {
+            ProjectDir = projectDir,
+            HcpPath = hcpPath,
+            ProjectName = projectName,
+            SnapshotPath = snapshotPath
+        };
+
+        XDocument doc;
+        bool isH530;
+        try
+        {
+            doc = HcpProjectXml.LoadHcp(ws.HcpPath);
+            isH530 = HcpProjectXml.IsH530Document(doc);
+        }
+        catch (Exception ex)
+        {
+            return new
+            {
+                ok = false,
+                environment = EnvironmentBlock(null, null, false),
+                pous = Array.Empty<LdPouResult>(),
+                findings = Array.Empty<string>(),
+                unverified = TopUnverified(),
+                errorCode = LadderStructureErrorCodes.FormatUnsupported,
+                error = "工程清单解析失败：" + ex.Message
+            };
+        }
+
+        var records = new List<HcpFileRecord>();
+        if (args.TryGetProperty("records", out var recs) && recs.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var r in recs.EnumerateArray())
+            {
+                records.Add(new HcpFileRecord(
+                    Id: 0,
+                    FileType: r.GetProperty("fileType").GetInt32(),
+                    ProgType: r.GetProperty("progType").GetInt32(),
+                    Caption: r.GetProperty("caption").GetString() ?? "",
+                    Alias: "",
+                    FileName: r.GetProperty("fileName").GetString() ?? "",
+                    PouId: r.TryGetProperty("pouId", out var pid) ? pid.GetInt32() : 0,
+                    CreateTime: "",
+                    LastModifyTime: "",
+                    FileDesc: "",
+                    TimerMs: r.TryGetProperty("timerMs", out var tm) ? tm.GetInt32() : 0));
+            }
+        }
+
         LadderNativeEnv? env = null;
         string? envErrorCode = null;
         string? envError = null;
@@ -85,86 +288,50 @@ partial class AutoshopEngine
         }
 
         var results = new List<LdPouResult>();
-        var topFindings = new List<string>();
-        var topUnverified = new List<string>
-        {
-            "observed_record_structure_only",
-            "contact_coil_direction_not_resolved",
-            "network_ordinal_inferred_not_native",
-            "logic_semantics_not_verified",
-            "compile_state_not_verified",
-            "online_state_not_verified"
-        };
-
-        foreach (string missingName in missing)
-        {
-            var identity = new LdPouIdentity(missingName, "", "UNKNOWN", "UNKNOWN", 0, 0, 0, null);
-            results.Add(LdStructureMapper.MapPou(
-                identity, null, new LdIlInfo("unavailable", null, null), null,
-                includeRawElements,
-                new[] { $"POU '{missingName}' 不在工程清单中。" },
-                Array.Empty<string>(),
-                LadderStructureErrorCodes.PouNotFound,
-                $"POU '{missingName}' 不存在于工程 '{ws.ProjectName}'。"));
-        }
-
         try
         {
             foreach (var rec in records)
-            {
                 results.Add(InspectStructurePou(ws, session, env, envErrorCode, envError, rec, includeRawElements));
-            }
         }
         finally
         {
             session?.Dispose();
         }
 
-        var ladder = results.Where(r => r.ErrorCode != LadderStructureErrorCodes.NotLadder && r.ErrorCode != LadderStructureErrorCodes.PouNotFound).ToList();
-        var summary = new
-        {
-            pouCount = results.Count,
-            ladderCount = ladder.Count,
-            notLadderCount = results.Count - ladder.Count,
-            errorCount = results.Count(r => r.ErrorCode != null),
-            elementCount = results.Sum(r => r.Elements.Count),
-            connectorCount = results.Sum(r => r.Connectors.Count),
-            stbCount = results.Sum(r => r.Stbs.Count)
-        };
-
-        var environment = new
-        {
-            autoShopVersion = AutoShopVersion,
-            elementEntityPath = env?.ElementEntityPath,
-            elementEntitySha256 = env?.ElementEntitySha256,
-            elementEntityMatchesVerified = env != null,
-            nativeEnvAvailable = env != null
-        };
-
+        var findings = new List<string>();
         if (envErrorCode != null)
-        {
-            topFindings.Add($"原生环境门禁未通过（{envErrorCode}）：未对任何 POU 产出原生结构快照。");
-        }
+            findings.Add($"原生环境门禁未通过（{envErrorCode}）：未对任何 POU 产出原生结构快照。");
 
         return new
         {
             ok = envErrorCode == null,
-            status = "ladder_structure",
-            read_only = true,
-            project = ws.ProjectName,
-            hcpPath = ws.HcpPath,
-            snapshotPath = ws.SnapshotPath,
-            snapshotUtc = ws.SnapshotUtc,
-            snapshotWarning = ws.SnapshotWarning,
-            environment,
-            summary,
+            environment = EnvironmentBlock(env?.ElementEntityPath, env?.ElementEntitySha256, env != null),
             pous = results,
-            findings = topFindings,
-            unverified = topUnverified,
+            findings,
+            unverified = TopUnverified(),
             errorCode = envErrorCode,
             error = envError
         };
     }
+
+    private object EnvironmentBlock(string? elementEntityPath, string? elementEntitySha256, bool nativeEnvAvailable) => new
+    {
+        autoShopVersion = AutoShopVersion,
+        elementEntityPath,
+        elementEntitySha256,
+        elementEntityMatchesVerified = nativeEnvAvailable,
+        nativeEnvAvailable
+    };
+
+    private static string[] TopUnverified() => new[]
+    {
+        "observed_record_structure_only",
+        "contact_coil_direction_not_resolved",
+        "network_ordinal_inferred_not_native",
+        "logic_semantics_not_verified",
+        "compile_state_not_verified",
+        "online_state_not_verified"
+    };
 
     private LdPouResult InspectStructurePou(
         ProjectWorkspaceContext ws,
@@ -213,13 +380,9 @@ partial class AutoshopEngine
         var unverified = new List<string>(baseUnverified);
 
         if (!File.Exists(fullPath))
-        {
             return FailPou(identity, LadderStructureErrorCodes.FileNotFound, $"LD 文件不存在：{fullPath}", findings, unverified);
-        }
         if (IsFileExclusivelyLocked(fullPath))
-        {
             return FailPou(identity, LadderStructureErrorCodes.FileLocked, $"LD 文件被其他进程独占占用：{fullPath}", findings, unverified);
-        }
 
         string fileSha;
         try
@@ -261,9 +424,7 @@ partial class AutoshopEngine
         {
             pLd = CreateLDData();
             if (!BaseDataOpen(pLd, fullPath))
-            {
                 return FailPou(identity, LadderStructureErrorCodes.OpenFailed, $"BaseDataOpen 打开失败：{fullPath}", findings, unverified, fileSha, ilInfo);
-            }
 
             var raw = BuildReadOnlySnapshot(pLd, env!, il, out string? traverseWarning);
             if (traverseWarning != null) findings.Add(traverseWarning);

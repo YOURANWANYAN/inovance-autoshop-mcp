@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace InovanceAutoshop.Worker.LadderStructure;
 
 /// <summary>
@@ -49,18 +52,22 @@ public static class LdStructureMapper
         return result;
     }
 
-    public static IReadOnlyList<LdConnectorDto> MapConnectors(IReadOnlyList<LdRawElement> elements)
+    public static IReadOnlyList<LdConnectorDto> MapConnectors(IReadOnlyList<LdRawElement> elements, int nativeConnectorCount)
     {
         var byConn = elements
             .GroupBy(e => e.Conn)
             .OrderBy(g => g.Key)
             .ToList();
 
-        var unsupported = new[]
+        var unsupported = new List<string>
         {
             "endpoint_pin_direction_not_resolved",
             "left/right_connection_pins_not_parsed"
         };
+        if (nativeConnectorCount > byConn.Count)
+        {
+            unsupported.Add("empty_connector_has_no_member_group");
+        }
 
         var result = new List<LdConnectorDto>(byConn.Count);
         foreach (var g in byConn)
@@ -107,7 +114,10 @@ public static class LdStructureMapper
 
     /// <summary>
     /// Cluster elements into connector groups merged by y-overlap. There is no native network ordinal:
-    /// every cluster reports <see cref="LdNetworkClusterDto.Ordinal"/> = null and <see cref="LdNetworkClusterDto.Uncertain"/> = true.
+    /// every cluster reports <see cref="LdNetworkClusterDto.Ordinal"/> = null and <see cref="LdNetworkClusterDto.Uncertain"/>
+    /// = true. The cluster id is a content-derived hash, never a sequential network number. All clusters
+    /// carry <see cref="LdNetworkClusterDto.Confidence"/> = "low": a y-overlap merge is an inference, not a
+    /// proven same-network boundary.
     /// </summary>
     public static IReadOnlyList<LdNetworkClusterDto> Cluster(IReadOnlyList<LdRawElement> elements)
     {
@@ -128,7 +138,7 @@ public static class LdStructureMapper
         int Find(int x) => parent[x] == x ? x : parent[x] = Find(parent[x]);
         void Union(int a, int b) { parent[Find(a)] = Find(b); }
 
-        // Merge connector groups whose y intervals overlap (parallel branches on the same network).
+        // Merge connector groups whose y intervals overlap (parallel branches on the same inferred network).
         for (int i = 0; i < n; i++)
         {
             for (int j = i + 1; j < n; j++)
@@ -146,9 +156,8 @@ public static class LdStructureMapper
             .ToList();
 
         var result = new List<LdNetworkClusterDto>(clusters.Count);
-        for (int idx = 0; idx < clusters.Count; idx++)
+        foreach (var group in clusters)
         {
-            var group = clusters[idx];
             var memberConnectors = group.Select(c => c.Conn.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToList();
             var memberElements = group
                 .SelectMany(c => c.Elements)
@@ -157,24 +166,33 @@ public static class LdStructureMapper
                 .Select(e => $"c{e.Conn}e{e.Elem}")
                 .ToList();
 
+            var yMin = group.Min(c => c.YMin);
             var ambiguity = new List<string> { "native_network_ordinal_unavailable", "endpoint_pin_direction_not_resolved" };
             if (group.Count > 1) ambiguity.Add("connector_groups_overlap_y");
 
-            string confidence = group.Count == 1 ? "low" : "medium";
             result.Add(new LdNetworkClusterDto(
-                ClusterId: $"N{idx:000}",
+                ClusterId: MakeClusterId(yMin, memberElements),
                 Ordinal: null,
                 OrdinalSource: "unavailable",
                 InferenceBasis: "connector-membership+y-overlap",
-                Confidence: confidence,
+                Confidence: "low",
                 Uncertain: true,
                 MemberConnectors: memberConnectors,
                 MemberElementIds: memberElements,
-                YMin: group.Min(c => c.YMin),
+                YMin: yMin,
                 YMax: group.Max(c => c.YMax),
                 AmbiguityReasons: ambiguity));
         }
         return result;
+    }
+
+    private static string MakeClusterId(int yMin, IReadOnlyList<string> memberElementIds)
+    {
+        string seed = yMin + "|" + string.Join(",", memberElementIds);
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
+        var sb = new StringBuilder(16);
+        foreach (byte b in hash[..6]) sb.Append(b.ToString("x2"));
+        return "inferred-" + sb.ToString();
     }
 
     /// <summary>Project a raw snapshot into the DTO. IncludeRawElements gates codeHead/raw detail only; protected STB length/hash/geometry/signatures are always retained.</summary>
@@ -192,10 +210,11 @@ public static class LdStructureMapper
         if (snapshot is null)
         {
             return new LdPouResult(
-                Status: errorCode is null ? "ok" : "failed",
+                Status: DeriveStatus(null, errorCode, 0),
                 Identity: identity,
                 FileSha256: fileSha256,
                 Il: il,
+                ConnectorCount: 0,
                 Elements: Array.Empty<LdElementDto>(),
                 Connectors: Array.Empty<LdConnectorDto>(),
                 Stbs: Array.Empty<LdStbDto>(),
@@ -212,15 +231,25 @@ public static class LdStructureMapper
         }
 
         var elements = MapElements(snapshot.Elements, includeRawElements);
-        var connectors = MapConnectors(snapshot.Elements);
+        var connectors = MapConnectors(snapshot.Elements, snapshot.ConnectorCount);
         var stbs = MapStbs(snapshot.Stbs, includeRawElements);
         var clusters = Cluster(snapshot.Elements);
 
+        var derivedFindings = new List<string>(findings);
+        var status = DeriveStatus(snapshot, errorCode, snapshot.Elements.Count);
+        var effectiveCode = errorCode;
+        if (status == "empty")
+        {
+            effectiveCode ??= LadderStructureErrorCodes.EmptyPou;
+            derivedFindings.Add("LD 打开并遍历成功，但未观察到任何梯形图元素。");
+        }
+
         return new LdPouResult(
-            Status: errorCode is null ? "ok" : "failed",
+            Status: status,
             Identity: identity,
             FileSha256: fileSha256,
             Il: il,
+            ConnectorCount: snapshot.ConnectorCount,
             Elements: elements,
             Connectors: connectors,
             Stbs: stbs,
@@ -230,9 +259,17 @@ public static class LdStructureMapper
             CompareContacts: snapshot.CompareContacts,
             RectOverlapPairs: snapshot.Overlaps.Count,
             RectOverlapSample: snapshot.Overlaps.Take(10).ToList(),
-            Findings: findings,
+            Findings: derivedFindings,
             Unverified: unverified,
-            ErrorCode: errorCode,
+            ErrorCode: effectiveCode,
             Error: error);
+    }
+
+    private static string DeriveStatus(LdRawSnapshot? snapshot, string? errorCode, int elementCount)
+    {
+        if (errorCode == LadderStructureErrorCodes.PouNotFound) return "not_found";
+        if (errorCode == LadderStructureErrorCodes.NotLadder) return "not_ladder";
+        if (snapshot is null) return "failed";
+        return elementCount == 0 ? "empty" : "ok";
     }
 }
