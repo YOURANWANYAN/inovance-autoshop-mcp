@@ -10,19 +10,14 @@ namespace InovanceAutoshop.Worker.LadderStructure;
 /// </summary>
 public static class LdStructureMapper
 {
-    // Known element type codes observed in ElementEntity.dll templates (LadderInplace.cs constants).
-    private const int TypeStb = 17;
-    private const int TypeInstance = 5;
-    private const int TypeCompareContact = 10;
-
     /// <summary>Classify an observed element type code. Unknown codes/vtables are reported as unknown, never guessed as contact/coil.</summary>
     public static (string Kind, string? Warning) ClassifyElement(int type, string vtRva)
     {
         switch (type)
         {
-            case TypeStb: return ("stb", null);
-            case TypeInstance: return ("instance", null);
-            case TypeCompareContact: return ("compare", null);
+            case LadderNativeConstants.StbElementType: return ("stb", null);
+            case LadderNativeConstants.InstanceElementType: return ("instance", null);
+            case LadderNativeConstants.CompareContactElementType: return ("compare", null);
             default:
                 return ("unknown", $"element_type_unclassified:type={type},vtRva={vtRva}");
         }

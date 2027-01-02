@@ -31,6 +31,8 @@ public sealed unsafe partial class AutoshopEngine
     private const int LadderElementSize = 192;
     private const int LadderConnListOffset = 0x58;
     private const int LadderElementTypeOffset = 0x20;
+    // Element type codes must stay in sync with LadderStructure.LadderNativeConstants (this unsafe
+    // partial cannot be linked into the platform-neutral unit test project).
     private const int LadderStbElementType = 17;
     private const int LadderInstElementType = 5;
     private const int LadderCompareContactElementType = 10;

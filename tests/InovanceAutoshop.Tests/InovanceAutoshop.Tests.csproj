@@ -46,6 +46,8 @@
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LdPouClassifier.cs" Link="Shared\LadderStructure\LdPouClassifier.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LdPouMatcher.cs" Link="Shared\LadderStructure\LdPouMatcher.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LdStructureMapper.cs" Link="Shared\LadderStructure\LdStructureMapper.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LadderNativeConstants.cs" Link="Shared\LadderStructure\LadderNativeConstants.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LdWorkspaceTemp.cs" Link="Shared\LadderStructure\LdWorkspaceTemp.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\IsolatedConversionRunner.cs" Link="Shared\IsolatedConversionRunner.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\IsolatedTxNativeRunner.cs" Link="Shared\IsolatedTxNativeRunner.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\IsolatedRunnerCommon.cs" Link="Shared\IsolatedRunnerCommon.cs" />

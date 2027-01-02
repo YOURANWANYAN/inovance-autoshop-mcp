@@ -210,13 +210,18 @@ internal static class IsolatedRunnerCommon
         }
     }
 
+    // `reclaimed` means the one-shot child reclamation flow has been scheduled/executed by the
+    // finally block (send EXIT, wait 1500 ms, otherwise KillTree; then dispose streams/process).
+    // On the success path it is attached before the response returns, so it does NOT mean the child
+    // had already exited at response time. `cleanupPolicy` records that lifecycle explicitly.
     private static JsonObject WorkerInfo(int? pid, int timeoutMs, long elapsedMs, bool reclaimed) => new()
     {
         ["mode"] = "one-shot-child",
         ["pid"] = pid,
         ["timeoutMs"] = timeoutMs,
         ["elapsedMs"] = elapsedMs,
-        ["reclaimed"] = reclaimed
+        ["reclaimed"] = reclaimed,
+        ["cleanupPolicy"] = "one_shot_exit_or_kill_tree"
     };
 
     private static JsonObject ErrorResult(

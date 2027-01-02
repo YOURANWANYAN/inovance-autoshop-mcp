@@ -22,18 +22,9 @@ public static class LadderStructureErrorCodes
     /// <summary>Native BaseDataOpen failed to open the ladder data object.</summary>
     public const string OpenFailed = "E_OPEN_FAILED";
 
-    /// <summary>Native decompile to IL failed or returned empty; IL fields are unavailable.</summary>
-    public const string IlReadFailed = "E_IL_READ_FAILED";
-
     /// <summary>Unrecognized element type / vtable RVA / layout; the element is reported as unknown.</summary>
     public const string FormatUnsupported = "E_LADDER_FORMAT_UNSUPPORTED";
 
     /// <summary>A ladder POU opened and traversed successfully but contains zero observed elements.</summary>
     public const string EmptyPou = "E_LADDER_EMPTY_POU";
-
-    /// <summary>Required native module / version / template gate failed (ElementEntity.dll SHA etc.).</summary>
-    public const string NativeModuleMissing = "E_NATIVE_MODULE_MISSING";
-    public const string NativeVersionMismatch = "E_NATIVE_VERSION_MISMATCH";
-    public const string NativeIatMismatch = "E_NATIVE_IAT_MISMATCH";
-    public const string NativeTemplateMismatch = "E_NATIVE_TEMPLATE_MISMATCH";
 }

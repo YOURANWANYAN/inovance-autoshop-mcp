@@ -223,7 +223,7 @@ public class LadderStructureTests
     public void MapPou_EmptySnapshot_StatusEmpty_WithEmptyCode()
     {
         var raw = new LdRawSnapshot(
-            ElementCount: 0, ConnectorCount: 0, IlLength: "0", IlSha256: "",
+            ConnectorCount: 0, IlLength: "0", IlSha256: "",
             VtCounts: new Dictionary<string, int>(), TwoDBlocks: 0, CompareContacts: 0,
             Elements: new List<LdRawElement>(), Stbs: new List<LdRawStb>(), Overlaps: new List<LdRawOverlap>());
 
@@ -283,7 +283,7 @@ public class LadderStructureTests
     public void MapPou_UnknownElement_RecordedAsFinding_NotGuessedContactCoil()
     {
         var raw = new LdRawSnapshot(
-            ElementCount: 1, ConnectorCount: 1, IlLength: "0", IlSha256: "",
+            ConnectorCount: 1, IlLength: "0", IlSha256: "",
             VtCounts: new Dictionary<string, int> { ["0xABCD"] = 1 }, TwoDBlocks: 0, CompareContacts: 0,
             Elements: new List<LdRawElement> { El(0, 0, 99) },
             Stbs: new List<LdRawStb>(), Overlaps: new List<LdRawOverlap>());
@@ -304,7 +304,7 @@ public class LadderStructureTests
     public void SerializePou_UsesCamelCaseKeys_WithoutPascalKeys()
     {
         var raw = new LdRawSnapshot(
-            ElementCount: 1, ConnectorCount: 3, IlLength: "3", IlSha256: "il",
+            ConnectorCount: 3, IlLength: "3", IlSha256: "il",
             VtCounts: new Dictionary<string, int> { ["0xABCD"] = 1 }, TwoDBlocks: 0, CompareContacts: 0,
             Elements: new List<LdRawElement> { El(0, 0, 5) },
             Stbs: new List<LdRawStb> { SampleStb() },
@@ -338,7 +338,7 @@ public class LadderStructureTests
             new List<string>(), new List<string>(), errorCode, status);
 
         var okSnapshot = new LdRawSnapshot(
-            ElementCount: 1, ConnectorCount: 2, IlLength: "0", IlSha256: "",
+            ConnectorCount: 2, IlLength: "0", IlSha256: "",
             VtCounts: new Dictionary<string, int>(), TwoDBlocks: 0, CompareContacts: 0,
             Elements: new List<LdRawElement> { El(0, 0, 5) },
             Stbs: new List<LdRawStb>(), Overlaps: new List<LdRawOverlap>());
@@ -348,7 +348,7 @@ public class LadderStructureTests
             new List<string>(), new List<string>(), null, null);
 
         var emptySnapshot = new LdRawSnapshot(
-            ElementCount: 0, ConnectorCount: 0, IlLength: "0", IlSha256: "",
+            ConnectorCount: 0, IlLength: "0", IlSha256: "",
             VtCounts: new Dictionary<string, int>(), TwoDBlocks: 0, CompareContacts: 0,
             Elements: new List<LdRawElement>(), Stbs: new List<LdRawStb>(), Overlaps: new List<LdRawOverlap>());
         var emptyPou = LdStructureMapper.MapPou(
@@ -406,6 +406,28 @@ public class LadderStructureTests
         Assert.NotEqual(IsolatedConversionRunner.RawActionName, IsolatedLdStructureRunner.RawActionName);
     }
 
+    // ------------------------------------------------------------- temp workspace cleanup (pure managed)
+
+    [Fact]
+    public void TempRoot_Cleanup_DeletesExisting_ToleratesMissingPath()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ld_struct_cleanup_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "sub"));
+        File.WriteAllText(Path.Combine(root, "sub", "marker.tmp"), "x");
+
+        Assert.True(LdWorkspaceTemp.TryDeleteTempRoot(root, out var warning1));
+        Assert.Null(warning1);
+        Assert.False(Directory.Exists(root));
+
+        // Deleting a non-existent path must not throw and must report no warning.
+        Assert.True(LdWorkspaceTemp.TryDeleteTempRoot(root, out var warning2));
+        Assert.Null(warning2);
+
+        // Null / whitespace root is a no-op.
+        Assert.True(LdWorkspaceTemp.TryDeleteTempRoot(null, out var warning3));
+        Assert.Null(warning3);
+    }
+
     // ------------------------------------------------------------- live E2E (gated, skipped by default)
 
     [SkippableFact]
@@ -455,7 +477,8 @@ public class LadderStructureTests
             var root = doc.RootElement;
             Assert.True(root.GetProperty("ok").GetBoolean(), stderr);
             Assert.True(root.GetProperty("read_only").GetBoolean());
-            Assert.Equal("ladder_structure", root.GetProperty("status").GetString());
+            Assert.Equal("ok", root.GetProperty("status").GetString());
+            Assert.Equal(0, root.GetProperty("summary").GetProperty("errorCount").GetInt32());
 
             var pous = root.GetProperty("pous");
             Assert.True(pous.GetArrayLength() >= 1);

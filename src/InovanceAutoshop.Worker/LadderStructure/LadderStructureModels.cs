@@ -47,7 +47,6 @@ public sealed record LdRawOverlap(string A, string B);
 
 /// <summary>Read-only snapshot of one ladder POU as observed from the native data object.</summary>
 public sealed record LdRawSnapshot(
-    int ElementCount,
     int ConnectorCount,
     string IlLength,
     string IlSha256,
