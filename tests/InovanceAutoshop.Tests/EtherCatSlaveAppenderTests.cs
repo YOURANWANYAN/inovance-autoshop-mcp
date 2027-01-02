@@ -179,6 +179,145 @@ public class EtherCatSlaveAppenderTests
         }
     }
 
+    [Fact]
+    public void MirrorWriter_CreatesMissingCompanionMirrors_OnSuccess()
+    {
+        string dir = CreateTempDirectory();
+        try
+        {
+            byte[] source = SlaveArchiveFixture.Build(2, boundAxes: 1, templateName: "驱二");
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), source);
+
+            EtherCatMirrorSyncResult result = EtherCatMirrorWriter.AppendSameModelSlaveToProject(dir, "新站三号");
+
+            byte[] expected = File.ReadAllBytes(Path.Combine(dir, "EtherCat.dat"));
+            Assert.Equal(result.ArchiveBytes, expected.Length);
+            Assert.Equal(result.ArchiveSha256, HexSha256(expected));
+            Assert.True(File.Exists(Path.Combine(dir, "EtherCat.tmp")));
+            Assert.True(File.Exists(Path.Combine(dir, "EtherCat.datBAK")));
+            Assert.Equal(expected, File.ReadAllBytes(Path.Combine(dir, "EtherCat.tmp")));
+            Assert.Equal(expected, File.ReadAllBytes(Path.Combine(dir, "EtherCat.datBAK")));
+            Assert.Equal(3, new EtherCatArchiveReader(expected).Parse().Master.StationCountRaw);
+            Assert.Empty(Directory.GetFiles(dir, ".*.ethercat-*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MirrorWriter_DeletesNewlyCreatedCompanionMirrors_WhenRollbackRuns()
+    {
+        string dir = CreateTempDirectory();
+        try
+        {
+            byte[] source = SlaveArchiveFixture.Build(2, boundAxes: 1, templateName: "驱二");
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), source);
+
+            EtherCatMirrorWriteException ex = Assert.Throws<EtherCatMirrorWriteException>(() =>
+                EtherCatMirrorWriter.AppendSameModelSlaveToProject(dir, "新站三号",
+                    (fileName, index) =>
+                    {
+                        if (fileName == "EtherCat.datBAK") throw new IOException("injected failure");
+                    }));
+
+            Assert.True(ex.RolledBack);
+            Assert.Equal("EtherCat.datBAK", ex.FailedFileName);
+            Assert.Equal(source, File.ReadAllBytes(Path.Combine(dir, "EtherCat.dat")));
+            Assert.False(File.Exists(Path.Combine(dir, "EtherCat.tmp")));
+            Assert.False(File.Exists(Path.Combine(dir, "EtherCat.datBAK")));
+            Assert.Empty(Directory.GetFiles(dir, ".*.ethercat-*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MirrorWriter_RestoresAllMirrors_WhenReadbackDetectsMismatch()
+    {
+        string dir = CreateTempDirectory();
+        try
+        {
+            byte[] source = SlaveArchiveFixture.Build(2, boundAxes: 1, templateName: "驱二");
+            byte[] originalTmp = [1, 2, 3];
+            byte[] originalBak = [4, 5, 6];
+            string datPath = Path.Combine(dir, "EtherCat.dat");
+            File.WriteAllBytes(datPath, source);
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.tmp"), originalTmp);
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.datBAK"), originalBak);
+
+            EtherCatMirrorWriteException ex = Assert.Throws<EtherCatMirrorWriteException>(() =>
+                EtherCatMirrorWriter.AppendSameModelSlaveToProject(dir, "新站三号",
+                    (fileName, index) =>
+                    {
+                        if (fileName == "EtherCat.datBAK") File.WriteAllBytes(datPath, [9, 9, 9]);
+                    }));
+
+            Assert.True(ex.RolledBack);
+            Assert.Equal("EtherCat.dat", ex.FailedFileName);
+            Assert.IsType<IOException>(ex.InnerException);
+            Assert.Contains("Readback verification failed for EtherCat.dat", ex.InnerException!.Message);
+            Assert.Equal(source, File.ReadAllBytes(datPath));
+            Assert.Equal(originalTmp, File.ReadAllBytes(Path.Combine(dir, "EtherCat.tmp")));
+            Assert.Equal(originalBak, File.ReadAllBytes(Path.Combine(dir, "EtherCat.datBAK")));
+            Assert.Empty(Directory.GetFiles(dir, ".*.ethercat-*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MirrorWriter_ReportsIncompleteRollback_WhenRestoreWriteFails()
+    {
+        string dir = CreateTempDirectory();
+        FileStream? lockStream = null;
+        try
+        {
+            byte[] source = SlaveArchiveFixture.Build(2, boundAxes: 1, templateName: "驱二");
+            byte[] originalTmp = [1, 2, 3];
+            byte[] originalBak = [4, 5, 6];
+            string datPath = Path.Combine(dir, "EtherCat.dat");
+            File.WriteAllBytes(datPath, source);
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.tmp"), originalTmp);
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.datBAK"), originalBak);
+
+            EtherCatMirrorWriteException ex = Assert.Throws<EtherCatMirrorWriteException>(() =>
+                EtherCatMirrorWriter.AppendSameModelSlaveToProject(dir, "新站三号",
+                    (fileName, index) =>
+                    {
+                        if (fileName == "EtherCat.datBAK")
+                        {
+                            lockStream = new FileStream(datPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                            throw new IOException("injected failure");
+                        }
+                    }));
+
+            Assert.False(ex.RolledBack);
+            Assert.Equal("EtherCat.datBAK", ex.FailedFileName);
+            Assert.Contains("rollback was incomplete", ex.Message);
+            Assert.IsType<IOException>(ex.InnerException);
+            Assert.Equal(originalTmp, File.ReadAllBytes(Path.Combine(dir, "EtherCat.tmp")));
+            Assert.Equal(originalBak, File.ReadAllBytes(Path.Combine(dir, "EtherCat.datBAK")));
+
+            lockStream!.Dispose();
+            lockStream = null;
+            byte[] remainingDat = File.ReadAllBytes(datPath);
+            Assert.NotEqual(source, remainingDat);
+            Assert.Equal(3, new EtherCatArchiveReader(remainingDat).Parse().Master.StationCountRaw);
+            Assert.Empty(Directory.GetFiles(dir, ".*.ethercat-*.tmp"));
+        }
+        finally
+        {
+            lockStream?.Dispose();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private static string CreateTempDirectory()
     {
         string path = Path.Combine(Path.GetTempPath(), "ethercat-writer-tests-" + Guid.NewGuid().ToString("N"));
