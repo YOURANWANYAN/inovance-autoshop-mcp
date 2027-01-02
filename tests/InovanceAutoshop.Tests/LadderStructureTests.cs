@@ -298,6 +298,83 @@ public class LadderStructureTests
         Assert.Equal(1, pou.ConnectorCount);
     }
 
+    // ------------------------------------------------------------- camelCase JSON contract
+
+    [Fact]
+    public void SerializePou_UsesCamelCaseKeys_WithoutPascalKeys()
+    {
+        var raw = new LdRawSnapshot(
+            ElementCount: 1, ConnectorCount: 3, IlLength: "3", IlSha256: "il",
+            VtCounts: new Dictionary<string, int> { ["0xABCD"] = 1 }, TwoDBlocks: 0, CompareContacts: 0,
+            Elements: new List<LdRawElement> { El(0, 0, 5) },
+            Stbs: new List<LdRawStb> { SampleStb() },
+            Overlaps: new List<LdRawOverlap>());
+
+        var identity = new LdPouIdentity("MAIN", "MAIN.LD", "LD", "MAIN", 1, 0, 0, null);
+        var pou = LdStructureMapper.MapPou(identity, "file-sha", new LdIlInfo("ok", 3, "il-sha"), raw, true,
+            new List<string>(), new List<string>(), null, null);
+
+        string json = JsonSerializer.Serialize(pou, LdStructureJson.Options);
+
+        Assert.Contains("\"identity\":{\"name\":\"MAIN\"", json);
+        Assert.Contains("\"connectorCount\":3", json);
+        Assert.Contains("\"dataSignature\":\"sig|data\"", json);
+        Assert.Contains("\"ordinalSource\":\"unavailable\"", json);
+        Assert.Contains("\"networkClusters\":[", json);
+
+        Assert.DoesNotContain("\"Identity\"", json);
+        Assert.DoesNotContain("\"ConnectorCount\"", json);
+        Assert.DoesNotContain("\"DataSignature\"", json);
+        Assert.DoesNotContain("\"NetworkClusters\"", json);
+        Assert.DoesNotContain("\"Stbs\"", json);
+    }
+
+    [Fact]
+    public void Summary_ClassifiesStatuses_AndCountsErrorsOnly()
+    {
+        LdPouResult NullSnapshotPou(string status, string? errorCode) => LdStructureMapper.MapPou(
+            new LdPouIdentity(status, status + ".LD", "LD", "SBR", 1, 1, 1, null),
+            null, new LdIlInfo("unavailable", null, null), null, false,
+            new List<string>(), new List<string>(), errorCode, status);
+
+        var okSnapshot = new LdRawSnapshot(
+            ElementCount: 1, ConnectorCount: 2, IlLength: "0", IlSha256: "",
+            VtCounts: new Dictionary<string, int>(), TwoDBlocks: 0, CompareContacts: 0,
+            Elements: new List<LdRawElement> { El(0, 0, 5) },
+            Stbs: new List<LdRawStb>(), Overlaps: new List<LdRawOverlap>());
+        var okPou = LdStructureMapper.MapPou(
+            new LdPouIdentity("OK", "OK.LD", "LD", "SBR", 1, 1, 1, null),
+            null, new LdIlInfo("ok", 0, ""), okSnapshot, false,
+            new List<string>(), new List<string>(), null, null);
+
+        var emptySnapshot = new LdRawSnapshot(
+            ElementCount: 0, ConnectorCount: 0, IlLength: "0", IlSha256: "",
+            VtCounts: new Dictionary<string, int>(), TwoDBlocks: 0, CompareContacts: 0,
+            Elements: new List<LdRawElement>(), Stbs: new List<LdRawStb>(), Overlaps: new List<LdRawOverlap>());
+        var emptyPou = LdStructureMapper.MapPou(
+            new LdPouIdentity("EMPTY", "EMPTY.LD", "LD", "SBR", 1, 1, 1, null),
+            null, new LdIlInfo("unavailable", null, null), emptySnapshot, false,
+            new List<string>(), new List<string>(), null, null);
+
+        var pous = new List<LdPouResult>
+        {
+            okPou,
+            emptyPou,
+            NullSnapshotPou("not_ladder", LadderStructureErrorCodes.NotLadder),
+            NullSnapshotPou("not_found", LadderStructureErrorCodes.PouNotFound),
+            NullSnapshotPou("failed", LadderStructureErrorCodes.OpenFailed)
+        };
+
+        var summary = LdStructureSummary.Compute(pous);
+        Assert.Equal(5, summary.PouCount);
+        Assert.Equal(1, summary.OkCount);
+        Assert.Equal(1, summary.EmptyCount);
+        Assert.Equal(1, summary.NotLadderCount);
+        Assert.Equal(1, summary.NotFoundCount);
+        Assert.Equal(1, summary.ErrorCount); // failed only; empty/not_ladder/not_found are not errors
+        Assert.Equal(2, summary.ConnectorCount);
+    }
+
     // ------------------------------------------------------------- POU name matching
 
     [Theory]
@@ -383,17 +460,17 @@ public class LadderStructureTests
             var pous = root.GetProperty("pous");
             Assert.True(pous.GetArrayLength() >= 1);
             var target = pous.EnumerateArray().FirstOrDefault(p =>
-                p.GetProperty("Identity").GetProperty("Name").GetString() == pou ||
-                p.GetProperty("Identity").GetProperty("FileName").GetString() == pou);
+                p.GetProperty("identity").GetProperty("name").GetString() == pou ||
+                p.GetProperty("identity").GetProperty("fileName").GetString() == pou);
             Assert.NotEqual(default, target);
 
             // Every network cluster is an uncertain inference; no native ordinal is exposed.
-            foreach (var cluster in target.GetProperty("NetworkClusters").EnumerateArray())
+            foreach (var cluster in target.GetProperty("networkClusters").EnumerateArray())
             {
-                Assert.Equal("unavailable", cluster.GetProperty("OrdinalSource").GetString());
-                Assert.True(cluster.GetProperty("Uncertain").GetBoolean());
-                Assert.Equal("low", cluster.GetProperty("Confidence").GetString());
-                Assert.Equal(JsonValueKind.Null, cluster.GetProperty("Ordinal").ValueKind);
+                Assert.Equal("unavailable", cluster.GetProperty("ordinalSource").GetString());
+                Assert.True(cluster.GetProperty("uncertain").GetBoolean());
+                Assert.Equal("low", cluster.GetProperty("confidence").GetString());
+                Assert.Equal(JsonValueKind.Null, cluster.GetProperty("ordinal").ValueKind);
             }
         }
         finally
