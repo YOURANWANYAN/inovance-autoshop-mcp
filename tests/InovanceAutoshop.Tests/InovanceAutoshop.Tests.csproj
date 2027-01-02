@@ -31,6 +31,11 @@
     <Compile Include="..\..\src\InovanceAutoshop.Worker\CaptureDialogObserver.cs" Link="Shared\CaptureDialogObserver.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\CaptureDesktopGuard.cs" Link="Shared\CaptureDesktopGuard.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\HiddenSessionGuard.cs" Link="Shared\HiddenSessionGuard.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\Modbus\ModbusModels.cs" Link="Shared\Modbus\ModbusModels.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\Modbus\ModbusTcpConfigReader.cs" Link="Shared\Modbus\ModbusTcpConfigReader.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\Modbus\ModbusAddressParser.cs" Link="Shared\Modbus\ModbusAddressParser.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\Modbus\ModbusMappingValidator.cs" Link="Shared\Modbus\ModbusMappingValidator.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\Modbus\ModbusReportWriter.cs" Link="Shared\Modbus\ModbusReportWriter.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\IsolatedConversionRunner.cs" Link="Shared\IsolatedConversionRunner.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\IsolatedTxNativeRunner.cs" Link="Shared\IsolatedTxNativeRunner.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\StructMemberInitValuePolicy.cs" Link="Shared\StructMemberInitValuePolicy.cs" />
