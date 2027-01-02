@@ -51,11 +51,22 @@ public static class Program
                     parent.WaitForExit();
                 }
                 catch { }
+                CleanupHiddenSessionsBestEffort();
                 Environment.Exit(0);
             })
             { IsBackground = true };
             watchdog.Start();
         }
+
+        // Ctrl+C / Ctrl+Break (SIGBREAK) and graceful process exit must not leave an owned hidden
+        // AutoShop child behind when the worker terminates outside the normal request finally block.
+        Console.CancelKeyPress += (_, e) =>
+        {
+            try { e.Cancel = true; } catch { }
+            CleanupHiddenSessionsBestEffort();
+            Environment.Exit(130);
+        };
+        AppDomain.CurrentDomain.ProcessExit += (_, __) => CleanupHiddenSessionsBestEffort();
 
         string? autoShopDir = ResolveAutoShopDirectory(explicitDir);
         if (string.IsNullOrEmpty(autoShopDir) || !File.Exists(Path.Combine(autoShopDir, "AutoShop.exe")))
@@ -131,6 +142,11 @@ public static class Program
             });
             return 1;
         }
+    }
+
+    private static void CleanupHiddenSessionsBestEffort()
+    {
+        try { HiddenSessionRegistry.CleanupAll(); } catch { }
     }
 
     private static void WriteEnvelope(StreamWriter writer, string prefix, object payload)

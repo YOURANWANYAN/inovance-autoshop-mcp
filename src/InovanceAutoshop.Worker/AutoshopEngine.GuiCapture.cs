@@ -578,6 +578,13 @@ public sealed unsafe partial class AutoshopEngine
         public long LaunchMs { get; private set; }
         public long MainWindowMs { get; private set; }
         public long ReadyMs { get; private set; }
+        private readonly object _disposeSync = new();
+        private HiddenProjectLease? _projectLease;
+        private IDisposable? _registryRegistration;
+        private bool _disposed;
+        private List<HiddenAutoShopProcess> _preflightAutoShops = new();
+        private readonly List<string> _warnings = new();
+        public IReadOnlyList<string> Warnings => _warnings;
 
         public HiddenGuiSession(string tempRoot, string projectCopy)
         {
@@ -585,11 +592,28 @@ public sealed unsafe partial class AutoshopEngine
             ProjectCopy = projectCopy;
         }
 
+        private void RecordAutoShopWarnings()
+        {
+            List<HiddenAutoShopProcess> post = HiddenSessionGuard.SnapshotAutoShops();
+            foreach (string w in HiddenSessionGuard.BuildStartupWarnings(_preflightAutoShops, post, Started ? Pi.dwProcessId : -1))
+            {
+                if (!_warnings.Contains(w))
+                    _warnings.Add(w);
+            }
+        }
+
         public bool Launch(string exe, string hcpCopy, string workDir, int timeoutSeconds)
         {
             var clock = Stopwatch.StartNew();
             if (!CheckDesktopPreflight())
                 return false;
+            _preflightAutoShops = HiddenSessionGuard.SnapshotAutoShops();
+            RecordAutoShopWarnings();
+            if (!HiddenProjectLease.TryAcquire(hcpCopy, out _projectLease, out string? leaseError))
+            {
+                FatalError = leaseError;
+                return false;
+            }
             string deskName = "InovanceCapture_" + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "_" + Guid.NewGuid().ToString("N")[..6];
             Desktop = CreateDesktopW(deskName, IntPtr.Zero, IntPtr.Zero, 0, DESKTOP_ALL_ACCESS, IntPtr.Zero);
             if (Desktop == IntPtr.Zero)
@@ -607,6 +631,8 @@ public sealed unsafe partial class AutoshopEngine
             }
             Pi = pi;
             Started = true;
+            _registryRegistration = HiddenSessionRegistry.Register(Dispose);
+            RecordAutoShopWarnings();
             int timeoutMs = timeoutSeconds * 1000;
             while (clock.ElapsedMilliseconds < timeoutMs && Main == IntPtr.Zero)
             {
@@ -616,6 +642,7 @@ public sealed unsafe partial class AutoshopEngine
                     if (WaitForSingleObject(Pi.hProcess, 0) == 0)
                     {
                         FatalError = "E_PROCESS_EXITED: AutoShop.exe exited before opening the project (another AutoShop instance may be blocking a second launch, or a startup dialog appeared).";
+                        RecordAutoShopWarnings();
                         return false;
                     }
                     Thread.Sleep(50);
@@ -625,6 +652,7 @@ public sealed unsafe partial class AutoshopEngine
             if (Main == IntPtr.Zero)
             {
                 FatalError = $"E_TIMEOUT: AutoShop window with project '{Path.GetFileName(hcpCopy)}' did not appear within {timeoutSeconds}s.";
+                RecordAutoShopWarnings();
                 return false;
             }
 
@@ -638,6 +666,7 @@ public sealed unsafe partial class AutoshopEngine
                 if (Dialogs.Blocking != null)
                 {
                     FatalError = "E_BLOCKING_DIALOG: " + Dialogs.Blocking;
+                    RecordAutoShopWarnings();
                     return false;
                 }
                 IntPtr t = FindVisibleChildByClass(Main, "SysTreeView32", exact: true);
@@ -652,12 +681,14 @@ public sealed unsafe partial class AutoshopEngine
             if (tree == IntPtr.Zero)
             {
                 FatalError = "E_TREE_NOT_FOUND: project tree (SysTreeView32) not found in AutoShop main window.";
+                RecordAutoShopWarnings();
                 return false;
             }
             Tree = tree;
             TextReader = CaptureDesktopGuard.DisableTreeTextReader(Environment.GetEnvironmentVariable(CaptureDesktopGuard.DisableTreeTextEnvVar))
                 ? null
                 : new TreeItemTextReader(Pi.dwProcessId);
+            RecordAutoShopWarnings();
             return true;
         }
 
@@ -690,20 +721,29 @@ public sealed unsafe partial class AutoshopEngine
 
         public void Dispose()
         {
-            try { TextReader?.Dispose(); } catch { }
-            TextReader = null;
-            if (Started)
+            lock (_disposeSync)
             {
-                try { TerminateProcess(Pi.hProcess, 0); } catch { }
-                try { WaitForSingleObject(Pi.hProcess, 3000); } catch { }
-                try { CloseHandle(Pi.hThread); } catch { }
-                try { CloseHandle(Pi.hProcess); } catch { }
-                Started = false;
-            }
-            if (Desktop != IntPtr.Zero)
-            {
-                try { CloseDesktop(Desktop); } catch { }
-                Desktop = IntPtr.Zero;
+                if (_disposed) return;
+                _disposed = true;
+                try { _registryRegistration?.Dispose(); } catch { }
+                _registryRegistration = null;
+                try { TextReader?.Dispose(); } catch { }
+                TextReader = null;
+                if (Started)
+                {
+                    try { TerminateProcess(Pi.hProcess, 0); } catch { }
+                    try { WaitForSingleObject(Pi.hProcess, 3000); } catch { }
+                    try { CloseHandle(Pi.hThread); } catch { }
+                    try { CloseHandle(Pi.hProcess); } catch { }
+                    Started = false;
+                }
+                if (Desktop != IntPtr.Zero)
+                {
+                    try { CloseDesktop(Desktop); } catch { }
+                    Desktop = IntPtr.Zero;
+                }
+                try { _projectLease?.Dispose(); } catch { }
+                _projectLease = null;
             }
         }
     }
@@ -1279,7 +1319,9 @@ public sealed unsafe partial class AutoshopEngine
                 return MarkAllFailed(tasks, run, run.FatalError);
             }
 
-            if (!session.Launch(exe, hcpCopy, AutoShopDir, timeoutSeconds))
+            bool launched = session.Launch(exe, hcpCopy, AutoShopDir, timeoutSeconds);
+            run.Warnings.AddRange(session.Warnings);
+            if (!launched)
             {
                 run.FatalError = session.FatalError;
                 if (session.Main != IntPtr.Zero)
@@ -1827,13 +1869,16 @@ public sealed unsafe partial class AutoshopEngine
             if (!File.Exists(exe))
                 return new { ok = false, action = GuiProbeAction, errorCode = "E_AUTOSHOP_MISSING", error = "E_AUTOSHOP_MISSING: AutoShop.exe not found in " + AutoShopDir, projectPath, hcpPath = ws.HcpPath };
 
-            if (!session.Launch(exe, hcpCopy, AutoShopDir, timeout))
+            bool launched = session.Launch(exe, hcpCopy, AutoShopDir, timeout);
+            warnings.AddRange(session.Warnings);
+            if (!launched)
             {
                 string err = session.FatalError ?? "E_LAUNCH_FAILED";
                 return new
                 {
                     ok = false, action = GuiProbeAction, projectPath, hcpPath = ws.HcpPath,
                     errorCode = err.Split(':')[0], error = err,
+                    warnings = warnings.ToArray(),
                     autoClosedDialogs = session.Dialogs.Closed.ToArray(),
                     elapsedMs = sw.ElapsedMilliseconds
                 };
