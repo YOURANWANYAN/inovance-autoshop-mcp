@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Collections.Generic;
 using System.Linq;
+using InovanceAutoshop.Worker;
 using InovanceAutoshop.Worker.LadderStructure;
 using Xunit;
 
@@ -128,7 +129,7 @@ public class LadderStructureTests
         {
             El(0, 0, 5), El(0, 1, 5), El(2, 0, 10)
         };
-        var connectors = LdStructureMapper.MapConnectors(elements);
+        var connectors = LdStructureMapper.MapConnectors(elements, nativeConnectorCount: 3);
         Assert.Equal(2, connectors.Count);
 
         var c0 = connectors.Single(c => c.ConnectorId == 0);
@@ -141,28 +142,40 @@ public class LadderStructureTests
         Assert.Equal(new[] { "c2e0" }, c2.MemberElementIds);
     }
 
+    [Fact]
+    public void MapConnectors_ReportsEmptyConnector_WhenNativeCountExceedsGroups()
+    {
+        var elements = new List<LdRawElement>
+        {
+            El(0, 0, 5), El(2, 0, 10)
+        };
+        var connectors = LdStructureMapper.MapConnectors(elements, nativeConnectorCount: 3);
+        Assert.Equal(2, connectors.Count);
+        Assert.All(connectors, c => Assert.Contains("empty_connector_has_no_member_group", c.UnsupportedNotes));
+    }
+
     // ------------------------------------------------------------- clusters (no native ordinal)
 
     [Fact]
-    public void Cluster_SingleConnector_ReportsUncertain_WithoutOrdinal()
+    public void Cluster_SingleConnector_ReportsUncertain_LowConfidence_WithoutOrdinal()
     {
         var elements = new List<LdRawElement> { El(0, 0, 5), El(0, 1, 5, y: 1) };
         var clusters = LdStructureMapper.Cluster(elements);
 
         var cluster = Assert.Single(clusters);
-        Assert.Equal("N000", cluster.ClusterId);
+        Assert.StartsWith("inferred-", cluster.ClusterId);
         Assert.Null(cluster.Ordinal);
         Assert.Equal("unavailable", cluster.OrdinalSource);
         Assert.Equal("connector-membership+y-overlap", cluster.InferenceBasis);
-        Assert.True(cluster.Uncertain);
         Assert.Equal("low", cluster.Confidence);
+        Assert.True(cluster.Uncertain);
         Assert.Equal(new[] { "0" }, cluster.MemberConnectors);
         Assert.Equal(new[] { "c0e0", "c0e1" }, cluster.MemberElementIds);
         Assert.Contains("native_network_ordinal_unavailable", cluster.AmbiguityReasons);
     }
 
     [Fact]
-    public void Cluster_OverlappingY_MergesConnectors_MediumConfidence()
+    public void Cluster_OverlappingY_MergesConnectors_StillLowConfidence()
     {
         var elements = new List<LdRawElement>
         {
@@ -173,13 +186,13 @@ public class LadderStructureTests
 
         var cluster = Assert.Single(clusters);
         Assert.Equal(new[] { "0", "1" }, cluster.MemberConnectors);
-        Assert.Equal("medium", cluster.Confidence);
+        Assert.Equal("low", cluster.Confidence);
         Assert.Contains("connector_groups_overlap_y", cluster.AmbiguityReasons);
         Assert.True(cluster.Uncertain);
     }
 
     [Fact]
-    public void Cluster_NonOverlappingY_KeepsSeparateClusters()
+    public void Cluster_NonOverlappingY_KeepsSeparateClusters_NonSequentialIds()
     {
         var elements = new List<LdRawElement>
         {
@@ -188,8 +201,8 @@ public class LadderStructureTests
         };
         var clusters = LdStructureMapper.Cluster(elements);
         Assert.Equal(2, clusters.Count);
-        Assert.Equal("N000", clusters[0].ClusterId);
-        Assert.Equal("N001", clusters[1].ClusterId);
+        Assert.All(clusters, c => Assert.StartsWith("inferred-", c.ClusterId));
+        Assert.NotEqual(clusters[0].ClusterId, clusters[1].ClusterId);
     }
 
     [Fact]
@@ -204,10 +217,10 @@ public class LadderStructureTests
         Assert.Equal(first, second);
     }
 
-    // ------------------------------------------------------------- empty / failed POU
+    // ------------------------------------------------------------- POU status / empty / failed
 
     [Fact]
-    public void MapPou_EmptySnapshot_ZeroCounts_EmptyLists()
+    public void MapPou_EmptySnapshot_StatusEmpty_WithEmptyCode()
     {
         var raw = new LdRawSnapshot(
             ElementCount: 0, ConnectorCount: 0, IlLength: "0", IlSha256: "",
@@ -218,29 +231,52 @@ public class LadderStructureTests
         var pou = LdStructureMapper.MapPou(identity, "file-sha", new LdIlInfo("ok", 3, "il-sha"), raw, false,
             new List<string>(), new List<string>(), null, null);
 
-        Assert.Equal("ok", pou.Status);
+        Assert.Equal("empty", pou.Status);
+        Assert.Equal(LadderStructureErrorCodes.EmptyPou, pou.ErrorCode);
+        Assert.Equal(0, pou.ConnectorCount);
         Assert.Empty(pou.Elements);
         Assert.Empty(pou.Connectors);
         Assert.Empty(pou.Stbs);
         Assert.Empty(pou.NetworkClusters);
-        Assert.Equal(0, pou.RectOverlapPairs);
-        Assert.Null(pou.ErrorCode);
         Assert.Equal("file-sha", pou.FileSha256);
         Assert.Equal("il-sha", pou.Il.Sha256);
     }
 
     [Fact]
-    public void MapPou_NullSnapshot_KeepsErrorCode_EmptyResult()
+    public void MapPou_NullSnapshot_NotFoundStatus_KeepsErrorCode_EmptyResult()
     {
         var identity = new LdPouIdentity("MISSING", "MISSING.LD", "UNKNOWN", "UNKNOWN", 0, 0, 0, null);
         var pou = LdStructureMapper.MapPou(identity, null, new LdIlInfo("unavailable", null, null), null, false,
             new List<string> { "not found" }, new List<string>(), LadderStructureErrorCodes.PouNotFound, "missing");
 
-        Assert.Equal("failed", pou.Status);
+        Assert.Equal("not_found", pou.Status);
         Assert.Equal(LadderStructureErrorCodes.PouNotFound, pou.ErrorCode);
+        Assert.Equal(0, pou.ConnectorCount);
         Assert.Empty(pou.Elements);
         Assert.Empty(pou.Stbs);
         Assert.Equal("unavailable", pou.Il.Status);
+    }
+
+    [Fact]
+    public void MapPou_NullSnapshot_NotLadderStatus()
+    {
+        var identity = new LdPouIdentity("SubA", "SubA.ST", "ST", "SBR", 80, 1, 1, null);
+        var pou = LdStructureMapper.MapPou(identity, null, new LdIlInfo("unavailable", null, null), null, false,
+            new List<string>(), new List<string>(), LadderStructureErrorCodes.NotLadder, "not ladder");
+
+        Assert.Equal("not_ladder", pou.Status);
+        Assert.Equal(LadderStructureErrorCodes.NotLadder, pou.ErrorCode);
+    }
+
+    [Fact]
+    public void MapPou_NullSnapshot_OtherError_IsFailed()
+    {
+        var identity = new LdPouIdentity("X", "X.LD", "LD", "SBR", 1, 1, 1, null);
+        var pou = LdStructureMapper.MapPou(identity, null, new LdIlInfo("unavailable", null, null), null, false,
+            new List<string>(), new List<string>(), LadderStructureErrorCodes.OpenFailed, "open failed");
+
+        Assert.Equal("failed", pou.Status);
+        Assert.Equal(LadderStructureErrorCodes.OpenFailed, pou.ErrorCode);
     }
 
     [Fact]
@@ -256,8 +292,10 @@ public class LadderStructureTests
         var pou = LdStructureMapper.MapPou(identity, "sha", new LdIlInfo("ok", 0, ""), raw, false,
             new List<string>(), new List<string>(), null, null);
 
+        Assert.Equal("ok", pou.Status);
         Assert.Equal("unknown", pou.Elements.Single().Kind);
         Assert.Equal(1, pou.VtCounts["0xABCD"]);
+        Assert.Equal(1, pou.ConnectorCount);
     }
 
     // ------------------------------------------------------------- POU name matching
@@ -273,6 +311,22 @@ public class LadderStructureTests
     public void Matcher_MatchesCaptionFileNameStem(string caption, string fileName, string requested, bool expected)
     {
         Assert.Equal(expected, LdPouMatcher.Matches(caption, fileName, requested));
+    }
+
+    // ------------------------------------------------------------- isolated runner constants
+
+    [Fact]
+    public void Runner_Constants_AndTimeoutResolution_MatchContract()
+    {
+        Assert.Equal("__read_ladder_structure_raw", IsolatedLdStructureRunner.RawActionName);
+        Assert.Equal("read_ladder_structure", IsolatedLdStructureRunner.ToolActionName);
+        Assert.Equal("AUTOSHOP_LD_STRUCTURE_TIMEOUT_MS", IsolatedLdStructureRunner.TimeoutEnvVar);
+        Assert.Equal(180_000, IsolatedLdStructureRunner.DefaultTimeoutMs);
+        Assert.Equal(180_000, IsolatedLdStructureRunner.ResolveTimeoutMs());
+        Assert.Equal(12_345, IsolatedLdStructureRunner.ResolveTimeoutMs(12_345));
+        Assert.Equal(180_000, IsolatedLdStructureRunner.ResolveTimeoutMs(0));
+        Assert.Equal(180_000, IsolatedLdStructureRunner.ResolveTimeoutMs(-1));
+        Assert.NotEqual(IsolatedConversionRunner.RawActionName, IsolatedLdStructureRunner.RawActionName);
     }
 
     // ------------------------------------------------------------- live E2E (gated, skipped by default)
@@ -338,6 +392,7 @@ public class LadderStructureTests
             {
                 Assert.Equal("unavailable", cluster.GetProperty("OrdinalSource").GetString());
                 Assert.True(cluster.GetProperty("Uncertain").GetBoolean());
+                Assert.Equal("low", cluster.GetProperty("Confidence").GetString());
                 Assert.Equal(JsonValueKind.Null, cluster.GetProperty("Ordinal").ValueKind);
             }
         }
