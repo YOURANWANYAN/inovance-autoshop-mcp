@@ -164,8 +164,25 @@ public sealed class EtherCatArchiveReader
             crcValid = computed == stored;
         }
 
-        IReadOnlyDictionary<int, int> pdoStationByOffset = ReadPdoStationBlocks(cursor, stations.Count);
-        IReadOnlyList<EtherCatPdoEntry> entries = ReadPdoEntries(pdoStationByOffset);
+        // PDO station blocks and entries are an optional enhancement stage. A PDO-side layout failure
+        // must not discard the strictly parsed master and station identities above.
+        string pdoParseStatus;
+        EtherCatPdoLayoutIssue? pdoIssue = null;
+        IReadOnlyDictionary<int, int> pdoStationByOffset = new Dictionary<int, int>();
+        IReadOnlyList<EtherCatPdoEntry> entries = Array.Empty<EtherCatPdoEntry>();
+        try
+        {
+            pdoStationByOffset = ReadPdoStationBlocks(cursor, stations.Count);
+            entries = ReadPdoEntries(pdoStationByOffset);
+            pdoParseStatus = pdoStationByOffset.Count > 0 ? "entries_validated" : "station_blocks_absent";
+        }
+        catch (EtherCatFormatException ex)
+        {
+            pdoParseStatus = "layout_unobserved";
+            pdoStationByOffset = new Dictionary<int, int>();
+            entries = Array.Empty<EtherCatPdoEntry>();
+            pdoIssue = new EtherCatPdoLayoutIssue(ex.Code, ex.Message, ex.Offset, ex.Field);
+        }
 
         return new EtherCatArchiveParse(
             new EtherCatMasterInfo(
@@ -174,7 +191,9 @@ public sealed class EtherCatArchiveReader
                 "Master archive header and 13 master fields parsed from a verified 0x47/0x5B layout."),
             stations,
             entries,
-            pdoStationByOffset);
+            pdoStationByOffset,
+            pdoParseStatus,
+            pdoIssue);
     }
 
     private IReadOnlyDictionary<int, int> ReadPdoStationBlocks(int lower, int stationCount)
@@ -338,7 +357,7 @@ public sealed class EtherCatArchiveReader
             int rel = _raw.AsSpan(pos).IndexOf(needle);
             if (rel < 0) break;
             result.Add(pos + rel);
-            pos += pos + rel + 4;
+            pos = pos + rel + 4;
         }
         return result;
     }
@@ -409,4 +428,6 @@ public sealed record EtherCatArchiveParse(
     EtherCatMasterInfo Master,
     IReadOnlyList<EtherCatStationInfo> Stations,
     IReadOnlyList<EtherCatPdoEntry> PdoEntries,
-    IReadOnlyDictionary<int, int> PdoStationByOffset);
+    IReadOnlyDictionary<int, int> PdoStationByOffset,
+    string PdoParseStatus,
+    EtherCatPdoLayoutIssue? PdoIssue);

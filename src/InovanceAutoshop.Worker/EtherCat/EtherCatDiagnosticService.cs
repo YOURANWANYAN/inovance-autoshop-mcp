@@ -112,18 +112,33 @@ public static class EtherCatDiagnosticService
         // Axis snapshots reused from the existing managed reader; binding status is decided conservatively.
         var axisSpecs = HardwareAndMotionConfig.ReadAxesFromProject(ws.ProjectDir);
         var slaveNames = HardwareAndMotionConfig.ReadEtherCatSlaveNames(ws.ProjectDir);
-        var axes = axisSpecs.Select(spec => new EtherCatAxisSnapshot(
-            spec.AxisId,
-            spec.Name,
-            spec.AxisType,
-            spec.PulseChannel,
-            spec.SlaveStationId,
-            spec.SlaveModelName,
-            ResolveBinding(spec, archive),
-            null)).ToList();
+        var axes = new List<EtherCatAxisSnapshot>();
+        foreach (MotionAxisSpec spec in axisSpecs)
+        {
+            var (bindingStatus, bindingNote) = ResolveBinding(spec, archive, findings);
+            axes.Add(new EtherCatAxisSnapshot(
+                spec.AxisId,
+                spec.Name,
+                spec.AxisType,
+                spec.PulseChannel,
+                spec.SlaveStationId,
+                spec.SlaveModelName,
+                bindingStatus,
+                null,
+                bindingNote));
+        }
 
         IReadOnlyList<EtherCatStationInfo> stations = archive?.Stations ?? Array.Empty<EtherCatStationInfo>();
         IReadOnlyList<EtherCatPdoEntry> pdoEntries = archive?.PdoEntries ?? Array.Empty<EtherCatPdoEntry>();
+
+        // A PDO-side layout failure is reported as an isolated finding; station identities are preserved.
+        if (archive?.PdoIssue is { } pdoIssue)
+        {
+            findings.Add(new EtherCatFinding(
+                EtherCatErrorCodes.PdoLayoutUnobserved, "warning",
+                $"PDO optional stage layout is not verified: {pdoIssue.Message}",
+                EtherCatDat, pdoIssue.Offset, pdoIssue.Field));
+        }
 
         // PDO station attribution is only reported when the station block map proved it.
         foreach (EtherCatPdoEntry entry in pdoEntries)
@@ -157,7 +172,7 @@ public static class EtherCatDiagnosticService
         {
             "PDO active group, sync manager and wire-width assignment are not verified; listed entries are recorded but not proven active.",
             "Generated ecgvt variable names, types and addresses are not parsed; binary layout remains unverified.",
-            "Station binding comes from axis records only; no physical slave scan or online state check was performed.",
+            "Axis-to-slave station binding is unresolved: the raw SlaveStationId (axis tag 0x80000101) is kept, but the native index base and physical slave correspondence are not verified on a real sample; no online scan or online state check was performed.",
             "ESI match describes on-disk catalog identity only; it does not prove the online device, PDO runnability or bus state.",
             "Cycle period and station identity rely on the verified 0x47/0x5B layout; older observed schemas are not parsed.",
         };
@@ -183,7 +198,7 @@ public static class EtherCatDiagnosticService
             slaveNames,
             pdo = new
             {
-                parseStatus = archive is null ? "archive_unavailable" : "entries_validated",
+                parseStatus = archive is null ? "archive_unavailable" : archive.PdoParseStatus,
                 entries = pdoEntries
             },
             generatedTable,
@@ -199,11 +214,23 @@ public static class EtherCatDiagnosticService
         };
     }
 
-    private static string ResolveBinding(MotionAxisSpec spec, EtherCatArchiveParse? archive)
+    private static (string BindingStatus, string? BindingNote) ResolveBinding(
+        MotionAxisSpec spec, EtherCatArchiveParse? archive, List<EtherCatFinding> findings)
     {
-        if (spec.AxisType != "EtherCAT" || spec.SlaveStationId < 0) return "unbound";
-        if (archive is null) return "unresolved";
-        return archive.Stations.Any(s => s.Station == spec.SlaveStationId) ? "bound" : "unresolved";
+        if (spec.AxisType != "EtherCAT" || spec.SlaveStationId < 0) return ("unbound", null);
+
+        bool inTable = archive is { Stations: var stations } && stations.Any(s => s.Station == spec.SlaveStationId);
+        string bindingNote = archive is null
+            ? $"axis_tag=0x80000101 rawStationId={spec.SlaveStationId}; EtherCat.dat archive unavailable; native index base and physical slave binding are unverified."
+            : $"axis_tag=0x80000101 rawStationId={spec.SlaveStationId}; 1-based station index "
+              + (inTable ? "matches the parsed station table" : "is absent from the parsed station table")
+              + "; native index base and physical slave binding are not verified on a real sample.";
+
+        findings.Add(new EtherCatFinding(
+            EtherCatErrorCodes.AxisBindingUnverified, "info",
+            "Axis-to-slave station binding is not verified; the raw station id is kept without conversion or name inference.",
+            EtherCatDat, null, $"axis={spec.Name} rawStationId={spec.SlaveStationId}"));
+        return ("unresolved", bindingNote);
     }
 
     private static HcpRegistrationInfo LocateRegistration(

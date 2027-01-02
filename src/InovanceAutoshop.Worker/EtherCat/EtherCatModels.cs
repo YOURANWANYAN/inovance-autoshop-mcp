@@ -10,6 +10,7 @@ public static class EtherCatErrorCodes
     public const string StationLayout = "E_ETHERCAT_STATION_LAYOUT";
     public const string ArchiveCrc = "E_ETHERCAT_ARCHIVE_CRC";
     public const string AxisLayout = "E_ETHERCAT_AXIS_LAYOUT";
+    public const string AxisBindingUnverified = "E_ETHERCAT_AXIS_BINDING_UNVERIFIED";
     public const string GeneratedTableUnsupported = "E_ETHERCAT_GENERATED_TABLE_UNSUPPORTED";
     public const string EsiUnrecognized = "E_ESI_UNRECOGNIZED";
     public const string EsiMissing = "E_ESI_MISSING";
@@ -17,6 +18,7 @@ public static class EtherCatErrorCodes
     public const string EsiAmbiguous = "E_ESI_AMBIGUOUS";
     public const string EsiCatalogIncomplete = "E_ESI_CATALOG_INCOMPLETE";
     public const string PdoEntryUnverified = "E_PDO_ENTRY_UNVERIFIED";
+    public const string PdoLayoutUnobserved = "E_PDO_LAYOUT_UNOBSERVED";
     public const string HcpRegistration = "E_HCP_REGISTRATION";
     public const string HcpUnavailable = "E_HCP_UNAVAILABLE";
 }
@@ -72,7 +74,15 @@ public sealed record EtherCatAxisSnapshot(
     int SlaveStationId,
     string SlaveModelName,
     string BindingStatus,
-    int? RecordOffset);
+    int? RecordOffset,
+    string? BindingNote);
+
+/// <summary>PDO optional-stage layout failure captured without discarding the already parsed station identities.</summary>
+public sealed record EtherCatPdoLayoutIssue(
+    string Code,
+    string Message,
+    int? Offset,
+    string? Field);
 
 /// <summary>One strictly validated mapped PDO entry. Station attribution is null when it cannot be proven.</summary>
 public sealed record EtherCatPdoEntry(
