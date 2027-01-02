@@ -488,6 +488,56 @@ public class ModbusMappingTests
     }
 
     [Fact]
+    public void WriteReviewCsv_MultiConnection_NoFilterAndFiltered_RowContract()
+    {
+        var rows1 = new List<byte>();
+        AddRow(rows1, true, "a1", 1, 0, 2, "1000", 0, 1, "D100", [1, 1, 255, 0]);
+        AddRow(rows1, false, "a2", 1, 0, 2, "1000", 0, 1, "D1000", [1, 1, 255, 0]);
+        var rows2 = new List<byte>();
+        AddRow(rows2, false, "b1", 2, 0, 2, "1000", 0, 1, "D100", [1, 1, 255, 0]);
+        var config = BuildConfig(2);
+        AddConnection(config, 2, 0x0A000001, 502, 1500, "", "A", [1, 0], rows1);
+        AddConnection(config, 1, 0x0A000002, 502, 1500, "", "B", [2, 0], rows2);
+        var connections = Resolved(config);
+
+        string root = Path.Combine(Path.GetTempPath(), "modbus_contract_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var baseline = new ModbusBaseline("proj", "hcp", "hcp", "cfg", new Dictionary<string, string>());
+
+        // No filter: every mapping row across every connection, each row has the full column count.
+        string outAll = Path.Combine(root, "all.csv");
+        var (_, connAll, dataAll) = ModbusReportWriter.WriteReviewCsv(outAll, baseline, connections);
+        Assert.Equal(2, connAll);
+        Assert.Equal(3, dataAll);
+        string[] linesAll = Encoding.UTF8.GetString(File.ReadAllBytes(outAll)[3..])
+            .Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(1 + connAll + dataAll, linesAll.Length);
+        Assert.All(linesAll, l => Assert.Equal(ModbusReportWriter.ReviewColumns.Count, l.Split(',').Length));
+        Assert.Equal(connAll, linesAll.Count(l => l.StartsWith("connection,", StringComparison.Ordinal)));
+        Assert.Equal(dataAll, linesAll.Count(l => l.StartsWith("mapping,", StringComparison.Ordinal)));
+
+        // Filter with lowercase/padded operand: only matching mapping rows, connection rows stay.
+        string outFiltered = Path.Combine(root, "filtered.csv");
+        var (_, connFiltered, dataFiltered) = ModbusReportWriter.WriteReviewCsv(
+            outFiltered, baseline, connections, new HashSet<string> { " d100 " });
+        Assert.Equal(2, connFiltered);
+        Assert.Equal(2, dataFiltered);
+        string[] linesFiltered = Encoding.UTF8.GetString(File.ReadAllBytes(outFiltered)[3..])
+            .Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(1 + connFiltered + dataFiltered, linesFiltered.Length);
+
+        // Unmatched operand: connection rows are still written, zero mapping rows.
+        string outNone = Path.Combine(root, "none.csv");
+        var (_, connNone, dataNone) = ModbusReportWriter.WriteReviewCsv(
+            outNone, baseline, connections, new HashSet<string> { "D9999" });
+        Assert.Equal(2, connNone);
+        Assert.Equal(0, dataNone);
+        string[] linesNone = Encoding.UTF8.GetString(File.ReadAllBytes(outNone)[3..])
+            .Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(1 + connNone + dataNone, linesNone.Length);
+    }
+
+    [Fact]
     public void WriteReviewCsv_EmptyLocalsSet_TreatedAsNoFilter_WritesAllMappingRows()
     {
         var rows = new List<byte>();

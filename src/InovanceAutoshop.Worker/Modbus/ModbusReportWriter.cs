@@ -192,13 +192,20 @@ public static class ModbusReportWriter
         return Convert.ToHexString(SHA256.HashData(json)).ToLowerInvariant();
     }
 
-    private static List<string> BuildConnectionRow(ModbusBaseline baseline, ModbusConnectionSnapshot conn) =>
-    [
-        "connection", baseline.ConfigSha256, conn.Ordinal.ToString(CultureInfo.InvariantCulture), conn.Name,
-        conn.Ip, conn.Port.ToString(CultureInfo.InvariantCulture), conn.TimeoutMs.ToString(CultureInfo.InvariantCulture),
-        conn.EnableControl, ResolveEnableStatus(conn), conn.ConnectionSha256, conn.OriginalMappingCount.ToString(CultureInfo.InvariantCulture),
-        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""
-    ];
+    private static List<string> BuildConnectionRow(ModbusBaseline baseline, ModbusConnectionSnapshot conn)
+    {
+        var row = new List<string>(ReviewColumns.Count)
+        {
+            "connection", baseline.ConfigSha256, conn.Ordinal.ToString(CultureInfo.InvariantCulture), conn.Name,
+            conn.Ip, conn.Port.ToString(CultureInfo.InvariantCulture), conn.TimeoutMs.ToString(CultureInfo.InvariantCulture),
+            conn.EnableControl, ResolveEnableStatus(conn), conn.ConnectionSha256,
+            conn.OriginalMappingCount.ToString(CultureInfo.InvariantCulture)
+        };
+        // Pad the unmapped trailing columns so every connection row matches ReviewColumns.Count
+        // (previously 37 cells vs 38 header columns; caught by the row-width contract test).
+        while (row.Count < ReviewColumns.Count) row.Add("");
+        return row;
+    }
 
     /// <summary>
     /// enable_status for the no-symbol-binding milestone: port 0 not_configured; empty control unconditional;
