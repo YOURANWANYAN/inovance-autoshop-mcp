@@ -25,9 +25,11 @@ public sealed unsafe partial class AutoshopEngine
         public string Method { get; set; } = "readback";
         public string? Reason { get; set; }
         public Dictionary<string, object?> Details { get; set; } = new();
+        public JsonObject? RawJson { get; set; }
 
         public JsonObject ToJson()
         {
+            if (RawJson != null) return (JsonObject)RawJson.DeepClone();
             var o = new JsonObject
             {
                 ["performed"] = Performed,
@@ -457,23 +459,194 @@ public sealed unsafe partial class AutoshopEngine
         }
     }
 
-    // Readback (optional, default) + native compile (optional, default off) on staged copies.
-    // Plans that consist only of convert_ladder_inplace operations use the managed-only readback
-    // (the isolated conversion child already verified each converted POU) so the long-lived worker
-    // does not open a native project session for plan prepare/apply either.
-    private TxVerificationOutcome TxVerifyWithOptions(TransactionProjectScope scope, string stagingRoot, string stagingDir, bool verify, bool compile, List<string> warnings, bool useManagedConvertReadback = false)
+    // Raw child action for IsolatedTxNativeRunner: performs the requested native verification /
+    // semantic diff / compile tasks on the copies prepared by the parent, then exits so the OS
+    // reclaims native AutoShop objects and handles.
+    private object HandleTxNativeTasksChild(JsonElement args)
     {
-        TxVerificationOutcome ver = new() { Performed = false, Passed = true, Method = "readback" };
-        if (verify)
+        string scopeInputPath = GetStr(args, "scopeInputPath") ?? "";
+        string scopeKind = GetStr(args, "scopeKind") ?? "";
+        string stagingRoot = GetStr(args, "stagingRoot") ?? "";
+        string stagingDir = GetStr(args, "stagingDir") ?? "";
+        if (string.IsNullOrWhiteSpace(scopeInputPath) || string.IsNullOrWhiteSpace(scopeKind) ||
+            string.IsNullOrWhiteSpace(stagingRoot) || string.IsNullOrWhiteSpace(stagingDir))
         {
-            ver = useManagedConvertReadback
-                ? VerifyStagedConvertProjectManaged(scope, stagingRoot, stagingDir, warnings)
-                : VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
-            if (!ver.Passed) return ver;
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["error"] = "isolated native-task child requires scopeInputPath, scopeKind, stagingRoot and stagingDir"
+            };
         }
-        if (compile)
+        var scope = new TransactionProjectScope
         {
-            JsonObject comp = TxCompileStaged(scope, stagingRoot, stagingDir, warnings);
+            InputPath = scopeInputPath,
+            Kind = scopeKind,
+            HcpFileName = GetStr(args, "scopeHcpFileName") ?? "",
+            HcppFileName = GetStr(args, "scopeHcppFileName") ?? "",
+            ScopePrefix = GetStr(args, "scopePrefix") ?? ""
+        };
+        bool verifyTask = GetBool(args, "verify", false);
+        bool compileTask = GetBool(args, "compile", false);
+        bool semanticTask = GetBool(args, "semantic", false);
+        var warnings = new List<string>();
+        var res = new JsonObject { ["ok"] = true };
+        if (verifyTask)
+        {
+            TxVerificationOutcome ver = VerifyStagedProject(scope, stagingRoot, stagingDir, warnings);
+            if (ver.Passed && compileTask)
+            {
+                JsonObject comp = TxCompileStaged(scope, stagingRoot, stagingDir, warnings);
+                bool compPassed = comp["passed"]?.GetValue<bool>() == true;
+                ver.Performed = true;
+                ver.Method = "readback+compile";
+                ver.Details["compile"] = comp;
+                if (!compPassed)
+                {
+                    ver.Passed = false;
+                    string? reason = comp["reason"]?.ToString();
+                    ver.Reason = string.IsNullOrEmpty(reason)
+                        ? $"native compile failed: ok={comp["ok"]}, errorCount={comp["errorCount"]}"
+                        : reason;
+                }
+            }
+            res["verification"] = ver.ToJson();
+            if (ver.Passed && semanticTask)
+                res["semantic"] = ComputeStagedSemanticDiff(scope, stagingRoot, stagingDir, warnings).ToJson();
+        }
+        else
+        {
+            bool compilePassed = true;
+            if (compileTask)
+            {
+                JsonObject comp = TxCompileStaged(scope, stagingRoot, stagingDir, warnings);
+                res["compilation"] = comp;
+                compilePassed = comp["passed"]?.GetValue<bool>() == true;
+            }
+            if (semanticTask && compilePassed)
+                res["semantic"] = ComputeStagedSemanticDiff(scope, stagingRoot, stagingDir, warnings).ToJson();
+        }
+        res["warnings"] = TxStrArray(warnings);
+        return res;
+    }
+
+    private static TxVerificationOutcome TxVerificationOutcomeFromJson(JsonObject o)
+    {
+        var v = new TxVerificationOutcome
+        {
+            Performed = o["performed"]?.GetValue<bool>() ?? false,
+            Passed = o["passed"]?.GetValue<bool>() ?? false,
+            Method = o["method"]?.GetValue<string>() ?? "readback",
+            Reason = o["reason"]?.GetValue<string>(),
+            RawJson = (JsonObject)o.DeepClone()
+        };
+        if (o["details"] is JsonObject details)
+        {
+            foreach (var kv in details)
+                v.Details[kv.Key] = kv.Value?.DeepClone();
+        }
+        return v;
+    }
+
+    private static TxSemanticDiffOutcome TxSemanticDiffOutcomeFromJson(JsonObject o) => new()
+    {
+        Available = o["available"]?.GetValue<bool>() ?? false,
+        Reason = o["reason"]?.GetValue<string>(),
+        Changes = o["changes"] is JsonArray arr ? (JsonArray)arr.DeepClone() : new JsonArray()
+    };
+
+    // Readback (optional, default) + native compile (optional, default off) + semantic diff (optional)
+    // on staged copies. Native operations run in IsolatedTxNativeRunner's one-shot child so the
+    // long-lived parent worker stays flat across repeated prepare_edit/apply_edit calls.
+    // Plans that consist only of convert_ladder_inplace keep the parent managed-only readback
+    // (the isolated conversion child already verified each converted POU) and skip semantic diff.
+    private (TxVerificationOutcome Ver, TxSemanticDiffOutcome? Semantic) TxRunStagedNativeTasks(
+        TransactionProjectScope scope,
+        string stagingRoot,
+        string stagingDir,
+        bool verify,
+        bool compile,
+        bool wantSemantic,
+        List<string> warnings,
+        bool useManagedConvertReadback)
+    {
+        var ver = new TxVerificationOutcome { Performed = false, Passed = true, Method = "readback" };
+        TxSemanticDiffOutcome? sem = null;
+        if (verify && useManagedConvertReadback)
+            ver = VerifyStagedConvertProjectManaged(scope, stagingRoot, stagingDir, warnings);
+        if (wantSemantic && useManagedConvertReadback)
+        {
+            sem = new TxSemanticDiffOutcome
+            {
+                Available = false,
+                Reason = "skipped for convert-only plan: the isolated conversion child already verified each POU; native semantic diff is not opened in the long-lived worker to avoid native session leaks"
+            };
+        }
+
+        bool needNativeVerify = verify && !useManagedConvertReadback;
+        bool needSemantic = wantSemantic && !useManagedConvertReadback;
+        if (!needNativeVerify && !compile && !needSemantic)
+            return (ver, sem);
+
+        var argsObj = new JsonObject
+        {
+            ["scopeInputPath"] = scope.InputPath,
+            ["scopeKind"] = scope.Kind,
+            ["scopeHcpFileName"] = scope.HcpFileName,
+            ["scopeHcppFileName"] = scope.HcppFileName,
+            ["scopePrefix"] = scope.ScopePrefix,
+            ["stagingRoot"] = stagingRoot,
+            ["stagingDir"] = stagingDir,
+            ["verify"] = needNativeVerify,
+            ["compile"] = compile,
+            ["semantic"] = needSemantic
+        };
+        using var argsDoc = JsonDocument.Parse(argsObj.ToJsonString());
+        JsonObject res = IsolatedTxNativeRunner.Run(AutoShopDir, argsDoc.RootElement.Clone());
+        bool resOk = res["ok"]?.GetValue<bool>() == true;
+        if (!resOk)
+        {
+            string code = res["code"]?.GetValue<string>() ?? "E_TX_NATIVE_WORKER_FAILED";
+            string err = res["error"]?.GetValue<string>() ?? "isolated native-task worker failed";
+            string msg = $"{code}: {err}";
+            if (needNativeVerify)
+            {
+                ver = new TxVerificationOutcome { Performed = true, Passed = false, Method = "readback", Reason = msg };
+            }
+            else if (compile)
+            {
+                ver.Performed = true;
+                ver.Method = verify ? "readback+compile" : "compile";
+                ver.Passed = false;
+                ver.Reason = msg;
+            }
+            if (needSemantic)
+            {
+                sem = new TxSemanticDiffOutcome { Available = false, Reason = "semantic diff unavailable: " + msg };
+                warnings.Add("semanticDiff: " + msg);
+            }
+            return (ver, sem);
+        }
+
+        if (res["warnings"] is JsonArray childWarnings)
+        {
+            foreach (JsonNode? w in childWarnings)
+            {
+                if (w?.GetValue<string>() is { Length: > 0 } ws) warnings.Add(ws);
+            }
+        }
+
+        if (needNativeVerify)
+        {
+            if (res["verification"] is JsonObject vnode)
+                ver = TxVerificationOutcomeFromJson(vnode);
+            else
+                ver = new TxVerificationOutcome { Performed = true, Passed = false, Method = "readback", Reason = "isolated native-task worker returned no verification node" };
+        }
+        else if (compile)
+        {
+            JsonObject comp = res["compilation"] is JsonObject cn
+                ? (JsonObject)cn.DeepClone()
+                : new JsonObject { ["attempted"] = true, ["passed"] = false, ["ok"] = false, ["reason"] = "isolated native-task worker returned no compilation node" };
             bool compPassed = comp["passed"]?.GetValue<bool>() == true;
             ver.Performed = true;
             ver.Method = verify ? "readback+compile" : "compile";
@@ -487,7 +660,14 @@ public sealed unsafe partial class AutoshopEngine
                     : reason;
             }
         }
-        return ver;
+
+        if (needSemantic)
+        {
+            sem = res["semantic"] is JsonObject sn
+                ? TxSemanticDiffOutcomeFromJson(sn)
+                : new TxSemanticDiffOutcome { Available = false, Reason = "semantic diff unavailable: isolated native-task worker returned no semantic node" };
+        }
+        return (ver, sem);
     }
 
     private static JsonObject TxPlanSemanticChangesJson(TransactionPlan plan)
@@ -841,6 +1021,97 @@ public sealed unsafe partial class AutoshopEngine
     // prepare_edit
     // ------------------------------------------------------------------
 
+    // Raw child action for IsolatedTxNativeRunner.RunOps: replays the transaction's staged write
+    // operations in a one-shot child so handlers that open native AutoShop sessions (for example
+    // upsert_variables/upsert_structs/upsert_st_pou) do not leak into the long-lived worker.
+    private object HandleTxOpsChild(JsonElement args)
+    {
+        string stagingDir = GetStr(args, "stagingDir") ?? "";
+        string scopeKind = GetStr(args, "scopeKind") ?? "";
+        if (string.IsNullOrWhiteSpace(stagingDir) || string.IsNullOrWhiteSpace(scopeKind) ||
+            !args.TryGetProperty("ops", out JsonElement opsEl) || opsEl.ValueKind != JsonValueKind.Array)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["operationsOk"] = false,
+                ["error"] = "isolated tx ops child requires stagingDir, scopeKind and ops array"
+            };
+        }
+        var scope = new TransactionProjectScope
+        {
+            Kind = scopeKind,
+            HcpFileName = GetStr(args, "scopeHcpFileName") ?? "",
+            HcppFileName = GetStr(args, "scopeHcppFileName") ?? "",
+            ScopePrefix = GetStr(args, "scopePrefix") ?? "",
+            InputPath = GetStr(args, "scopeInputPath") ?? "",
+            RootDir = GetStr(args, "scopeRootDir") ?? ""
+        };
+        var planOps = new List<PlanOperation>();
+        foreach (JsonElement opEl in opsEl.EnumerateArray())
+        {
+            string tool = GetStr(opEl, "tool") ?? "";
+            string argsJson = GetStr(opEl, "argsJson") ?? "";
+            planOps.Add(new PlanOperation { Tool = tool, ArgsJson = argsJson });
+        }
+        var results = new List<JsonNode?>();
+        bool ok = TxRunOperationList(planOps, scope, stagingDir, results, out int failedIndex, out string error);
+        var res = new JsonObject
+        {
+            ["ok"] = true,
+            ["operationsOk"] = ok,
+            ["failedIndex"] = failedIndex,
+            ["error"] = error
+        };
+        var resultArr = new JsonArray();
+        foreach (JsonNode? node in results) resultArr.Add(node?.DeepClone());
+        res["results"] = resultArr;
+        return res;
+    }
+
+    private bool TxRunOperationListIsolated(List<PlanOperation> ops, TransactionProjectScope scope, string stagingRoot, string stagingDir, List<JsonNode?> results, out int failedIndex, out string error)
+    {
+        failedIndex = -1;
+        error = "";
+        var opsArr = new JsonArray();
+        foreach (PlanOperation op in ops)
+            opsArr.Add(new JsonObject { ["tool"] = op.Tool, ["argsJson"] = op.ArgsJson });
+        var argsObj = new JsonObject
+        {
+            ["scopeInputPath"] = scope.InputPath,
+            ["scopeRootDir"] = scope.RootDir,
+            ["scopeKind"] = scope.Kind,
+            ["scopeHcpFileName"] = scope.HcpFileName,
+            ["scopeHcppFileName"] = scope.HcppFileName,
+            ["scopePrefix"] = scope.ScopePrefix,
+            ["stagingRoot"] = stagingRoot,
+            ["stagingDir"] = stagingDir,
+            ["ops"] = opsArr
+        };
+        using var argsDoc = JsonDocument.Parse(argsObj.ToJsonString());
+        JsonObject res = IsolatedTxNativeRunner.RunOps(AutoShopDir, argsDoc.RootElement.Clone());
+        bool runnerOk = res["ok"]?.GetValue<bool>() == true;
+        if (!runnerOk)
+        {
+            string code = res["code"]?.GetValue<string>() ?? "E_TX_OPS_WORKER_FAILED";
+            string err = res["error"]?.GetValue<string>() ?? "isolated tx ops worker failed";
+            error = $"{code}: {err}";
+            return false;
+        }
+        if (res["results"] is JsonArray resultArr)
+        {
+            foreach (JsonNode? n in resultArr) results.Add(n?.DeepClone());
+        }
+        bool operationsOk = res["operationsOk"]?.GetValue<bool>() == true;
+        if (!operationsOk)
+        {
+            failedIndex = res["failedIndex"]?.GetValue<int>() ?? -1;
+            error = res["error"]?.GetValue<string>() ?? "isolated operation replay failed";
+            return false;
+        }
+        return true;
+    }
+
     private bool TxRunOperationList(List<PlanOperation> ops, TransactionProjectScope scope, string stagingDir, List<JsonNode?> results, out int failedIndex, out string error)
     {
         failedIndex = -1;
@@ -946,7 +1217,7 @@ public sealed unsafe partial class AutoshopEngine
                 {
                     string stagingDir = StagingWorkspace.CloneScope(scope, stagingRoot);
                     var opResults = new List<JsonNode?>();
-                    if (!TxRunOperationList(planOps, scope, stagingDir, opResults, out int failedIdx, out string opError))
+                    if (!TxRunOperationListIsolated(planOps, scope, stagingRoot, stagingDir, opResults, out int failedIdx, out string opError))
                     {
                         return TxError(TransactionCodes.PrepareFailed,
                             $"PREPARE_FAILED: {opError}. No plan was created and the source project is unchanged.",
@@ -963,16 +1234,15 @@ public sealed unsafe partial class AutoshopEngine
                     if (cls.HasUnexpected) return TxUnexpected(toolName, cls, baseline, scope);
 
                     var warnings = new List<string>();
-                    TxVerificationOutcome ver = TxVerifyWithOptions(scope, stagingRoot, stagingDir, verify, compile, warnings, TransactionRules.PlanUsesManagedConvertReadback(planOps));
+                    bool managedConvert = TransactionRules.PlanUsesManagedConvertReadback(planOps);
+                    var txNative = TxRunStagedNativeTasks(scope, stagingRoot, stagingDir, verify, compile, wantSemantic: true, warnings, managedConvert);
+                    TxVerificationOutcome ver = txNative.Ver;
                     if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
-
-                    TxSemanticDiffOutcome sem = TransactionRules.PlanUsesManagedConvertReadback(planOps)
-                        ? new TxSemanticDiffOutcome
-                        {
-                            Available = false,
-                            Reason = "skipped for convert-only plan: the isolated conversion child already verified each POU; native semantic diff is not opened in the long-lived worker to avoid native session leaks"
-                        }
-                        : ComputeStagedSemanticDiff(scope, stagingRoot, stagingDir, warnings);
+                    TxSemanticDiffOutcome sem = txNative.Semantic ?? new TxSemanticDiffOutcome
+                    {
+                        Available = false,
+                        Reason = "semantic diff unavailable: isolated native-task worker returned no semantic result"
+                    };
 
                     bool destructiveTool = planOps.Any(o => WriteToolCatalog.Get(o.Tool).RequiresConfirm);
                     bool removedFile = cls.SourceChanged.Any(c => c.ChangeType == "removed");
@@ -1139,7 +1409,7 @@ public sealed unsafe partial class AutoshopEngine
                 {
                     string stagingDir = StagingWorkspace.CloneScope(scope, stagingRoot);
                     var opResults = new List<JsonNode?>();
-                    if (!TxRunOperationList(plan.Operations, scope, stagingDir, opResults, out int failedIdx, out string opError))
+                    if (!TxRunOperationListIsolated(plan.Operations, scope, stagingRoot, stagingDir, opResults, out int failedIdx, out string opError))
                     {
                         return TxError(TransactionCodes.ApplyFailedRolledBack,
                             $"APPLY_FAILED_ROLLED_BACK: replayed operation failed before commit ({opError}). Nothing was committed; the source project is unchanged.",
@@ -1170,7 +1440,8 @@ public sealed unsafe partial class AutoshopEngine
                     // different bytes on every run; the planned file set/change types must match, byte drift is reported.
                     if (cmp.Mismatched.Count > 0)
                         warnings.Add($"PLAN_HASH_DRIFT: {cmp.Mismatched.Count} planned file(s) were regenerated with different bytes than the prepare preview ({string.Join(", ", cmp.Mismatched.Select(c => c.RelativePath).Take(8))}); the committed file set matches the plan.");
-                    TxVerificationOutcome ver = TxVerifyWithOptions(scope, stagingRoot, stagingDir, plan.Verify, plan.Compile, warnings, TransactionRules.PlanUsesManagedConvertReadback(plan.Operations));
+                    var txNative = TxRunStagedNativeTasks(scope, stagingRoot, stagingDir, plan.Verify, plan.Compile, wantSemantic: false, warnings, TransactionRules.PlanUsesManagedConvertReadback(plan.Operations));
+                    TxVerificationOutcome ver = txNative.Ver;
                     if (!ver.Passed) return TxVerificationFailed(toolName, ver, cls);
 
                     CommitResult commit = TransactionCommitter.Commit(scope, stagingDir, scope.RootDir, manifest.BackupPath!, baseline, diff, null);

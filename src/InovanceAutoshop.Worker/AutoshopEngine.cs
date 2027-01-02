@@ -284,6 +284,8 @@ public sealed unsafe partial class AutoshopEngine
                 "write_ladder_il" => HandleTransactionalAction("write_ladder_il", args),
                 "convert_ladder_inplace" => HandleTransactionalAction("convert_ladder_inplace", args),
                 IsolatedConversionRunner.RawActionName => HandleConvertLadderInplaceChild(args),
+                IsolatedTxNativeRunner.RawActionName => HandleTxNativeTasksChild(args),
+                IsolatedTxNativeRunner.RawOpsActionName => HandleTxOpsChild(args),
                 "capture_ladder" => HandleCaptureLadder(args),
                 "gui_probe" => HandleGuiProbe(args),
                 "read_pou" => HandleReadPou(args),
