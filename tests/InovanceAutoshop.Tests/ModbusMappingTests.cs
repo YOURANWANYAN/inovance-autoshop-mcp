@@ -194,6 +194,48 @@ public class ModbusMappingTests
         Assert.Equal(ModbusErrorCodes.RemoteSpanInvalid, ex.Code);
     }
 
+    private static List<byte> OneRowConfig(byte[] namePayload)
+    {
+        var rows = new List<byte>();
+        rows.AddRange(RowClass);
+        rows.AddRange(namePayload);
+        U32(rows, 1);
+        U32(rows, 0);
+        U32(rows, 2);
+        Text(rows, "1000");
+        U32(rows, 0);
+        U32(rows, 1);
+        Text(rows, "D10");
+        foreach (int t in new[] { 1, 1, 255, 0 }) U32(rows, t);
+        var config = BuildConfig(1);
+        AddConnection(config, 1, 0x0A000001, 502, 1500, "", "A", [1, 0], rows);
+        return config;
+    }
+
+    [Fact]
+    public void Parse_CStringLength255_ThrowsFormatUnsupported()
+    {
+        var ex = Assert.Throws<ModbusFormatException>(() =>
+            ModbusTcpConfigReader.Parse(OneRowConfig([255]).ToArray()));
+        Assert.Equal(ModbusErrorCodes.FormatUnsupported, ex.Code);
+    }
+
+    [Fact]
+    public void Parse_InvalidUtf8_ThrowsTextEncoding()
+    {
+        var ex = Assert.Throws<ModbusFormatException>(() =>
+            ModbusTcpConfigReader.Parse(OneRowConfig([1, 0xFF]).ToArray()));
+        Assert.Equal(ModbusErrorCodes.TextEncoding, ex.Code);
+    }
+
+    [Fact]
+    public void Parse_ControlCharacter_ThrowsTextControlChar()
+    {
+        var ex = Assert.Throws<ModbusFormatException>(() =>
+            ModbusTcpConfigReader.Parse(OneRowConfig([1, 0x01]).ToArray()));
+        Assert.Equal(ModbusErrorCodes.TextControlChar, ex.Code);
+    }
+
     [Theory]
     [InlineData("D200", "D", 3200, 3215)]
     [InlineData("D200.3", "D", 3203, 3203)]
