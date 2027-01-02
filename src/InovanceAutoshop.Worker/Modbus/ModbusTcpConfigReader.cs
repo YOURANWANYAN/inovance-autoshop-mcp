@@ -23,6 +23,8 @@ public static class ModbusTcpConfigReader
 
     private static readonly byte[] RowReference = [0x01, 0x80];
 
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
+
     /// <summary>Native function selector -> wire Modbus function code.</summary>
     public static readonly IReadOnlyDictionary<int, int> FunctionCodes =
         new Dictionary<int, int>
@@ -248,7 +250,7 @@ public static class ModbusTcpConfigReader
             string value;
             try
             {
-                value = Encoding.UTF8.GetString(textBytes);
+                value = StrictUtf8.GetString(textBytes);
             }
             catch (DecoderFallbackException)
             {
