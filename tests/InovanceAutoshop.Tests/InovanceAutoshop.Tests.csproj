@@ -38,6 +38,7 @@
     <Compile Include="..\..\src\InovanceAutoshop.Worker\Modbus\ModbusReportWriter.cs" Link="Shared\Modbus\ModbusReportWriter.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\EtherCat\EtherCatModels.cs" Link="Shared\EtherCat\EtherCatModels.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\EtherCat\EtherCatArchiveReader.cs" Link="Shared\EtherCat\EtherCatArchiveReader.cs" />
+    <Compile Include="..\..\src\InovanceAutoshop.Worker\EtherCat\EtherCatSlaveAppender.cs" Link="Shared\EtherCat\EtherCatSlaveAppender.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\EtherCat\EsiCatalog.cs" Link="Shared\EtherCat\EsiCatalog.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\EtherCat\EtherCatDiagnosticService.cs" Link="Shared\EtherCat\EtherCatDiagnosticService.cs" />
     <Compile Include="..\..\src\InovanceAutoshop.Worker\LadderStructure\LadderStructureErrorCodes.cs" Link="Shared\LadderStructure\LadderStructureErrorCodes.cs" />

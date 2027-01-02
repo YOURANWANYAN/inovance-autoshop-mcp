@@ -128,6 +128,19 @@ public static class EtherCatDiagnosticService
                 bindingNote));
         }
 
+        if (archive is not null)
+        {
+            int boundAxisCountInTable = axisSpecs.Count(a => a.AxisType == "EtherCAT" && a.SlaveStationId >= 0);
+            if (archive.Master.BoundAxisCountRaw != boundAxisCountInTable)
+            {
+                findings.Add(new EtherCatFinding(
+                    EtherCatErrorCodes.AxisLayout, "warning",
+                    "The runtime slave-bound axis count in the EtherCat.dat trailer differs from the EtherCAT axes bound to station ids in the axis table.",
+                    EtherCatDat, null,
+                    $"trailer_bound_axis_count={archive.Master.BoundAxisCountRaw} axis_table_bound_axis_count={boundAxisCountInTable}"));
+            }
+        }
+
         IReadOnlyList<EtherCatStationInfo> stations = archive?.Stations ?? Array.Empty<EtherCatStationInfo>();
         IReadOnlyList<EtherCatPdoEntry> pdoEntries = archive?.PdoEntries ?? Array.Empty<EtherCatPdoEntry>();
 

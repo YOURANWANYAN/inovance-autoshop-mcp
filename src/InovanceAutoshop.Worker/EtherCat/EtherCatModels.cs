@@ -48,6 +48,7 @@ public sealed record EtherCatMasterInfo(
     int? SchemaVersion,
     int? CycleUs,
     int StationCountRaw,
+    int BoundAxisCountRaw,
     bool HeaderValid,
     bool? CrcValid,
     int ArchiveSizeBytes,

@@ -8,9 +8,10 @@ namespace InovanceAutoshop.Worker.EtherCat;
 /// <summary>
 /// Strict fail-closed reader for the native EtherCat.dat master/station identity layout.
 /// Behavior follows the verified external reference `formats/ethercat_esi.py` (master frames, station
-/// order, identity fields, trailer count) and `projects/ethercat_pdo.py` (PDO station blocks and entry
-/// records). Unknown frames, truncations, tag/size mismatches and order violations are rejected instead
-/// of guessed. This reader never writes anything.
+/// order, identity fields) and `projects/ethercat_pdo.py` (PDO station blocks and entry records).
+/// Tag 0x19000002 after the station records is the runtime slave-bound axis count observed in native
+/// samples, not the physical station count. Unknown frames, truncations, tag/size mismatches and order
+/// violations are rejected instead of guessed. This reader never writes anything.
 /// </summary>
 public sealed class EtherCatArchiveReader
 {
@@ -18,7 +19,7 @@ public sealed class EtherCatArchiveReader
     private const uint HeaderTag = 0x00271001;
     private const uint MasterTag = 0x10000001;
     private const uint StationMask = 0xFFF80000;
-    private const uint TrailerTag = 0x19000002;
+    private const uint BoundAxisCountTag = 0x19000002;
 
     private readonly byte[] _raw;
 
@@ -143,15 +144,12 @@ public sealed class EtherCatArchiveReader
                 CountMatch: true));
         }
 
-        ReadOnlyMemory<byte> total = ReadFrame(ref cursor, TrailerTag, 2, "station_total");
-        ushort totalCount = BinaryPrimitives.ReadUInt16LittleEndian(total.Span);
-        bool countMatch = totalCount == stationCount;
-        if (!countMatch)
-        {
-            throw new EtherCatFormatException(
-                EtherCatErrorCodes.StationLayout, "the station counts differ between master and trailer.",
-                cursor, "station_total");
-        }
+        // Native samples show tag 0x19000002 equals the number of runtime EtherCAT axes bound to a
+        // slave station. It is independent of the physical station count (0x10000009): projects can
+        // have more stations than axes or non-EtherCAT axes with zero bound axes, so do not require it
+        // to equal stationCount.
+        ReadOnlyMemory<byte> boundAxisCountValue = ReadFrame(ref cursor, BoundAxisCountTag, 2, "bound_axis_count");
+        int boundAxisCount = BinaryPrimitives.ReadUInt16LittleEndian(boundAxisCountValue.Span);
 
         int? cycleUs = master[1].Length == 4 ? (int?)BinaryPrimitives.ReadInt32LittleEndian(master[1].Span) : null;
         int? schemaVersion = master[10].Length == 4 ? (int?)BinaryPrimitives.ReadInt32LittleEndian(master[10].Span) : null;
@@ -186,9 +184,9 @@ public sealed class EtherCatArchiveReader
 
         return new EtherCatArchiveParse(
             new EtherCatMasterInfo(
-                schemaVersion, cycleUs, stationCount, HeaderValid: true, crcValid,
+                schemaVersion, cycleUs, stationCount, boundAxisCount, HeaderValid: true, crcValid,
                 _raw.Length, 0,
-                "Master archive header and 13 master fields parsed from a verified 0x47/0x5B layout."),
+                "Master archive header, 13 master fields and runtime bound-axis count parsed from a verified 0x47/0x5B layout."),
             stations,
             entries,
             pdoStationByOffset,
@@ -217,13 +215,14 @@ public sealed class EtherCatArchiveReader
         {
             ReadOnlyMemory<byte> blockHead = ReadFrame(ref cursor, 0x20000000, 4, "pdo_block");
             ReadOnlyMemory<byte> blockSign = ReadFrame(ref cursor, 0x20000101, 4, "pdo_block_sign");
-            ReadOnlyMemory<byte> blockZero = ReadFrame(ref cursor, 0x20000102, 4, "pdo_block_zero");
+            ReadOnlyMemory<byte> blockFlag = ReadFrame(ref cursor, 0x20000102, 4, "pdo_block_flag");
             ReadOnlyMemory<byte> blockIndex = ReadFrame(ref cursor, 0x20000103, 4, "pdo_block_index");
 
             int index = unchecked((int)BinaryPrimitives.ReadUInt32LittleEndian(blockIndex.Span));
             int signedSign = unchecked((int)BinaryPrimitives.ReadUInt32LittleEndian(blockSign.Span));
+            int flag = unchecked((int)BinaryPrimitives.ReadUInt32LittleEndian(blockFlag.Span));
             bool blockValid = blockHead.Span.SequenceEqual(new byte[4])
-                && blockZero.Span.SequenceEqual(new byte[4])
+                && flag is 0 or 1
                 && signedSign == -index
                 && index >= 0 && index < stationCount
                 && !seen.Contains(index);

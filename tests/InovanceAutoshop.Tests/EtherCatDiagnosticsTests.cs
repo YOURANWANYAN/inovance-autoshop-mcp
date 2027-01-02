@@ -31,6 +31,7 @@ public class EtherCatDiagnosticsTests
 
         Assert.Equal(2000, parsed.Master.CycleUs);
         Assert.Equal(0, parsed.Master.StationCountRaw);
+        Assert.Equal(0, parsed.Master.BoundAxisCountRaw);
         Assert.True(parsed.Master.CrcValid == true);
         Assert.Empty(parsed.Stations);
         Assert.Empty(parsed.PdoEntries);
@@ -48,6 +49,8 @@ public class EtherCatDiagnosticsTests
         var parsed = new EtherCatArchiveReader(raw).Parse();
 
         var station = Assert.Single(parsed.Stations);
+        Assert.Equal(1, parsed.Master.StationCountRaw);
+        Assert.Equal(1, parsed.Master.BoundAxisCountRaw);
         Assert.Equal(1, station.Station);
         Assert.Equal(0, station.StationIndexRaw);
         Assert.Equal(Vendor, station.VendorId);
@@ -101,16 +104,22 @@ public class EtherCatDiagnosticsTests
     }
 
     [Fact]
-    public void Parse_TrailerCountMismatch_ThrowsStationLayout()
+    public void Parse_BoundAxisCountDiffersFromStationCount_StillParsesAllStations()
     {
+        // 0x19000002 is the runtime slave-bound axis count, not the physical station count.
         byte[] raw = new ArchiveBuilder()
-            .Master(1, Version, 2000)
+            .Master(2, Version, 2000)
             .Station(1, Vendor, Product, Revision)
-            .Trailer(2)
+            .Station(2, Vendor + 1, Product + 1, Revision + 1)
+            .Trailer(1)
             .Build();
 
-        var ex = Assert.Throws<EtherCatFormatException>(() => new EtherCatArchiveReader(raw).Parse());
-        Assert.Equal(EtherCatErrorCodes.StationLayout, ex.Code);
+        var parsed = new EtherCatArchiveReader(raw).Parse();
+
+        Assert.Equal(2, parsed.Master.StationCountRaw);
+        Assert.Equal(1, parsed.Master.BoundAxisCountRaw);
+        Assert.Equal(2, parsed.Stations.Count);
+        Assert.Equal(new[] { 1, 2 }, parsed.Stations.Select(s => s.Station).ToArray());
     }
 
     [Fact]
@@ -201,6 +210,25 @@ public class EtherCatDiagnosticsTests
     }
 
     [Fact]
+    public void Parse_RealPdoBlockFlagOne_IsAcceptedWithoutLayoutIssue()
+    {
+        // Native AutoShop blocks store 0x20000102 = 1; the synthetic prefix previously used 0.
+        byte[] raw = new ArchiveBuilder()
+            .Master(1, Version, 2000)
+            .Station(1, Vendor, Product, Revision)
+            .Trailer(1)
+            .PdoBlockEmpty(0, 1)
+            .AxisTableEmpty()
+            .Build();
+
+        var parsed = new EtherCatArchiveReader(raw).Parse();
+
+        Assert.Single(parsed.Stations);
+        Assert.Null(parsed.PdoIssue);
+        Assert.Empty(parsed.PdoEntries);
+    }
+
+    [Fact]
     public void Parse_NoPdoPrefix_ReportsStationBlocksAbsent()
     {
         byte[] raw = new ArchiveBuilder()
@@ -274,7 +302,7 @@ public class EtherCatDiagnosticsTests
             byte[] raw = new ArchiveBuilder()
                 .Master(1, Version, 2000)
                 .Station(1, Vendor, Product, Revision)
-                .Trailer(1)
+                .Trailer(stationId < 0 ? 0 : 1)
                 .AxisTable(stationId, "Axis_0")
                 .Build();
             File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), raw);
@@ -309,7 +337,7 @@ public class EtherCatDiagnosticsTests
             ArchiveBuilder builder = new ArchiveBuilder()
                 .Master(1, Version, 2000)
                 .Station(1, Vendor, Product, Revision)
-                .Trailer(1)
+                .Trailer(0)
                 .PdoBlockPrefix();
             builder.AppendRaw(new byte[] { 0x77, 0x77, 0x77, 0x77, 0x01, 0x00, 0x00, 0x00 });
             File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), builder.Build());
@@ -337,7 +365,7 @@ public class EtherCatDiagnosticsTests
                 .Master(2, Version, 4000)
                 .Station(1, Vendor, Product, Revision)
                 .Station(2, Vendor + 1, Product + 1, Revision + 1)
-                .Trailer(2)
+                .Trailer(1)
                 .AxisTable(1, "Axis_0")
                 .Build();
             File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), raw);
@@ -345,6 +373,7 @@ public class EtherCatDiagnosticsTests
             JsonElement root = Diagnose(dir, null);
 
             Assert.Equal(2, root.GetProperty("master").GetProperty("StationCountRaw").GetInt32());
+            Assert.Equal(1, root.GetProperty("master").GetProperty("BoundAxisCountRaw").GetInt32());
             Assert.Equal(4000, root.GetProperty("master").GetProperty("CycleUs").GetInt32());
 
             var stations = root.GetProperty("stations").EnumerateArray().ToList();
@@ -364,8 +393,68 @@ public class EtherCatDiagnosticsTests
 
             var findings = root.GetProperty("findings").EnumerateArray().ToList();
             Assert.Equal(axes.Count, findings.Count(f => f.GetProperty("Code").GetString() == EtherCatErrorCodes.AxisBindingUnverified));
+            Assert.DoesNotContain(findings, f => f.GetProperty("Code").GetString() == EtherCatErrorCodes.AxisLayout);
             Assert.DoesNotContain(findings, f => f.GetProperty("Code").GetString() == EtherCatErrorCodes.GeneratedTableUnsupported);
             Assert.All(findings, f => Assert.Contains(f.GetProperty("Severity").GetString(), new[] { "error", "warning", "info" }));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Diagnose_BoundAxisCountMismatch_AddsAxisLayoutWarning()
+    {
+        string dir = UniqueDir();
+        try
+        {
+            byte[] raw = new ArchiveBuilder()
+                .Master(1, Version, 2000)
+                .Station(1, Vendor, Product, Revision)
+                .Trailer(0)
+                .AxisTable(1, "Axis_0")
+                .Build();
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), raw);
+
+            JsonElement root = Diagnose(dir, null);
+
+            Assert.Equal(1, root.GetProperty("master").GetProperty("StationCountRaw").GetInt32());
+            Assert.Equal(0, root.GetProperty("master").GetProperty("BoundAxisCountRaw").GetInt32());
+            Assert.Single(root.GetProperty("stations").EnumerateArray());
+            Assert.Contains(root.GetProperty("findings").EnumerateArray(), f =>
+                f.GetProperty("Code").GetString() == EtherCatErrorCodes.AxisLayout &&
+                f.GetProperty("Severity").GetString() == "warning" &&
+                f.GetProperty("Evidence").GetString() == "trailer_bound_axis_count=0 axis_table_bound_axis_count=1");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Diagnose_ZeroStationsWithUnboundAxis_ParsesMasterAndAxis()
+    {
+        string dir = UniqueDir();
+        try
+        {
+            byte[] raw = new ArchiveBuilder()
+                .Master(0, Version, 2000)
+                .Trailer(0)
+                .AxisTable(-1, "Axis_0")
+                .Build();
+            File.WriteAllBytes(Path.Combine(dir, "EtherCat.dat"), raw);
+
+            JsonElement root = Diagnose(dir, null);
+
+            Assert.Equal(0, root.GetProperty("master").GetProperty("StationCountRaw").GetInt32());
+            Assert.Equal(0, root.GetProperty("master").GetProperty("BoundAxisCountRaw").GetInt32());
+            Assert.Empty(root.GetProperty("stations").EnumerateArray());
+            JsonElement axis = Assert.Single(root.GetProperty("axes").EnumerateArray());
+            Assert.Equal("unbound", axis.GetProperty("BindingStatus").GetString());
+            Assert.DoesNotContain(root.GetProperty("findings").EnumerateArray(),
+                f => f.GetProperty("Code").GetString() == EtherCatErrorCodes.AxisLayout);
         }
         finally
         {
@@ -739,6 +828,22 @@ public class EtherCatDiagnosticsTests
             _b.AddRange(BitConverter.GetBytes(4u));
             _b.AddRange(new byte[4]);
             _b.AddRange(BitConverter.GetBytes(0x20000101u));
+            return this;
+        }
+
+        public ArchiveBuilder PdoBlockEmpty(int index, uint blockFlag)
+        {
+            Frame(0x20000000, new byte[4]);
+            Frame(0x20000101, BitConverter.GetBytes(unchecked((uint)-index)));
+            Frame(0x20000102, BitConverter.GetBytes(blockFlag));
+            Frame(0x20000103, BitConverter.GetBytes((uint)index));
+            Frame(0x9100010D, new byte[4]);
+            return this;
+        }
+
+        public ArchiveBuilder AxisTableEmpty()
+        {
+            Frame(0x70000000, BitConverter.GetBytes(0));
             return this;
         }
 
