@@ -1363,7 +1363,13 @@ public sealed unsafe partial class AutoshopEngine
             stem.StartsWith("FC_", StringComparison.OrdinalIgnoreCase) ? "FC" :
             stem.StartsWith("INT_", StringComparison.OrdinalIgnoreCase) ? "INT" : "SBR"
         )).Trim().ToUpperInvariant();
-        string code = NormalizeCrLf(RequireStr(args, "code"));
+        string rawCode = RequireStr(args, "code");
+        var nulAt = StTextNormalization.FindNul(rawCode);
+        if (nulAt.HasValue)
+            throw new ToolErrorException(TransactionCodes.InvalidArgument,
+                $"INVALID_ARGUMENT: ST code contains a NUL character (U+0000) at line {nulAt.Value.Line}, column {nulAt.Value.Column}. " +
+                "AutoShop's ST compiler silently truncates code at NUL without reporting an error, so the code was rejected and the project was left unchanged. Remove the NUL character and retry.");
+        string code = NormalizeCrLf(rawCode);
         bool? packOverride = GetNullableBool(args, "packHcpp");
 
         ProjectWorkspaceContext ws = HcppContainer.ResolveWorkspace(projectPath, isCreate: false, packHcppOverride: packOverride);
