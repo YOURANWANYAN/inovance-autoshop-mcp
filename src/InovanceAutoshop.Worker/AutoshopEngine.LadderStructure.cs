@@ -118,9 +118,19 @@ partial class AutoshopEngine
             fatalCode?.GetValue<string>() is { } fatalCodeStr &&
             (fatalCodeStr is "E_LD_STRUCTURE_ISOLATION_FAILED" or "E_LD_STRUCTURE_WORKER_EXITED" or "E_LD_STRUCTURE_TIMEOUT");
 
-        JsonArray? pousNode = childResult.TryGetPropertyValue("pous", out var pousVal) ? pousVal as JsonArray : null;
-        var childFindings = childResult.TryGetPropertyValue("findings", out var fVal) ? fVal?.AsArray() : null;
-        var childUnverified = childResult.TryGetPropertyValue("unverified", out var uVal) ? uVal?.AsArray() : null;
+        // Deserialize the child POU list strongly-typed (case-insensitive) instead of reading hard-coded
+        // PascalCase keys; the LD-A contract is camelCase.
+        List<LdPouResult> pous;
+        if (childResult.TryGetPropertyValue("pous", out var pousVal) && pousVal is JsonArray pousArr)
+        {
+            pous = JsonSerializer.Deserialize<List<LdPouResult>>(pousArr.ToJsonString(), LdStructureJson.Options) ?? new();
+        }
+        else
+        {
+            pous = new List<LdPouResult>();
+        }
+        var childFindings = childResult.TryGetPropertyValue("findings", out var fVal) ? fVal : null;
+        var childUnverified = childResult.TryGetPropertyValue("unverified", out var uVal) ? uVal : null;
 
         // Re-add requested-but-missing POU records as managed not_found entries (no native call).
         var missingResults = missing.Select(missingName =>
@@ -134,59 +144,30 @@ partial class AutoshopEngine
                 LadderStructureErrorCodes.PouNotFound,
                 $"POU '{missingName}' 不存在于工程 '{ws.ProjectName}'。");
         }).ToList();
-
-        JsonArray finalPous;
-        if (pousNode != null)
-        {
-            foreach (var m in missingResults)
-                pousNode.Add(JsonSerializer.SerializeToNode(m, Program.WireJson));
-            finalPous = pousNode;
-        }
-        else
-        {
-            finalPous = new JsonArray();
-            foreach (var m in missingResults)
-                finalPous.Add(JsonSerializer.SerializeToNode(m, Program.WireJson));
-        }
+        pous.AddRange(missingResults);
 
         // Summary counts: not_ladder / empty are normal diagnostics, not errors.
-        int okCount = 0, emptyCount = 0, notLadderCount = 0, notFoundCount = 0, errorCount = 0;
-        int elementCount = 0, connectorCount = 0, stbCount = 0;
-        foreach (var node in finalPous)
-        {
-            if (node is not JsonObject pou) continue;
-            string status = pou.TryGetPropertyValue("Status", out var s) ? s?.GetValue<string>() ?? "" : "";
-            switch (status)
-            {
-                case "ok": okCount++; break;
-                case "empty": emptyCount++; break;
-                case "not_ladder": notLadderCount++; break;
-                case "not_found": notFoundCount++; break;
-                default: errorCount++; break;
-            }
-            if (pou.TryGetPropertyValue("Elements", out var el)) elementCount += el?.AsArray().Count ?? 0;
-            if (pou.TryGetPropertyValue("ConnectorCount", out var cc)) connectorCount += cc?.GetValue<int>() ?? 0;
-            if (pou.TryGetPropertyValue("Stbs", out var st)) stbCount += st?.AsArray().Count ?? 0;
-        }
+        var summary = LdStructureSummary.Compute(pous);
 
         bool childOk = childResult.TryGetPropertyValue("ok", out var okVal) && okVal?.GetValue<bool>() == true;
-        string topStatus = isolationFatal || !childOk ? "failed" : errorCount > 0 ? "partial" : "ok";
-        bool topOk = !isolationFatal && childOk && errorCount == 0;
+        string topStatus = isolationFatal || !childOk ? "failed" : summary.ErrorCount > 0 ? "partial" : "ok";
+        bool topOk = !isolationFatal && childOk && summary.ErrorCount == 0;
 
-        var summary = new
+        var summaryView = new
         {
-            pouCount = finalPous.Count,
-            okCount,
-            emptyCount,
-            notLadderCount,
-            notFoundCount,
-            errorCount,
-            elementCount,
-            connectorCount,
-            stbCount
+            pouCount = summary.PouCount,
+            okCount = summary.OkCount,
+            emptyCount = summary.EmptyCount,
+            notLadderCount = summary.NotLadderCount,
+            notFoundCount = summary.NotFoundCount,
+            errorCount = summary.ErrorCount,
+            elementCount = summary.ElementCount,
+            connectorCount = summary.ConnectorCount,
+            stbCount = summary.StbCount
         };
 
         var environment = childResult.TryGetPropertyValue("environment", out var envVal) ? envVal : null;
+        JsonNode pousNodeOut = JsonSerializer.SerializeToNode(pous, LdStructureJson.Options) ?? new JsonArray();
 
         return new
         {
@@ -199,8 +180,8 @@ partial class AutoshopEngine
             snapshotUtc = ws.SnapshotUtc,
             snapshotWarning = ws.SnapshotWarning,
             environment,
-            summary,
-            pous = finalPous,
+            summary = summaryView,
+            pous = pousNodeOut,
             findings = childFindings,
             unverified = childUnverified,
             errorCode = childResult.TryGetPropertyValue("errorCode", out var ec) ? ec?.GetValue<string>() : null,
@@ -235,7 +216,7 @@ partial class AutoshopEngine
         }
         catch (Exception ex)
         {
-            return new
+            var earlyPayload = new
             {
                 ok = false,
                 environment = EnvironmentBlock(null, null, false),
@@ -245,6 +226,7 @@ partial class AutoshopEngine
                 errorCode = LadderStructureErrorCodes.FormatUnsupported,
                 error = "工程清单解析失败：" + ex.Message
             };
+            return JsonSerializer.SerializeToNode(earlyPayload, LdStructureJson.Options) ?? new JsonObject();
         }
 
         var records = new List<HcpFileRecord>();
@@ -302,7 +284,7 @@ partial class AutoshopEngine
         if (envErrorCode != null)
             findings.Add($"原生环境门禁未通过（{envErrorCode}）：未对任何 POU 产出原生结构快照。");
 
-        return new
+        var payload = new
         {
             ok = envErrorCode == null,
             environment = EnvironmentBlock(env?.ElementEntityPath, env?.ElementEntitySha256, env != null),
@@ -312,6 +294,7 @@ partial class AutoshopEngine
             errorCode = envErrorCode,
             error = envError
         };
+        return JsonSerializer.SerializeToNode(payload, LdStructureJson.Options) ?? new JsonObject();
     }
 
     private object EnvironmentBlock(string? elementEntityPath, string? elementEntitySha256, bool nativeEnvAvailable) => new

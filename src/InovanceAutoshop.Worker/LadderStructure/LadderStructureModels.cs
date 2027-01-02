@@ -160,3 +160,37 @@ public sealed record LdPouResult(
     IReadOnlyList<string> Unverified,
     string? ErrorCode,
     string? Error);
+
+/// <summary>Aggregate counts for one structure response. <c>not_ladder</c>/<c>empty</c> are normal diagnostics, not errors.</summary>
+public sealed record LdStructureSummary(
+    int PouCount,
+    int OkCount,
+    int EmptyCount,
+    int NotLadderCount,
+    int NotFoundCount,
+    int ErrorCount,
+    int ElementCount,
+    int ConnectorCount,
+    int StbCount)
+{
+    public static LdStructureSummary Compute(IReadOnlyList<LdPouResult> pous)
+    {
+        int ok = 0, empty = 0, notLadder = 0, notFound = 0, error = 0;
+        int elements = 0, connectors = 0, stbs = 0;
+        foreach (var p in pous)
+        {
+            switch (p.Status)
+            {
+                case "ok": ok++; break;
+                case "empty": empty++; break;
+                case "not_ladder": notLadder++; break;
+                case "not_found": notFound++; break;
+                default: error++; break;
+            }
+            elements += p.Elements.Count;
+            connectors += p.ConnectorCount;
+            stbs += p.Stbs.Count;
+        }
+        return new LdStructureSummary(pous.Count, ok, empty, notLadder, notFound, error, elements, connectors, stbs);
+    }
+}
