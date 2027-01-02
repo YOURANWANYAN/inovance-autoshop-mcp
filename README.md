@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#dual-architecture-plc-coverage-50-models)
-[![MCP Tools](https://img.shields.io/badge/MCP-35%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
+[![MCP Tools](https://img.shields.io/badge/MCP-39%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#mcp-reference)
 [![Strict BYOI](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#architecture)
 
 Zero-GUI headless **Model Context Protocol (MCP)** server, CLI, and Agent Skill for **Inovance (汇川技术) AutoShop** PLC engineering (`.hcp` projects and `.hcpp` single-file archives).
@@ -15,7 +15,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 
 ## What's New in v1.0
 
-- **35 MCP Tools + 3 MCP Resources + 3 MCP Prompts** so any external AI agent can discover live CPU instructions, author full multi-axis PLC projects, natively compile, verify/diff/review projects read-only, and export HMI tags with zero hallucinations.
+- **39 MCP Tools + 3 MCP Resources + 3 MCP Prompts** so any external AI agent can discover live CPU instructions, author full multi-axis PLC projects, natively compile, verify/diff/review projects read-only, and export HMI tags with zero hallucinations.
 - **Full Motion Control & Hardware Configuration (H530)**:
   - Pulse / Virtual / EtherCAT servo axes (`EtherCat.dat` + `MaxMCID`) with live `AxisMgrCallBack` so `MC_Power`, `MC_Home`, `MC_MoveAbsolute`, `MC_MoveRelative`, `MC_MoveVelocity`, `MC_Stop`, and `MC_Reset` compile natively with **0 errors**.
   - Ethernet IP / subnet / gateway / Modbus-TCP port (`config.ini`), COM0/COM1 RS485 Modbus-RTU parameters, and `GL20-*` local expansion I/O modules (`GL20ModuleCfg.data`) with automatic octal `X`/`Y` addressing.
@@ -51,7 +51,7 @@ Built on a strict **BYOI (Bring Your Own Installation)** architecture: this repo
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - Headless MFC90U CWinApp host       |
-|  - 35 Tools, 3 Resources,         |                              |  - Live AxisMgrCallBack (ops 0..16)   |
+|  - 39 Tools, 3 Resources,         |                              |  - Live AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + Direct CLI         |                              |  - H530 & H123U Compilers + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -147,7 +147,7 @@ inovance-autoshop-mcp cli autoshop_restore_backup @examples/transaction/restore_
 
 ## MCP Reference
 
-### Tools (35)
+### Tools (39)
 
 | Category | Tool | Description |
 | --- | --- | --- |
@@ -161,6 +161,10 @@ inovance-autoshop-mcp cli autoshop_restore_backup @examples/transaction/restore_
 | | `autoshop_import_library` | Import a `.flib` user library into an H530 project and register it in `.hcp` |
 | **Hardware & Motion** | `autoshop_configure_hardware` | Configure Ethernet IP / Modbus-TCP, COM0/COM1 RTU, `GL20-*` expansion modules, and optional axes |
 | | `autoshop_configure_motion_axes` | Configure Pulse / EtherCAT / Virtual motion axes in `EtherCat.dat` + `.hcp` `MaxMCID` |
+| **Fieldbus & Ladder Diagnostics** (read-only) | `autoshop_read_modbus_mappings` | Read-only parse of the native `TcpModbusConfig.cfg` Modbus-TCP connection/mapping table: connections, mappings, direct D/M local ranges, hashes and unresolved operands. Does not connect to any PLC, does not open the project in AutoShop, and a parseable table does not prove communication is available |
+| | `autoshop_review_modbus_mappings` | Read-only review of the native Modbus-TCP mapping table; writes a review CSV outside the project. Flags duplicate endpoints/connection ids, invalid function codes or lengths, unresolved local ranges/trigger/enable/polling period, local and remote-write overlaps, and cycles below a threshold. Does not connect to any PLC, does not modify the project, and a clean review does not prove communication is available |
+| | `autoshop_diagnose_ethercat` | Read-only diagnostic of master/station identities, motion axes, mapped PDO entries and optional ESI catalog match; reports file hashes, HCP registration state, findings and unverified items. Does not scan the bus, report servo online state or PDO runnability, run compilation or communication checks, and does not modify the project, ESI, PDO or axis configuration |
+| | `autoshop_read_ladder_structure` | Read-only structural observation of ladder POU(s): element/connector membership, geometry, STB/EXECUTE code length/hash/geometry/signatures, connector clusters and vtable counts. The network ordinal is not a native fact: only connector clusters and y-overlap inference are reported, always marked uncertain. Does not open the project in the AutoShop GUI, does not save, convert, rebuild IL, or modify any project file; a clean read does not prove logic semantics, compilation, or online state |
 | **IEC Data Types & Variables** | `autoshop_upsert_enums` | Create or update IEC `ENUM` types (`.enum`, `FileType=89`) |
 | | `autoshop_upsert_structs` | Create or update IEC `STRUCT` types (`.stru`, including 1D–3D arrays & ENUMs). Member `initValue` is accepted for compatibility but not persisted by the AutoShop `.stru` format: non-empty values are ignored and each is listed in top-level `warnings` as `STRUCT_MEMBER_INIT_VALUE_IGNORED` (with struct/member name). Set initial values on variables/FB instances via `autoshop_upsert_variables` instead |
 | | `autoshop_upsert_variables` | Upsert multi-GVT global variables (`RETAIN`, arrays, FB instances, soft-element aliases) or H123U `VarList.gdt` symbols |

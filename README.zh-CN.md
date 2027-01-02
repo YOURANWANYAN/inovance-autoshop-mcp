@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Inovance AutoShop](https://img.shields.io/badge/Inovance%20AutoShop-V4.10%2B%20(50%2B%20PLCs)-success.svg)](#双架构全系列-plc-覆盖50-机型)
 [![Architecture](https://img.shields.io/badge/Zero--GUI-Strict%20BYOI%20Headless-0A66C2.svg)](#架构设计)
-[![MCP Tools](https://img.shields.io/badge/MCP-35%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#-mcp-工具全览35-个工具)
+[![MCP Tools](https://img.shields.io/badge/MCP-39%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-orange.svg)](#-mcp-工具全览39-个工具)
 
 </div>
 
@@ -19,7 +19,7 @@
 ## 🎯 为什么选择 `inovance-autoshop-mcp`？
 
 - **100% 零窗口、零弹窗无头运行**：严格采用 **BYOI（自带本机安装）** 合法开源架构，仓库**零捆绑任何厂商闭源二进制文件**。运行时由轻量 `.NET 8 x86` 无头工作进程动态加载你本机正版 AutoShop 编译引擎（`InterfaceMgr.dll`、`STCompiler.dll`、`H530Converter.dll`、`Converter.dll` 与 LLVM `StLang.exe`/`ld.lld.exe`），全程无界面闪烁、无低版本备份弹窗阻塞。
-- **35 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程；并可用只读工具做差异对比、交付验证与静态审查。
+- **39 个 MCP 工具 + 3 个知识资源 + 3 个端到端工作流 Prompt**：AI 不靠“脑补指令”，直接实时反查本机 CPU DLL（`H5U.dll` / `H3U.dll`）里的真实指令签名与软元件范围，写出可原生 0 错编译的工业 PLC 工程；并可用只读工具做差异对比、交付验证与静态审查。
 - **完整 H530 运动控制与硬件组态**：
   - 支持脉冲轴 / 虚拟轴 / EtherCAT 伺服轴（`EtherCat.dat` + `MaxMCID`）与实时 `AxisMgrCallBack`，`MC_Power`、`MC_Home`、`MC_MoveAbsolute`、`MC_MoveRelative`、`MC_MoveVelocity`、`MC_Stop`、`MC_Reset` 原生 **0 错误编译**；
   - 支持以太网 IP/子网/网关/Modbus-TCP、COM0/COM1 RS485 Modbus-RTU 及 `GL20-*` 本地扩展模块（自动八进制 `X`/`Y` 编址）。
@@ -48,7 +48,7 @@
 +-----------------------------------+       Base64 JSON IPC        +---------------------------------------+
 |  inovance-autoshop-mcp (.NET 8)   | <--------------------------> |  InovanceAutoshop.Worker (.NET 8 x86) |
 |  - MCP JSON-RPC 2.0 (stdio)       |   @@AUTOSHOP_REQ@@ / RES@@   |  - 无头 MFC90U CWinApp 宿主            |
-|  - 35 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
+|  - 39 Tools / 3 Resources /       |                              |  - 实时 AxisMgrCallBack (ops 0..16)   |
 |    3 Prompts + 终端 CLI           |                              |  - H530 & H123U 原厂编译器 + LLVM ST   |
 +-----------------------------------+                              +---------------------------------------+
 ```
@@ -96,11 +96,16 @@ claude mcp add inovance-autoshop -- "C:/path/to/inovance-autoshop-mcp/src/Inovan
 
 ---
 
-## 🔧 MCP 工具全览（35 个工具）
+## 🔧 MCP 工具全览（39 个工具）
 
 - **环境与指令反查**：`autoshop_doctor`、`autoshop_list_models`、`autoshop_search_instructions`
 - **工程与归档**：`autoshop_create_project`、`autoshop_inspect_project`、`autoshop_unpack_hcpp`、`autoshop_pack_hcpp`、`autoshop_import_library`
 - **硬件与运动轴**：`autoshop_configure_hardware`、`autoshop_configure_motion_axes`
+- **总线与梯形图诊断（只读）**：`autoshop_read_modbus_mappings`、`autoshop_review_modbus_mappings`、`autoshop_diagnose_ethercat`、`autoshop_read_ladder_structure`
+  - `autoshop_read_modbus_mappings`：只读解析原生 `TcpModbusConfig.cfg` Modbus-TCP 连接/映射表，报告连接、映射、D/M 本地区间、哈希与未解析操作数；不连接 PLC、不在 AutoShop 中打开工程，表可解析不代表通信可用。
+  - `autoshop_review_modbus_mappings`：只读审查原生 Modbus-TCP 映射表，并在工程外写出审查 CSV；标记重复端点/连接号、非法功能码或长度、未解析本地区间/触发/使能/轮询周期、本地与远端写重叠、低于阈值的周期；不连接 PLC、不修改工程，审查干净不代表通信可用。
+  - `autoshop_diagnose_ethercat`：只读诊断主站/站点标识、运动轴、映射 PDO 条目与可选 ESI 目录匹配，报告文件哈希、HCP 注册状态、发现项与未验证项；不扫描总线、不上报伺服在线状态或 PDO 可运行性、不做编译或通信检查，也不修改工程、ESI、PDO 或轴配置。
+  - `autoshop_read_ladder_structure`：只读观察梯形图 POU 结构：元素/连接归属、几何位置、STB/EXECUTE 代码长度/哈希/几何/签名、连接簇与 vtable 计数。网络序号不是原生事实：只报告连接簇与 y 向重叠推断，且始终标记为不确定；不在 AutoShop GUI 中打开工程，不保存、不转换、不重建 IL、不修改任何工程文件；读取结果干净不代表逻辑语义、编译或在线状态已验证。
 - **IEC 数据类型与变量**：`autoshop_upsert_enums`、`autoshop_upsert_structs`、`autoshop_upsert_variables`、`autoshop_delete_variables`、`autoshop_read_variable_data_values`、`autoshop_upsert_variable_data_values`
   - `autoshop_upsert_structs`：AutoShop 4.12 的 `.stru` 格式没有结构体成员默认值字段，成员 `initValue` 不落盘。非空 `initValue` 为兼容调用方接收但被忽略，并在顶层 `warnings` 中逐条返回 `STRUCT_MEMBER_INIT_VALUE_IGNORED`（列明结构体、成员与传入值）；请在变量或 FB 实例（`autoshop_upsert_variables`）或运行初值中设置默认值。`autoshop_build_project` 的 `structs` 遵循同一规则，并在构建结果顶层 `warnings` 中返回相同的 `STRUCT_MEMBER_INIT_VALUE_IGNORED` 条目。
   - `autoshop_read_variable_data_values` / `autoshop_upsert_variable_data_values`：读取或修改变量表离线“数据值1~4”（工程内每表 CSV 缓存）；不读取 PLC 在线值、不修改初始值，写入只更新指定列并在回读校验失败时回滚。
