@@ -599,6 +599,22 @@ public static class McpToolCatalog
                 }, ["projectPath", "pouName"])
             ),
             new(
+                "autoshop_read_ladder_structure",
+                "read_ladder_structure",
+                "Read-only structural observation of ladder POU(s) in an Inovance project: element and connector membership, geometry, STB/EXECUTE code length/sha/geometry/signatures, connector clusters and vtable counts. The network ordinal is not a native fact: only connector clusters and y-overlap inference are reported, always marked uncertain. This tool does not open the project in the AutoShop GUI, does not save, convert, rebuild IL, or modify any project file; a clean read does not prove logic semantics, compilation, or online state.",
+                Schema(new JsonObject
+                {
+                    ["projectPath"] = Prop("string", "Absolute path to the .hcpp archive, .hcp file, or project folder."),
+                    ["pouNames"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional POU name / file name / stem filters; omit to inspect every ladder POU in the project.",
+                        ["items"] = new JsonObject { ["type"] = "string" }
+                    },
+                    ["includeRawElements"] = Prop("boolean", "Optional. Include raw per-element/STB code-head preview detail (default: false). STB code length/hash/geometry/signatures are always reported regardless of this flag.")
+                }, ["projectPath"])
+            ),
+            new(
                 "autoshop_upsert_st_pou",
                 "upsert_st_pou",
                 "Create or update a Structured Text Subroutine (.ST, pouKind='SBR'), ST Interrupt POU (.ST, pouKind='INT'), custom Function Block (.FB, pouKind='FB'), or custom Function (.FC, pouKind='FC') with formal parameters on H5U / Easy500 / Easy300 / ITU7000 projects. Creating a POU whose name already exists as another POU (for example an SBR and FB with the same name, or FB/FC/INT named MAIN) is rejected before commit with code POU_NAME_CONFLICT. Only a main/SBR write named MAIN reuses the existing ProgType=0 main node, preserves ProgType=0, replaces MAIN.LD with MAIN.ST and removes the old main file; FB/FC/INT named MAIN leave the main node untouched. Response includes POU file before/after SHA256, hcpNode metadata and (for MAIN conversion) replacedFile/replacedFileBeforeSha256 for field diagnostics.",
