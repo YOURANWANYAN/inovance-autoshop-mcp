@@ -60,8 +60,10 @@ partial class AutoshopEngine
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         string reviewSha256 = ModbusReportWriter.ComputeReviewSha256(pipeline.Baseline, pipeline.Connections);
 
+        // With no locals filter every mapping row must be written; an empty (non-null) set would
+        // match nothing and silently drop all mapping rows from the review CSV (observed live).
         var (outputSha256, connectionRows, dataRows) = ModbusReportWriter.WriteReviewCsv(
-            outputCheck.FullPath, pipeline.Baseline, reviewConnections, keys);
+            outputCheck.FullPath, pipeline.Baseline, reviewConnections, keys.Count == 0 ? null : keys);
 
         return new
         {
